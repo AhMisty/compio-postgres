@@ -1,3 +1,14 @@
-/target/
+# 构建输出（包括仓库内嵌套 crate 的 target/）
+target/
+
+# 本地环境配置
 .env
 .env.*
+
+# 编辑器与操作系统残留
+.DS_Store
+Thumbs.db
+
+# Python 字节码缓存
+__pycache__/
+*.pyc

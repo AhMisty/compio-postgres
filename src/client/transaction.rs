@@ -1,772 +1,677 @@
-use crate::transport::WireOps;
-use std::fmt;
+//! 显式生命周期数据库事务（与 [`crate::Connection`] 共享 [`crate::Executor`] 契约）。
+//!
+//! - 支持标准事务属性（隔离级别、读写模式、延迟检查）、保存点（`SAVEPOINT`/`RELEASE`/`ROLLBACK TO`）
+//!   及 `COMMIT AND CHAIN` / `ROLLBACK AND CHAIN`。
+//! - 未提交即被丢弃时不会在 `Drop` 中隐式发包，而是将连接保留于 `Recoverable` 事务态由调用方显式处置。
 
-use super::{NoticePolicy, Session, is_fatal, owned_error, protocol_error, validate_parameter};
+use std::{alloc::Allocator, io::Write as _};
+
+#[cfg(feature = "tls-custom")]
+use crate::transport::tls::TlsInfo;
 use crate::{
-    Error, frontend,
-    protocol::{self, BackendMessage, CommandTag, TransactionStatus, TxCommand},
-    transport::{TransportExt, WireTransport},
+    Error,
+    client::{
+        CancelHandle, Connection, Executor, Notification,
+        boundary::ReuseState,
+        copy::{CopyIn, CopyOut},
+        pipeline::{
+            PipelineControl, PipelineItemOutcome, PipelineMemberEvent, PipelineOptions,
+            PipelineRequest, PipelineStage, PipelineSupply,
+        },
+        portal::Portal,
+        query::{QueryCompletion, QueryOptions, RowStream},
+        statement::{PrepareSpec, PreparedStatement, PreparedStatementStorage},
+    },
+    config::{
+        ConnectionOptions, CopyInLimits, CopyOutLimits, QueryLimits, SocketBufferSnapshot,
+        TransactionOptions,
+    },
+    result::{OwnedBatch, ResultFormats, RowView},
+    scheduler::ExecutionScheduling,
+    transport::WireTransport,
+    types::{Decode, Oid, Parameter},
+    wire::TransactionStatus,
 };
 
-/// 已由 CommandComplete 确认的事务结束结果。
-/// 之后传输失败也不会抹去这一事实；连接能否复用、AND CHAIN 新开的事务是否结束须另行判断。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionEnd {
-    Committed,
-    RolledBack,
+/// 借用底层 [`Connection`] 的活跃事务句柄。请通过本类型的提交、回滚与续接方法管理生命周期。
+/// 收到事务已结束的 `ReadyForQuery` 后，该句柄拒绝后续请求。一次简单查询中的多条语句共用最终边界，
+/// 同一请求自行结束事务再开启新事务时，客户端无法区分这两个事务。
+#[derive(Debug)]
+pub struct Transaction<'c, T: WireTransport> {
+    conn: &'c mut Connection<T>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IsolationLevel {
-    /// PostgreSQL 对这一选项采用与 ReadCommitted 相同的隔离行为。
-    ReadUncommitted,
-    ReadCommitted,
-    RepeatableRead,
-    Serializable,
+pub(super) const fn transaction_ended_error() -> Error {
+    Error::InvalidInput("transaction handle has ended")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionAccess {
-    ReadOnly,
-    ReadWrite,
+fn submit_transaction_command<const CHECK_OWNER: bool, T: WireTransport>(
+    conn: &mut Connection<T>,
+    sql: &str,
+) -> Result<(), Error> {
+    super::query::submit_simple_query_checked::<CHECK_OWNER, _>(
+        &mut conn.transport,
+        &mut conn.core,
+        &mut conn.registry,
+        sql,
+        &conn.default_query.limits,
+    )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransactionDeferrability {
-    /// 在可串行化的只读事务中生效，取得合适的初始快照可能需要等待。
-    Deferrable,
-    NotDeferrable,
-}
-
-/// 首次 BEGIN 使用的事务属性。
-/// 未指定的属性沿用 PostgreSQL 会话默认值。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct TransactionOptions {
-    pub isolation: Option<IsolationLevel>,
-    pub access: Option<TransactionAccess>,
-    pub deferrability: Option<TransactionDeferrability>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ControlRequest {
-    Begin,
-    Commit { chain: bool },
-    Rollback { chain: bool },
-    Savepoint,
-    Release,
-    RollbackTo,
-}
-
-impl From<TxCommand<'_>> for ControlRequest {
-    fn from(command: TxCommand<'_>) -> Self {
-        match command {
-            TxCommand::Begin => Self::Begin,
-            TxCommand::Commit { chain } => Self::Commit { chain },
-            TxCommand::Rollback { chain } => Self::Rollback { chain },
-            TxCommand::Savepoint(_) => Self::Savepoint,
-            TxCommand::ReleaseSavepoint(_) => Self::Release,
-            TxCommand::RollbackToSavepoint(_) => Self::RollbackTo,
+async fn finish_transaction_command<T: WireTransport>(
+    conn: &mut Connection<T>,
+    expected_tag: &'static str,
+    expected_status: TransactionStatus,
+) -> Result<(), Error> {
+    let completion = super::query::finish_simple_query_collect_into::<T, std::alloc::Global, _>(
+        &mut conn.transport,
+        &mut conn.core,
+        &mut conn.registry,
+        super::query::QueryExecOptions {
+            limits: &conn.default_query.limits,
+            scheduling: conn.default_query.scheduling,
+            on_error: conn.default_query.on_error,
+        },
+        None,
+    )
+    .await?;
+    if conn.transaction_status() == expected_status {
+        if completion.tag.as_deref() == Some(expected_tag) {
+            return Ok(());
         }
-    }
-}
-
-/// 放弃控制命令后仍需保留确认进度，避免遇到重复标签时再次交付已领取的结束结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PendingTransactionControl {
-    Waiting(ControlRequest),
-    Complete(ControlRequest),
-    Failed,
-    // 已确认 Ready，但原命令的本地发送尚未完成。
-    ReadyObserved { failed_idle: bool },
-}
-
-/// 服务端已确认的事务控制命令。回滚到保存点使用同一个 ROLLBACK 标签。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlKind {
-    Begin,
-    Commit,
-    Rollback,
-    Savepoint,
-    Release,
-}
-
-impl ControlKind {
-    pub(super) fn from_tag(tag: CommandTag<'_>) -> Result<Self, Error> {
-        match tag {
-            CommandTag::Begin => Ok(Self::Begin),
-            CommandTag::Commit => Ok(Self::Commit),
-            CommandTag::Rollback => Ok(Self::Rollback),
-            CommandTag::Savepoint => Ok(Self::Savepoint),
-            CommandTag::Release => Ok(Self::Release),
-            _ => Err(protocol_error(
-                "transaction command returned an unexpected completion tag",
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ControlCompletion {
-    pub kind: ControlKind,
-    pub transaction_status: TransactionStatus,
-    pub transaction_end: Option<TransactionEnd>,
-}
-
-/// 事务的独占访问权。
-/// 丢弃或遗忘句柄不会启动 I/O，原会话仍保留事务责任。
-/// 恢复普通访问前须显式恢复、回滚或丢弃会话。
-#[must_use = "事务必须显式结束、恢复或丢弃"]
-pub struct Transaction<'a, T: WireTransport> {
-    session: &'a mut Session<T>,
-}
-
-impl<T: WireTransport> fmt::Debug for Transaction<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Transaction")
-            .field("transaction_status", &self.session.transaction_status)
-            .field("request_active", &self.session.active)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T: WireTransport> Transaction<'_, T> {
-    pub(super) fn session(&self) -> &Session<T> {
-        self.session
-    }
-
-    pub(super) fn session_mut(&mut self) -> &mut Session<T> {
-        self.session
-    }
-
-    pub fn take_transaction_end(&mut self) -> Option<TransactionEnd> {
-        self.session.take_transaction_end()
-    }
-
-    pub async fn savepoint(&mut self, name: &str) -> Result<ControlCompletion, Error> {
-        self.session
-            .transaction_control(TxCommand::Savepoint(name))
-            .await
-    }
-
-    pub async fn release_savepoint(&mut self, name: &str) -> Result<ControlCompletion, Error> {
-        self.session
-            .transaction_control(TxCommand::ReleaseSavepoint(name))
-            .await
-    }
-
-    pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<ControlCompletion, Error> {
-        self.session
-            .transaction_control(TxCommand::RollbackToSavepoint(name))
-            .await
-    }
-
-    /// 结束当前事务。
-    /// 事务已失败时，PostgreSQL 可用 ROLLBACK 响应 COMMIT；返回值记录实际结果。
-    pub async fn commit(self) -> Result<ControlCompletion, Error> {
-        self.session
-            .transaction_control(TxCommand::Commit { chain: false })
-            .await
-    }
-
-    pub async fn rollback(self) -> Result<ControlCompletion, Error> {
-        self.session
-            .transaction_control(TxCommand::Rollback { chain: false })
-            .await
-    }
-
-    pub async fn commit_and_chain(&mut self) -> Result<ControlCompletion, Error> {
-        self.session
-            .transaction_control(TxCommand::Commit { chain: true })
-            .await
-    }
-
-    pub async fn rollback_and_chain(&mut self) -> Result<ControlCompletion, Error> {
-        self.session
-            .transaction_control(TxCommand::Rollback { chain: true })
-            .await
-    }
-}
-
-impl<T: WireTransport> Session<T> {
-    /// 采用会话默认设置开启事务。
-    /// 简单查询消息会使已有未命名语句失效。
-    pub async fn begin_transaction(&mut self) -> Result<Transaction<'_, T>, Error> {
-        self.begin_transaction_with(TransactionOptions::default())
-            .await
-    }
-
-    /// 在 BEGIN 的同一次往返中设置事务属性。
-    /// 与 `begin_transaction` 一样会使未命名语句失效。
-    pub async fn begin_transaction_with(
-        &mut self,
-        options: TransactionOptions,
-    ) -> Result<Transaction<'_, T>, Error> {
-        self.check_idle_access(false)?;
-        if self.transaction_status != TransactionStatus::Idle {
-            return Err(Error::Unsupported(
-                "an existing transaction must be explicitly resolved before BEGIN",
+        if expected_tag == "COMMIT" && completion.tag.as_deref() == Some("ROLLBACK") {
+            return Err(Error::InvalidInput(
+                "transaction was in failed state and rolled back instead of committing",
             ));
         }
-        if self.transaction_end.is_some() {
-            return Err(Error::Busy);
-        }
-        let packet = frontend::SimpleQueryPacket::begin(options, self.max_request_len)?;
-        let buffer = self.transport.take_send_buffer()?;
-        let bytes = packet.encode_into(buffer)?;
-        // 提交或挂起前先登记事务归属，使放弃 future 也不能跳过结束事务的责任。
-        self.transaction_lease = true;
-        self.run_transaction_control_on_owner(TxCommand::Begin, bytes, NoticePolicy::Deliver)
-            .await?;
-        Ok(Transaction { session: self })
     }
+    conn.mark_broken();
+    Err(Error::protocol(crate::wire::ProtocolError::InvalidField(
+        "transaction command completion or status mismatch",
+    )))
+}
 
-    /// 领取已确认的事务结束结果，即使之后连接失败仍可读取。
-    /// 确认 Ready 且本地发送完成后释放空闲事务；若发送尚未完成仍须显式恢复。
-    pub fn take_transaction_end(&mut self) -> Option<TransactionEnd> {
-        let end = self.transaction_end.take();
-        if end.is_some() && !self.transport.is_broken() {
-            if self.active
-                || self.remaining_boundaries != 0
-                || self.pending_transaction_control.is_some()
-            {
-                self.transaction_end_retirement = super::TransactionEndRetirement::Taken;
-            } else if self.transaction_status == TransactionStatus::Idle {
-                self.transaction_lease = false;
-            }
-        }
-        end
+async fn transaction_command<const CHECK_OWNER: bool, T: WireTransport>(
+    conn: &mut Connection<T>,
+    sql: &str,
+    expected_tag: &'static str,
+    expected_status: TransactionStatus,
+) -> Result<(), Error> {
+    submit_transaction_command::<CHECK_OWNER, _>(conn, sql)?;
+    finish_transaction_command(conn, expected_tag, expected_status).await
+}
+
+fn validate_savepoint_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.len() > super::MAX_IDENTIFIER_BYTES {
+        return Err(Error::InvalidInput(
+            "savepoint identifier must be 1..=63 bytes",
+        ));
     }
-
-    /// 仅在所有已提交边界与本地发送均确认后调用。
-    pub(super) fn finish_taken_transaction_end_recovery(&mut self) {
-        if self.transaction_end_retirement == super::TransactionEndRetirement::Taken {
-            self.transaction_end_retirement = super::TransactionEndRetirement::None;
-            if self.transaction_status == TransactionStatus::Idle && self.transaction_end.is_none()
-            {
-                self.transaction_lease = false;
-            }
-        }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(Error::InvalidInput("empty savepoint name"));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err(Error::InvalidInput(
+            "savepoint name must start with ASCII letter or underscore",
+        ));
     }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+        return Err(Error::InvalidInput(
+            "savepoint name contains invalid identifier characters",
+        ));
+    }
+    Ok(())
+}
 
-    /// 排空已提交工作并显式回滚。
-    /// 若之前已确定事务结束且恢复到 Idle，返回原结束结果；已提交事务无法再回滚。
-    pub async fn recover_and_rollback(&mut self) -> Result<ControlCompletion, Error> {
-        self.recover_to_ready().await?;
-        if self.transport.is_broken() {
+fn format_savepoint_sql<'a>(
+    prefix: &str,
+    name: &str,
+    buf: &'a mut [u8; 96],
+) -> Result<&'a str, Error> {
+    // 保存点按调用方提供的名字区分大小写；经校验的 ASCII 名字中没有需要转义的双引号。
+    let capacity = buf.len();
+    let mut remaining = buf.as_mut_slice();
+    remaining.write_all(prefix.as_bytes())?;
+    remaining.write_all(b"\"")?;
+    remaining.write_all(name.as_bytes())?;
+    remaining.write_all(b"\"")?;
+    let length = capacity - remaining.len();
+    let sql = buf
+        .get(..length)
+        .ok_or_else(|| Error::InvalidInput("savepoint SQL length overflow"))?;
+    std::str::from_utf8(sql).map_err(|_| Error::InvalidInput("invalid UTF-8 in savepoint SQL"))
+}
+
+impl<'c, T: WireTransport> Transaction<'c, T> {
+    pub(crate) async fn begin(
+        conn: &'c mut Connection<T>,
+        options: TransactionOptions,
+    ) -> Result<Self, Error> {
+        conn.transport.as_transport().check_owner()?;
+        if conn.core.broken || conn.core.discard_only || conn.transport.as_transport().is_broken() {
             return Err(Error::Broken);
         }
-        if self.active
-            || self.remaining_boundaries != 0
-            || self.pending_transaction_control.is_some()
-        {
+        if conn.core.has_pending_exchange() {
             return Err(Error::Busy);
         }
-        if let Some(end) = self.transaction_end {
-            if self.transaction_status != TransactionStatus::Idle {
-                // 不覆盖尚未领取的 AND CHAIN 结果。
-                // 调用方可先领取再恢复。
-                return Err(Error::Busy);
-            }
-            self.transaction_lease = false;
-            return Ok(ControlCompletion {
-                kind: match end {
-                    TransactionEnd::Committed => ControlKind::Commit,
-                    TransactionEnd::RolledBack => ControlKind::Rollback,
-                },
-                transaction_status: self.transaction_status,
-                transaction_end: self.transaction_end.take(),
-            });
-        }
-        if self.transaction_status == TransactionStatus::Idle {
-            return Err(Error::Unsupported(
-                "there is no open transaction and no retained end fact; a new ROLLBACK cannot establish the earlier outcome",
+        if conn.transaction_status() != TransactionStatus::Idle {
+            return Err(Error::InvalidInput(
+                "cannot begin transaction while already inside a transaction block",
             ));
         }
-        let packet = frontend::SimpleQueryPacket::transaction(
-            TxCommand::Rollback { chain: false },
-            self.max_request_len,
-        )?;
-        let buffer = self.transport.take_send_buffer()?;
-        let bytes = packet.encode_into(buffer)?;
-        self.transaction_lease = true;
-        self.run_transaction_control_on_owner(
-            TxCommand::Rollback { chain: false },
-            bytes,
-            NoticePolicy::Drain,
+        let sql = options.format_begin_sql();
+        transaction_command::<false, _>(conn, sql, "BEGIN", TransactionStatus::InTransaction)
+            .await?;
+        conn.core.transaction_ended = false;
+        Ok(Self { conn })
+    }
+
+    #[inline]
+    fn active_connection(&mut self) -> Result<&mut Connection<T>, Error> {
+        if self.conn.core.transaction_ended {
+            self.conn.transport.as_transport().check_owner()?;
+            return Err(transaction_ended_error());
+        }
+        Ok(self.conn)
+    }
+
+    /// 底层连接的不可变配置视图。
+    #[must_use]
+    #[inline]
+    pub fn options(&self) -> &ConnectionOptions {
+        self.conn.options()
+    }
+
+    /// 返回建连前显式配置了 `SO_RCVBUF`/`SO_SNDBUF` 时的内核回读快照。
+    #[must_use]
+    #[inline]
+    pub fn socket_buffer_snapshot(&self) -> Option<SocketBufferSnapshot> {
+        self.conn.socket_buffer_snapshot()
+    }
+
+    /// 返回 TLS 握手协商信息（明文连接返回 `None`）。
+    #[cfg(feature = "tls-custom")]
+    #[must_use]
+    #[inline]
+    pub fn tls_info(&self) -> Option<&TlsInfo> {
+        self.conn.tls_info()
+    }
+
+    /// 获取可跨线程发送的查询取消句柄（若服务端已通告取消密钥）。
+    #[must_use]
+    #[inline]
+    pub fn cancel_handle(&self) -> Option<&CancelHandle> {
+        self.conn.cancel_handle()
+    }
+
+    /// 当前已缓存的命名预备语句条数。
+    #[must_use]
+    #[inline]
+    pub fn prepared_statement_count(&self) -> usize {
+        self.conn.prepared_statement_count()
+    }
+
+    /// 当前已缓存的预备语句元数据总字节数。
+    #[must_use]
+    #[inline]
+    pub fn prepared_metadata_bytes(&self) -> usize {
+        self.conn.prepared_metadata_bytes()
+    }
+
+    /// 取出当前连接上已缓冲的下一条异步通知（无网络 I/O）。
+    #[inline]
+    pub fn try_next_notification(&mut self) -> Option<Notification> {
+        self.conn.try_next_notification()
+    }
+
+    /// 显式排空事务内未消费完的残留响应回到 `ReadyForQuery` 边界（用于 [`crate::OnError::RecoverExplicitly`]）。
+    pub async fn recover_to_ready(&mut self) -> Result<(), Error> {
+        self.active_connection()?.recover_to_ready().await
+    }
+
+    /// 使用显式限额排空事务内残留协议响应。
+    pub async fn recover_to_ready_with(&mut self, limits: QueryLimits) -> Result<(), Error> {
+        self.active_connection()?
+            .recover_to_ready_with(limits)
+            .await
+    }
+
+    /// 创建命名保存点。名字区分大小写，支持 SQL 关键字；
+    /// 长度为 1 至 63 字节，由 ASCII 字母、数字、下划线或美元符组成，且以字母或下划线开头。
+    pub async fn savepoint(&mut self, name: &str) -> Result<(), Error> {
+        let conn = self.active_connection()?;
+        conn.transport.as_transport().check_owner()?;
+        validate_savepoint_name(name)?;
+        {
+            let mut buf = [0_u8; 96];
+            let sql = format_savepoint_sql("SAVEPOINT ", name, &mut buf)?;
+            submit_transaction_command::<false, _>(conn, sql)?;
+        }
+        finish_transaction_command(conn, "SAVEPOINT", TransactionStatus::InTransaction).await
+    }
+
+    /// 释放命名保存点（`RELEASE SAVEPOINT <name>`）。
+    pub async fn release_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        let conn = self.active_connection()?;
+        conn.transport.as_transport().check_owner()?;
+        validate_savepoint_name(name)?;
+        {
+            let mut buf = [0_u8; 96];
+            let sql = format_savepoint_sql("RELEASE SAVEPOINT ", name, &mut buf)?;
+            submit_transaction_command::<false, _>(conn, sql)?;
+        }
+        finish_transaction_command(conn, "RELEASE", TransactionStatus::InTransaction).await
+    }
+
+    /// 回滚到命名保存点（`ROLLBACK TO SAVEPOINT <name>`），可在 `FailedTransaction` 下恢复事务块。
+    pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), Error> {
+        let conn = self.active_connection()?;
+        conn.transport.as_transport().check_owner()?;
+        validate_savepoint_name(name)?;
+        {
+            let mut buf = [0_u8; 96];
+            let sql = format_savepoint_sql("ROLLBACK TO SAVEPOINT ", name, &mut buf)?;
+            submit_transaction_command::<false, _>(conn, sql)?;
+        }
+        finish_transaction_command(conn, "ROLLBACK", TransactionStatus::InTransaction).await
+    }
+
+    /// 提交事务（`COMMIT`）；若事务此前已失败而被服务端实际回滚（返回 `ROLLBACK` 标签），返回错误提示提交未生效。
+    pub async fn commit(mut self) -> Result<(), Error> {
+        transaction_command::<true, _>(
+            self.active_connection()?,
+            "COMMIT",
+            "COMMIT",
+            TransactionStatus::Idle,
         )
         .await
     }
 
-    pub(in crate::client) fn check_transaction_access(
-        &self,
-        allow_failed: bool,
-    ) -> Result<(), Error> {
-        self.check_inactive()?;
-        if !self.transaction_lease {
-            return Err(Error::InvalidInput(
-                "the transaction no longer owns its session lease",
-            ));
-        }
-        match self.transaction_status {
-            TransactionStatus::Idle => Err(Error::Unsupported(
-                "the transaction is already idle; explicitly recover or discard its lease",
-            )),
-            TransactionStatus::FailedTransaction if !allow_failed => Err(Error::Unsupported(
-                "the transaction is failed; explicitly roll back or end it",
-            )),
-            _ => Ok(()),
-        }
+    /// 提交当前事务并立刻开启同属性的新事务（`COMMIT AND CHAIN`）；若原事务处于失败态被服务端回滚则返回错误。
+    pub async fn commit_and_chain(&mut self) -> Result<(), Error> {
+        transaction_command::<true, _>(
+            self.active_connection()?,
+            "COMMIT AND CHAIN",
+            "COMMIT",
+            TransactionStatus::InTransaction,
+        )
+        .await
     }
 
-    async fn transaction_control(
+    /// 回滚事务（`ROLLBACK`）。
+    pub async fn rollback(mut self) -> Result<(), Error> {
+        transaction_command::<true, _>(
+            self.active_connection()?,
+            "ROLLBACK",
+            "ROLLBACK",
+            TransactionStatus::Idle,
+        )
+        .await
+    }
+
+    /// 回滚当前事务并立刻开启同属性的新事务（`ROLLBACK AND CHAIN`）。
+    pub async fn rollback_and_chain(&mut self) -> Result<(), Error> {
+        transaction_command::<true, _>(
+            self.active_connection()?,
+            "ROLLBACK AND CHAIN",
+            "ROLLBACK",
+            TransactionStatus::InTransaction,
+        )
+        .await
+    }
+
+    /// 在事务内使用连接默认查询选项打开零拷贝流式行读取器。
+    #[inline]
+    pub fn query_stream(
         &mut self,
-        command: TxCommand<'_>,
-    ) -> Result<ControlCompletion, Error> {
-        let allow_failed = matches!(
-            command,
-            TxCommand::Commit { .. }
-                | TxCommand::Rollback { .. }
-                | TxCommand::RollbackToSavepoint(_)
-        );
-        self.check_transaction_access(allow_failed)?;
-        self.check_runtime_owner()?;
-        if ends_transaction(command) && self.transaction_end.is_some() {
-            return Err(Error::Busy);
-        }
-        let packet = frontend::SimpleQueryPacket::transaction(command, self.max_request_len)?;
-        let buffer = self.transport.take_send_buffer()?;
-        let bytes = packet.encode_into(buffer)?;
-        self.run_transaction_control_on_owner(command, bytes, NoticePolicy::Deliver)
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+    ) -> Result<RowStream<'_, T>, Error> {
+        self.active_connection()?.query_stream(stmt, params)
+    }
+
+    /// 在事务内按显式 [`QueryOptions`] 打开零拷贝流式行读取器。
+    pub fn query_stream_with(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        options: QueryOptions,
+    ) -> Result<RowStream<'_, T>, Error> {
+        self.active_connection()?
+            .query_stream_with(stmt, params, options)
+    }
+
+    /// 在事务内绑定命名游标（[`Portal`]）。
+    pub async fn bind_portal(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+    ) -> Result<Portal<'_, T>, Error> {
+        self.active_connection()?.bind_portal(stmt, params).await
+    }
+
+    /// 在事务内按显式 [`QueryOptions`] 绑定命名游标（[`Portal`]）。
+    pub async fn bind_portal_with(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        options: QueryOptions,
+    ) -> Result<Portal<'_, T>, Error> {
+        self.active_connection()?
+            .bind_portal_with(stmt, params, options)
             .await
     }
 
-    /// 接纳和恢复均在已验证的 runtime 中交给此方法，挂起的 I/O 另行验证归属。
-    async fn run_transaction_control_on_owner(
+    /// 在事务内启动 `COPY ... FROM STDIN`。
+    /// 分片校验失败后可更正并重试，或显式调用 [`CopyIn::abort`] 中止本次 COPY。
+    /// 丢弃尚未完结的句柄将使该连接不可复用。
+    pub async fn copy_in(
         &mut self,
-        command: TxCommand<'_>,
-        bytes: Vec<u8>,
-        notices: NoticePolicy,
-    ) -> Result<ControlCompletion, Error> {
-        self.active = true;
-        self.remaining_boundaries = 1;
-        self.pending_transaction_control = Some(PendingTransactionControl::Waiting(command.into()));
-        let result = self
-            .read_transaction_control_on_owner(command, bytes, notices)
-            .await;
-        if result.is_err() && self.active {
-            self.transport.break_connection();
-        }
-        result
+        sql: &str,
+        limits: CopyInLimits,
+    ) -> Result<CopyIn<'_, T>, Error> {
+        self.active_connection()?.copy_in(sql, limits).await
     }
 
-    async fn read_transaction_control_on_owner(
+    /// 在事务内为单次 `COPY ... FROM STDIN` 显式指定协作调度策略。
+    pub async fn copy_in_with(
         &mut self,
-        command: TxCommand<'_>,
-        bytes: Vec<u8>,
-        notices: NoticePolicy,
-    ) -> Result<ControlCompletion, Error> {
-        self.invalidate_unnamed_statement()?;
-        self.transport.begin_send(bytes)?;
-        let mut kind = None;
-        let mut failure = None;
-        for _ in 0..self.max_messages {
-            self.transport.receive_frame_on_owner().await?;
-            let message = protocol::parse_backend(self.transport.frame()?)?;
-            let mut ready = None;
-            let mut path_changed = false;
-            match message {
-                BackendMessage::CommandComplete(tag) if kind.is_none() && failure.is_none() => {
-                    let tag = protocol::parse_command_tag(tag)?;
-                    let observed = ControlKind::from_tag(tag)?;
-                    self.observe_pending_control_tag(observed)?;
-                    kind = Some(observed);
-                }
-                BackendMessage::ErrorResponse(error) if !is_fatal(error) => {
-                    if failure.is_none() {
-                        failure = Some(owned_error(error));
-                    }
-                    self.observe_pending_control_error();
-                }
-                BackendMessage::ReadyForQuery(status) if kind.is_some() || failure.is_some() => {
-                    ready = Some(status)
-                }
-                BackendMessage::ParameterStatus { name, value } => {
-                    validate_parameter(name, value)?;
-                    path_changed = name == "search_path";
-                }
-                BackendMessage::NoticeResponse(notice) => {
-                    if notices == NoticePolicy::Deliver {
-                        super::observe_notice(notice, self.notice_handler.as_ref())
-                            .finish(&mut self.transport);
-                    }
-                }
-                BackendMessage::NotificationResponse { .. } => {}
-                BackendMessage::ErrorResponse(error) => {
-                    return Err(Error::Database(owned_error(error)));
-                }
-                _ => {
-                    return Err(protocol_error(
-                        "unexpected message during transaction control",
-                    ));
-                }
-            }
-            self.transport.consume_frame()?;
-            if path_changed {
-                self.bump_schema_epoch()?;
-            }
-            if let Some(status) = ready {
-                self.observe_pending_control_ready(status)?;
-                self.note_ready(status)?;
-                self.transport
-                    .finish_send_on_owner()
-                    .await
-                    .map_err(|send| super::general::send_after_diagnostic(failure.take(), send))?;
-                self.finish_pending_control_send()?;
-                self.active = false;
-                if let Some(error) = failure {
-                    return Err(Error::Database(error));
-                }
-                let kind = kind.ok_or_else(|| {
-                    protocol_error("transaction command completed without a command tag")
-                })?;
-                let transaction_end = if ends_transaction(command) {
-                    if status == TransactionStatus::Idle {
-                        self.transaction_lease = false;
-                    }
-                    self.transaction_end.take()
-                } else {
-                    None
-                };
-                return Ok(ControlCompletion {
-                    kind,
-                    transaction_status: status,
-                    transaction_end,
-                });
-            }
-        }
-        Err(Error::Limit(
-            "transaction control exceeded the configured message count",
-        ))
+        sql: &str,
+        limits: CopyInLimits,
+        scheduling: ExecutionScheduling,
+    ) -> Result<CopyIn<'_, T>, Error> {
+        self.active_connection()?
+            .copy_in_with(sql, limits, scheduling)
+            .await
     }
 
-    pub(super) fn observe_pending_control_tag(&mut self, kind: ControlKind) -> Result<(), Error> {
-        let Some(pending) = self.pending_transaction_control else {
-            return Ok(());
-        };
-        let PendingTransactionControl::Waiting(request) = pending else {
-            return Err(protocol_error(
-                "transaction completion tag was duplicated or followed an error",
-            ));
-        };
-        if !matches_expected_tag(request, kind) {
-            return Err(protocol_error(
-                "transaction command returned an unexpected completion tag",
-            ));
-        }
-        if matches!(
-            request,
-            ControlRequest::Commit { .. } | ControlRequest::Rollback { .. }
-        ) {
-            if self.transaction_end.is_some() {
-                return Err(protocol_error(
-                    "an unconsumed transaction end would be overwritten",
-                ));
-            }
-            self.transaction_end = Some(match kind {
-                ControlKind::Commit => TransactionEnd::Committed,
-                ControlKind::Rollback => TransactionEnd::RolledBack,
-                _ => return Err(protocol_error("transaction end lacks its completion fact")),
-            });
-        }
-        self.pending_transaction_control = Some(PendingTransactionControl::Complete(request));
-        Ok(())
-    }
-
-    pub(super) fn observe_pending_control_error(&mut self) {
-        if matches!(
-            self.pending_transaction_control,
-            Some(PendingTransactionControl::Waiting(_) | PendingTransactionControl::Complete(_))
-        ) {
-            self.pending_transaction_control = Some(PendingTransactionControl::Failed);
-        }
-    }
-
-    pub(super) fn observe_pending_control_ready(
+    /// 在事务内启动 `COPY ... TO STDOUT`（继承连接默认 [`QueryOptions`]）。
+    pub async fn copy_out(
         &mut self,
-        status: TransactionStatus,
-    ) -> Result<(), Error> {
-        let failed_idle = match self.pending_transaction_control {
-            None => return Ok(()),
-            Some(PendingTransactionControl::Waiting(_)) => {
-                return Err(protocol_error(
-                    "transaction Ready arrived before completion or error",
-                ));
-            }
-            Some(PendingTransactionControl::Complete(request))
-                if status != expected_status(request) =>
-            {
-                return Err(protocol_error(
-                    "transaction completion has an inconsistent Ready status",
-                ));
-            }
-            Some(PendingTransactionControl::Complete(_)) => false,
-            Some(PendingTransactionControl::Failed) => status == TransactionStatus::Idle,
-            Some(PendingTransactionControl::ReadyObserved { .. }) => {
-                return Err(protocol_error("transaction Ready was already observed"));
-            }
-        };
-        self.pending_transaction_control =
-            Some(PendingTransactionControl::ReadyObserved { failed_idle });
-        Ok(())
+        sql: &str,
+        limits: CopyOutLimits,
+    ) -> Result<CopyOut<'_, T>, Error> {
+        self.active_connection()?.copy_out(sql, limits).await
     }
 
-    pub(super) fn finish_pending_control_send(&mut self) -> Result<(), Error> {
-        let Some(pending) = self.pending_transaction_control else {
-            return Ok(());
-        };
-        let PendingTransactionControl::ReadyObserved { failed_idle } = pending else {
-            return Err(protocol_error(
-                "transaction send retired before Ready was observed",
-            ));
-        };
-        self.pending_transaction_control = None;
-        // BEGIN 被拒绝或 COMMIT 出错也可能返回 Idle；保留已确认的事务结束状态。
-        if failed_idle && self.transaction_end.is_none() {
-            self.transaction_lease = false;
-        }
-        Ok(())
+    /// 在事务内为单次 `COPY ... TO STDOUT` 指定调度、错误处置和排空预算。
+    pub async fn copy_out_with(
+        &mut self,
+        sql: &str,
+        limits: CopyOutLimits,
+        options: QueryOptions,
+    ) -> Result<CopyOut<'_, T>, Error> {
+        self.active_connection()?
+            .copy_out_with(sql, limits, options)
+            .await
     }
 }
 
-fn ends_transaction(command: TxCommand<'_>) -> bool {
-    matches!(
-        command,
-        TxCommand::Commit { .. } | TxCommand::Rollback { .. }
-    )
-}
-
-fn expected_status(command: ControlRequest) -> TransactionStatus {
-    match command {
-        ControlRequest::Commit { chain: false } | ControlRequest::Rollback { chain: false } => {
-            TransactionStatus::Idle
-        }
-        _ => TransactionStatus::InTransaction,
-    }
-}
-
-fn matches_expected_tag(command: ControlRequest, tag: ControlKind) -> bool {
-    matches!(
-        (command, tag),
-        (ControlRequest::Begin, ControlKind::Begin)
-            | (
-                ControlRequest::Commit { .. },
-                ControlKind::Commit | ControlKind::Rollback
-            )
-            | (
-                ControlRequest::Rollback { .. } | ControlRequest::RollbackTo,
-                ControlKind::Rollback
-            )
-            | (ControlRequest::Savepoint, ControlKind::Savepoint)
-            | (ControlRequest::Release, ControlKind::Release)
-    )
-}
-
-#[cfg(test)]
-mod local_resource_tests {
-    use super::*;
-    use crate::{AuthenticationPolicy, SendPolicy, TcpConfig, TcpNoDelay, TcpOptions};
-
-    fn ready_session<T: crate::transport::WireOps>(
-        transport: T,
-        status: TransactionStatus,
-    ) -> Session<T> {
-        let config = TcpConfig::plaintext(
-            "127.0.0.1:5432".parse().unwrap(),
-            "resource_fixture",
-            "resource_fixture",
-            AuthenticationPolicy::AllowAuthenticationOk,
-            crate::WireLimits {
-                receive_capacity: 64,
-                max_frame_len: 63,
-                max_request_len: 64,
-                max_messages_per_request: 8,
-            },
-            TcpOptions {
-                send_policy: SendPolicy::BeforeBufferedRead,
-                no_delay: TcpNoDelay::Enabled,
-                #[cfg(target_os = "linux")]
-                receive_buffer: crate::expert::linux::TcpReceiveBufferPolicy::SystemManaged,
-            },
-        );
-        let (mut session, _) = Session::from_transport(transport, config, 1);
-        // 在协议已 Ready 时继续验证本地传输完成，两者不能混为一谈。
-        session.active = false;
-        session.remaining_boundaries = 0;
-        session.transaction_lease = true;
-        session.transaction_status = status;
-        session.transaction_end = Some(TransactionEnd::Committed);
-        session
+impl<T: WireTransport> Executor for Transaction<'_, T> {
+    #[inline]
+    fn default_query_options(&self) -> QueryOptions {
+        self.conn.default_query_options()
     }
 
-    fn assert_fact<T: WireTransport>(transaction: &Transaction<'_, T>, status: TransactionStatus) {
-        assert_eq!(transaction.transaction_status(), status);
-        assert!(transaction.session.transaction_lease);
-        assert_eq!(
-            transaction.session.transaction_end,
-            Some(TransactionEnd::Committed)
-        );
+    #[inline]
+    async fn prepare(&mut self, sql: &str) -> Result<PreparedStatement, Error> {
+        self.active_connection()?.prepare(sql).await
     }
 
-    #[test]
-    fn transaction_controls_preserve_pending_native_packet_and_end_facts() {
-        use std::{
-            io,
-            net::{TcpListener, TcpStream},
-        };
-        for status in [
-            TransactionStatus::InTransaction,
-            TransactionStatus::FailedTransaction,
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (peer, _) = listener.accept().unwrap();
-            peer.set_nonblocking(true).unwrap();
-            let runtime = compio::runtime::Runtime::new().unwrap();
-            runtime.block_on(async {
-                let socket = compio::net::TcpStream::from_std(socket).unwrap();
-                let mut transport = crate::transport::Transport::new(socket, 64, 63, 64).unwrap();
-                transport.begin_send(b"unretired native packet".to_vec()).unwrap();
-                let mut session = ready_session(transport, status);
-                let mut transaction = Transaction { session: &mut session };
-                assert!(matches!(transaction.set_send_policy(SendPolicy::CoalesceBuffered), Err(Error::Busy)));
-                assert!(matches!(transaction.trim_send_buffer(), Err(Error::Busy)));
-                #[cfg(feature = "window-cache")]
-                assert!(matches!(transaction.set_window_send_cache(crate::expert::WindowSendCache::ReleaseAfterWindow), Err(Error::Busy)));
-                assert_eq!(transaction.send_policy(), SendPolicy::BeforeBufferedRead);
-                assert_fact(&transaction, status);
-                let mut byte = [0];
-                assert!(matches!(peer.peek(&mut byte), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
-                transaction.session.transport.finish_send().await.unwrap();
-                transaction.set_send_policy(SendPolicy::CoalesceBuffered).unwrap();
-                assert!(transaction.trim_send_buffer().unwrap() > 0);
-                assert_fact(&transaction, status);
-                transaction.session.transaction_status = TransactionStatus::Idle;
-                assert!(matches!(transaction.set_send_policy(SendPolicy::BeforeBufferedRead), Err(Error::Unsupported(_))));
-                assert!(matches!(transaction.trim_send_buffer(), Err(Error::Unsupported(_))));
-                assert_fact(&transaction, TransactionStatus::Idle);
-                drop(transaction);
-                assert!(session.transaction_lease);
-                session.transport.close().await.unwrap();
-            });
-        }
+    #[inline]
+    async fn prepare_with(
+        &mut self,
+        sql: &str,
+        param_types: &[Oid],
+        storage: PreparedStatementStorage,
+        result_formats: ResultFormats,
+    ) -> Result<PreparedStatement, Error> {
+        self.active_connection()?
+            .prepare_with(sql, param_types, storage, result_formats)
+            .await
     }
 
-    #[cfg(feature = "tls")]
-    mod buffered {
-        use super::*;
-        use futures_util::io::AsyncWrite;
-        use std::{
-            cell::Cell,
-            io,
-            pin::Pin,
-            rc::Rc,
-            task::{Context, Poll, Waker},
-        };
+    #[inline]
+    async fn prepare_batch(
+        &mut self,
+        specs: &[PrepareSpec<'_>],
+    ) -> Result<Vec<PreparedStatement>, Error> {
+        self.active_connection()?.prepare_batch(specs).await
+    }
 
-        struct DeferredFlush {
-            ready: Rc<Cell<bool>>,
-            writes: Rc<Cell<usize>>,
-            flushes: Rc<Cell<usize>>,
-        }
-        impl AsyncWrite for DeferredFlush {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                bytes: &[u8],
-            ) -> Poll<io::Result<usize>> {
-                self.writes.set(self.writes.get() + 1);
-                Poll::Ready(Ok(bytes.len()))
-            }
-            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                self.flushes.set(self.flushes.get() + 1);
-                if self.ready.get() {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
-                }
-            }
-            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-                panic!("local TX resource controls must not close");
-            }
-        }
-        impl crate::buffered::ManagedStream for DeferredFlush {
-            fn plaintext(&mut self) -> io::Result<&[u8]> {
-                panic!("local TX resource controls must not inspect plaintext");
-            }
+    #[inline]
+    async fn close_statement(&mut self, stmt: &PreparedStatement) -> Result<(), Error> {
+        self.active_connection()?.close_statement(stmt).await
+    }
 
-            fn consume_plaintext(&mut self, _: usize) -> Result<(), Error> {
-                panic!("local TX resource controls must not consume plaintext");
-            }
+    #[inline]
+    async fn close_statements(&mut self, stmts: &[&PreparedStatement]) -> Result<(), Error> {
+        self.active_connection()?.close_statements(stmts).await
+    }
 
-            fn poll_plaintext(&mut self, _: &mut Context<'_>) -> Poll<io::Result<usize>> {
-                panic!("local TX resource controls must not read");
-            }
+    #[inline]
+    async fn execute(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+    ) -> Result<QueryCompletion, Error> {
+        self.active_connection()?.execute(stmt, params).await
+    }
 
-            async fn dispose(self) -> Result<(), Error> {
-                Ok(())
-            }
-        }
+    #[inline]
+    async fn execute_with(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        options: QueryOptions,
+    ) -> Result<QueryCompletion, Error> {
+        self.active_connection()?
+            .execute_with(stmt, params, options)
+            .await
+    }
 
-        #[test]
-        fn transaction_controls_do_not_flush_or_release_pending_tls_backing() {
-            for status in [
-                TransactionStatus::InTransaction,
-                TransactionStatus::FailedTransaction,
-            ] {
-                let ready = Rc::new(Cell::new(false));
-                let writes = Rc::new(Cell::new(0));
-                let flushes = Rc::new(Cell::new(0));
-                let stream = DeferredFlush {
-                    ready: ready.clone(),
-                    writes: writes.clone(),
-                    flushes: flushes.clone(),
-                };
-                let mut transport =
-                    crate::buffered::BufferedTransport::new(stream, 64, 63, 64).unwrap();
-                transport.begin_send(b"pending TLS flush".to_vec()).unwrap();
-                let mut context = Context::from_waker(Waker::noop());
-                assert!(transport.poll_finish_send(&mut context).is_pending());
-                let before = (writes.get(), flushes.get());
-                let mut session = ready_session(transport, status);
-                let mut transaction = Transaction {
-                    session: &mut session,
-                };
-                assert!(matches!(
-                    transaction.set_send_policy(SendPolicy::CoalesceBuffered),
-                    Err(Error::Busy)
-                ));
-                assert!(matches!(transaction.trim_send_buffer(), Err(Error::Busy)));
-                #[cfg(feature = "window-cache")]
-                assert!(matches!(
-                    transaction
-                        .set_window_send_cache(crate::expert::WindowSendCache::ReleaseAfterWindow),
-                    Err(Error::Busy)
-                ));
-                assert_eq!((writes.get(), flushes.get()), before);
-                assert_eq!(transaction.send_policy(), SendPolicy::BeforeBufferedRead);
-                assert_fact(&transaction, status);
-                ready.set(true);
-                assert!(matches!(
-                    transaction.session.transport.poll_finish_send(&mut context),
-                    Poll::Ready(Ok(()))
-                ));
-                transaction
-                    .set_send_policy(SendPolicy::CoalesceBuffered)
-                    .unwrap();
-                assert!(transaction.trim_send_buffer().unwrap() > 0);
-                assert_eq!(transaction.trim_send_buffer().unwrap(), 0);
-                assert_fact(&transaction, status);
-            }
-        }
+    #[inline]
+    async fn query_one<V: for<'a> Decode<'a>>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+    ) -> Result<V, Error> {
+        self.active_connection()?.query_one(stmt, params).await
+    }
+
+    #[inline]
+    async fn query_one_with<V: for<'a> Decode<'a>>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        options: QueryOptions,
+    ) -> Result<V, Error> {
+        self.active_connection()?
+            .query_one_with(stmt, params, options)
+            .await
+    }
+
+    #[inline]
+    async fn query_opt<V: for<'a> Decode<'a>>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+    ) -> Result<Option<V>, Error> {
+        self.active_connection()?.query_opt(stmt, params).await
+    }
+
+    #[inline]
+    async fn query_opt_with<V: for<'a> Decode<'a>>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        options: QueryOptions,
+    ) -> Result<Option<V>, Error> {
+        self.active_connection()?
+            .query_opt_with(stmt, params, options)
+            .await
+    }
+
+    #[inline]
+    async fn query_for_each<F>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        visitor: F,
+    ) -> Result<QueryCompletion, Error>
+    where
+        F: FnMut(RowView<'_>) -> Result<(), Error>,
+    {
+        self.active_connection()?
+            .query_for_each(stmt, params, visitor)
+            .await
+    }
+
+    #[inline]
+    async fn query_for_each_with<F>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        options: QueryOptions,
+        visitor: F,
+    ) -> Result<QueryCompletion, Error>
+    where
+        F: FnMut(RowView<'_>) -> Result<(), Error>,
+    {
+        self.active_connection()?
+            .query_for_each_with(stmt, params, options, visitor)
+            .await
+    }
+
+    #[inline]
+    async fn query_collect_into<A: Allocator>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        batch: &mut OwnedBatch<A>,
+    ) -> Result<QueryCompletion, Error> {
+        self.active_connection()
+            .inspect_err(|_| batch.clear_for_reuse())?
+            .query_collect_into(stmt, params, batch)
+            .await
+    }
+
+    #[inline]
+    async fn query_collect_into_with<A: Allocator>(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Parameter<'_>],
+        options: QueryOptions,
+        batch: &mut OwnedBatch<A>,
+    ) -> Result<QueryCompletion, Error> {
+        self.active_connection()
+            .inspect_err(|_| batch.clear_for_reuse())?
+            .query_collect_into_with(stmt, params, options, batch)
+            .await
+    }
+
+    #[inline]
+    async fn simple_execute(&mut self, sql: &str) -> Result<QueryCompletion, Error> {
+        self.active_connection()?.simple_execute(sql).await
+    }
+
+    #[inline]
+    async fn simple_execute_with(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<QueryCompletion, Error> {
+        self.active_connection()?
+            .simple_execute_with(sql, options)
+            .await
+    }
+
+    #[inline]
+    async fn simple_collect_into_with<A: Allocator>(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+        batch: &mut OwnedBatch<A>,
+    ) -> Result<QueryCompletion, Error> {
+        self.active_connection()
+            .inspect_err(|_| batch.clear_for_reuse())?
+            .simple_collect_into_with(sql, options, batch)
+            .await
+    }
+
+    #[inline]
+    async fn pipeline_collect(
+        &mut self,
+        requests: &[PipelineRequest<'_>],
+        options: PipelineOptions,
+        max_result_bytes_per_member: usize,
+    ) -> Result<Vec<PipelineItemOutcome>, Error> {
+        let conn = self.active_connection()?;
+        super::pipeline::execute_pipeline_collect::<true, _>(
+            &mut conn.transport,
+            &mut conn.core,
+            &mut conn.registry,
+            requests,
+            options,
+            max_result_bytes_per_member,
+        )
+        .await
+    }
+
+    #[inline]
+    async fn pipeline_window<S, R, C>(
+        &mut self,
+        options: PipelineOptions,
+        source: S,
+        on_row: R,
+        on_member_done: C,
+    ) -> Result<(), Error>
+    where
+        S: FnMut(&mut PipelineStage<'_>) -> Result<PipelineSupply, Error>,
+        R: FnMut(usize, RowView<'_>) -> Result<PipelineControl, Error>,
+        C: FnMut(usize, PipelineMemberEvent) -> Result<PipelineControl, Error>,
+    {
+        let conn = self.active_connection()?;
+        super::pipeline::execute_pipeline_window::<true, _, _, _, _>(
+            &mut conn.transport,
+            &mut conn.core,
+            &mut conn.registry,
+            options,
+            source,
+            on_row,
+            on_member_done,
+        )
+        .await
+    }
+
+    #[inline]
+    fn reuse_state(&self) -> ReuseState {
+        self.conn.reuse_state()
+    }
+
+    #[inline]
+    fn transaction_status(&self) -> TransactionStatus {
+        self.conn.transaction_status()
+    }
+
+    #[inline]
+    fn server_info(&self) -> &crate::client::ServerInfo {
+        self.conn.server_info()
+    }
+
+    #[inline]
+    fn parameter_status(&self, name: &str) -> Option<&str> {
+        self.conn.parameter_status(name)
+    }
+
+    #[inline]
+    fn send_policy(&self) -> crate::config::SendPolicy {
+        self.conn.send_policy()
+    }
+
+    #[inline]
+    fn set_send_policy(&mut self, policy: crate::config::SendPolicy) -> Result<(), Error> {
+        self.active_connection()?.set_send_policy(policy)
     }
 }

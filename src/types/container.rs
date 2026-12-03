@@ -1,825 +1,1039 @@
-//! 数组、复合类型、区间及多区间的借用视图和有界编码。
+//! PostgreSQL 二进制容器（数组、命名复合类型、匿名 `record`、区间与多区间）的零拷贝视图与编码器。
+//!
+//! 所有视图均在 `parse` 时一次性完成结构与边界校验，校验通过后的迭代器均为不可失败的 [`ExactSizeIterator`]。
 
 use std::ops::Bound;
 
 use super::{
-    CodecError, EncodedValue, Format, Oid, Parameter, RawValue, ValueCursor, add_length,
-    append_payload, value_storage,
+    CodecError, EncodedValue, Format, Oid, Parameter, RawValue, add_length, value_storage,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 数组类型与其元素 OID 的绑定布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArrayLayout {
+    /// 数组类型自身 OID。
     pub oid: Oid,
+    /// 元素类型 OID。
     pub element_oid: Oid,
 }
 
-impl ArrayLayout {
-    /// 将已解析的数组元数据转换为二进制数组布局。
-    #[cfg(feature = "postgres-types")]
-    pub fn from_postgres_type(ty: &postgres_types::Type) -> Option<Self> {
-        match ty.kind() {
-            postgres_types::Kind::Array(element) => Some(Self {
-                oid: Oid(ty.oid()),
-                element_oid: Oid(element.oid()),
-            }),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 单维数组的尺寸与下界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArrayDimension {
+    /// 本维元素长度（规范化非空数组中须大于 0）。
     pub len: i32,
+    /// 本维下界（PostgreSQL 默认 1）。
     pub lower_bound: i32,
 }
 
-#[derive(Debug, Clone, Copy)]
+// PostgreSQL 的 MAXDIM 为 6，ArrayCheckBounds 要求每维的下界加长度仍可用 i32 表示。
+const MAX_ARRAY_DIMENSIONS: usize = 6;
+
+impl ArrayDimension {
+    fn element_count(self) -> Result<usize, CodecError> {
+        if self.len <= 0 {
+            return Err(CodecError::Invalid(
+                "non-empty array dimension must be positive",
+            ));
+        }
+        if self.lower_bound.checked_add(self.len).is_none() {
+            return Err(CodecError::Invalid(
+                "array upper bound exceeds PostgreSQL subscript range",
+            ));
+        }
+        usize::try_from(self.len).map_err(|_| CodecError::Limit("array dimension exceeds usize"))
+    }
+}
+
+/// 已整帧校验的二进制 PostgreSQL 数组视图，借用维度与元素字节切片。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArrayView<'a> {
-    layout: ArrayLayout,
-    raw: &'a [u8],
-    dimensions: &'a [u8],
-    values: &'a [u8],
-    count: usize,
+    element_oid: Oid,
+    has_null: bool,
+    dims_bytes: &'a [u8],
+    element_count: usize,
+    elements_bytes: &'a [u8],
 }
 
 impl<'a> ArrayView<'a> {
-    pub fn parse(value: RawValue<'a>, layout: ArrayLayout) -> Result<Self, CodecError> {
-        Self::parse_with(value, layout, |_| Ok(()))
-    }
-
-    /// 按协议顺序一次校验并访问所有元素。回调先接收合法前缀，随后才可能发现损坏的尾部。
-    pub fn visit(
-        value: RawValue<'a>,
-        layout: ArrayLayout,
-        on_value: impl FnMut(RawValue<'a>) -> Result<(), CodecError>,
-    ) -> Result<(), CodecError> {
-        Self::parse_with(value, layout, on_value).map(|_| ())
-    }
-
-    fn parse_with(
-        value: RawValue<'a>,
-        layout: ArrayLayout,
-        mut on_value: impl FnMut(RawValue<'a>) -> Result<(), CodecError>,
-    ) -> Result<Self, CodecError> {
-        if layout.oid.0 == 0 || layout.element_oid.0 == 0 {
-            return Err(CodecError::Invalid("array layout requires resolved OIDs"));
-        }
-        let raw = value.non_null(&[layout.oid], true)?;
-        let mut cursor = ValueCursor::new(raw);
-        let dimensions_count = usize::try_from(cursor.i32()?)
-            .map_err(|_| CodecError::Invalid("negative array dimension count"))?;
-        // 维度上限取自 PostgreSQL 19 的 src/include/utils/array.h 中的 MAXDIM。
-        if dimensions_count > 6 {
+    /// 校验并解析二进制数组载荷（严格拒绝 `ndim > 0` 且任一维度长度为 0 的非规范输入）。
+    pub fn parse(layout: ArrayLayout, value: RawValue<'a>) -> Result<Self, CodecError> {
+        let bytes = value.non_null(&[layout.oid], true)?;
+        let (&[n0, n1, n2, n3, f0, f1, f2, f3, o0, o1, o2, o3], rest) = bytes
+            .split_first_chunk::<12>()
+            .ok_or_else(|| CodecError::Invalid("truncated array header"))?;
+        let ndim_raw = i32::from_be_bytes([n0, n1, n2, n3]);
+        let ndim =
+            usize::try_from(ndim_raw).map_err(|_| CodecError::Invalid("negative array ndim"))?;
+        if ndim > MAX_ARRAY_DIMENSIONS {
             return Err(CodecError::Invalid(
-                "array exceeds PostgreSQL's six dimensions",
+                "array exceeds PostgreSQL dimension limit",
             ));
         }
-        let has_nulls = match cursor.i32()? {
+        let flags = i32::from_be_bytes([f0, f1, f2, f3]);
+        let has_null = match flags {
             0 => false,
             1 => true,
-            _ => return Err(CodecError::Invalid("invalid array NULL flag")),
+            _ => return Err(CodecError::Invalid("invalid array has_null flag")),
         };
-        if Oid(cursor.u32()?) != layout.element_oid {
-            return Err(CodecError::Invalid(
-                "array element OID differs from its resolved layout",
-            ));
-        }
-        let dimensions = cursor.take(dimensions_count * 8)?;
-        let mut dimension_cursor = ValueCursor::new(dimensions);
-        let mut count = usize::from(dimensions_count != 0);
-        for _ in 0..dimensions_count {
-            let len = dimension_cursor.i32()?;
-            let lower_bound = dimension_cursor.i32()?;
-            let len_usize = validate_dimension(ArrayDimension { len, lower_bound })?;
-            count = count
-                .checked_mul(len_usize)
-                .ok_or(CodecError::Limit("array element count overflow"))?;
-        }
-        let values = cursor.remaining();
-        if count > values.len() / 4 {
-            return Err(CodecError::Invalid(
-                "array count cannot fit in its value bytes",
-            ));
-        }
-        for _ in 0..count {
-            let bytes = cursor.nullable()?;
-            if bytes.is_none() && !has_nulls {
-                return Err(CodecError::Invalid(
-                    "array NULL element contradicts its header",
-                ));
-            }
-            on_value(RawValue {
-                oid: layout.element_oid,
+        let elem_oid = Oid(u32::from_be_bytes([o0, o1, o2, o3]));
+        if elem_oid != layout.element_oid {
+            return Err(CodecError::WrongType {
+                oid: elem_oid,
                 format: Format::Binary,
-                bytes,
-            })?;
+            });
         }
-        cursor.finish()?;
+        let dims_len = ndim
+            .checked_mul(8)
+            .ok_or_else(|| CodecError::Invalid("array dimension header overflow"))?;
+        let (dims_bytes, elements_bytes) = rest
+            .split_at_checked(dims_len)
+            .ok_or_else(|| CodecError::Invalid("truncated array dimensions"))?;
+
+        let mut element_count = if ndim == 0 { 0_usize } else { 1_usize };
+        for chunk in dims_bytes.as_chunks::<8>().0 {
+            let dimension = ArrayDimension {
+                len: i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                lower_bound: i32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            };
+            let dim_usize = dimension.element_count()?;
+            element_count = element_count
+                .checked_mul(dim_usize)
+                .ok_or_else(|| CodecError::Invalid("array element count overflow"))?;
+        }
+
+        // 预先完成整块元素扫描校验，保证迭代阶段零错且满足 ExactSizeIterator。
+        let mut cursor = elements_bytes;
+        for _ in 0..element_count {
+            let (&len_bytes, after_len) = cursor
+                .split_first_chunk::<4>()
+                .ok_or_else(|| CodecError::Invalid("truncated array element length"))?;
+            let len = i32::from_be_bytes(len_bytes);
+            if len < 0 {
+                if len == -1 {
+                    if !has_null {
+                        return Err(CodecError::Invalid(
+                            "NULL element present when array has_null flag is 0",
+                        ));
+                    }
+                    cursor = after_len;
+                    continue;
+                }
+                return Err(CodecError::Invalid("invalid negative array element length"));
+            }
+            let len = usize::try_from(len)
+                .map_err(|_| CodecError::Invalid("invalid negative array element length"))?;
+            cursor = after_len
+                .get(len..)
+                .ok_or_else(|| CodecError::Invalid("truncated array element payload"))?;
+        }
+        if !cursor.is_empty() {
+            return Err(CodecError::Invalid("trailing bytes in array payload"));
+        }
+
         Ok(Self {
-            layout,
-            raw,
-            dimensions,
-            values,
-            count,
+            element_oid: elem_oid,
+            has_null,
+            dims_bytes,
+            element_count,
+            elements_bytes,
         })
     }
-    pub fn layout(self) -> ArrayLayout {
-        self.layout
+
+    /// 元素类型 OID。
+    #[must_use]
+    #[inline]
+    pub const fn element_oid(&self) -> Oid {
+        self.element_oid
     }
-    pub fn len(self) -> usize {
-        self.count
+
+    /// 头部声明是否允许含 NULL 元素。
+    #[must_use]
+    #[inline]
+    pub const fn has_null(&self) -> bool {
+        self.has_null
     }
-    pub fn is_empty(self) -> bool {
-        self.count == 0
+
+    /// 维度数。
+    #[must_use]
+    #[inline]
+    pub const fn ndim(&self) -> usize {
+        self.dims_bytes.len() / 8
     }
+
+    /// 元素总个数。
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.element_count
+    }
+
+    /// 是否为空数组。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.element_count == 0
+    }
+
+    /// 迭代各维度定义。
     pub fn dimensions(
-        self,
-    ) -> impl ExactSizeIterator<Item = ArrayDimension> + DoubleEndedIterator + 'a {
-        self.dimensions
+        &self,
+    ) -> impl ExactSizeIterator<Item = ArrayDimension>
+    + DoubleEndedIterator
+    + std::iter::FusedIterator
+    + Clone
+    + 'a {
+        self.dims_bytes
             .as_chunks::<8>()
             .0
             .iter()
-            .map(|chunk| ArrayDimension {
-                len: i32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
-                lower_bound: i32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            .map(|c| ArrayDimension {
+                len: i32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+                lower_bound: i32::from_be_bytes([c[4], c[5], c[6], c[7]]),
             })
     }
-    pub fn values(self) -> ArrayValues<'a> {
+
+    /// 不可失败地迭代全部元素。
+    #[must_use]
+    #[inline]
+    pub const fn values(&self) -> ArrayValues<'a> {
         ArrayValues {
-            cursor: ValueCursor::new(self.values),
-            remaining: self.count,
-            oid: self.layout.element_oid,
-        }
-    }
-    pub fn raw_value(self) -> RawValue<'a> {
-        RawValue {
-            oid: self.layout.oid,
-            format: Format::Binary,
-            bytes: Some(self.raw),
+            element_oid: self.element_oid,
+            bytes: self.elements_bytes,
+            remaining: self.element_count,
         }
     }
 }
 
+/// [`ArrayView`] 的不可失败精确长度迭代器。
+#[derive(Debug, Clone)]
 pub struct ArrayValues<'a> {
-    cursor: ValueCursor<'a>,
+    element_oid: Oid,
+    bytes: &'a [u8],
     remaining: usize,
-    oid: Oid,
 }
 
 impl<'a> Iterator for ArrayValues<'a> {
-    type Item = Result<RawValue<'a>, CodecError>;
+    type Item = RawValue<'a>;
+
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
         }
-        self.remaining -= 1;
-        let result = self.cursor.nullable().map(|bytes| RawValue {
-            oid: self.oid,
-            format: Format::Binary,
-            bytes,
-        });
-        if result.is_err() {
-            self.remaining = 0;
-        }
-        Some(result)
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl ExactSizeIterator for ArrayValues<'_> {}
-
-fn validate_dimension(dimension: ArrayDimension) -> Result<usize, CodecError> {
-    let length = usize::try_from(dimension.len)
-        .map_err(|_| CodecError::Invalid("negative array dimension length"))?;
-    // PostgreSQL 的 ArrayCheckBounds 校验开区间的上界。
-    if dimension.lower_bound.checked_add(dimension.len).is_none() {
-        return Err(CodecError::Invalid("array subscript range overflow"));
-    }
-    Ok(length)
-}
-
-/// 按协议顺序保存复合类型及其字段的 OID。应用可在开发期声明字段布局，
-/// 启动时验证目标数据库的目录并取得顶层 OID，然后在该数据库内复用布局。
-/// 部署更改类型定义的迁移后须重新预热。
-///
-/// 以下示例针对迁移创建的 `app.score(label text, points int4)`。一次查询同时确认字段名、
-/// 顺序和类型。类型不存在或布局不匹配时，预热返回错误，服务可以在接纳流量前发现问题。
-///
-/// ```no_run
-/// use compio_postgres::{
-///     Client, Error, OnError, ResultFormats, WireTransport,
-///     types::{CompositeLayout, Format, Oid},
-/// };
-///
-/// async fn load_score<T: WireTransport>(client: &mut Client<T>) -> Result<CompositeLayout, Error> {
-///     let sql = r#"
-///         SELECT t.oid
-///         FROM pg_catalog.pg_type AS t
-///         JOIN pg_catalog.pg_attribute AS a ON a.attrelid = t.typrelid
-///         WHERE t.oid = pg_catalog.to_regtype('app.score') AND t.typtype = 'c'
-///           AND a.attnum > 0 AND NOT a.attisdropped
-///         GROUP BY t.oid
-///         HAVING array_agg(a.attname::text ORDER BY a.attnum) = ARRAY['label', 'points']
-///            AND array_agg(a.atttypid ORDER BY a.attnum)
-///                = ARRAY['pg_catalog.text'::regtype::oid, 'pg_catalog.int4'::regtype::oid]
-///     "#;
-///     let oid = client.one_shot(sql, &[], ResultFormats::All(Format::Binary))
-///         .one::<u32>(OnError::RecoverExplicitly).await?;
-///     Ok(CompositeLayout { oid: Oid(oid), fields: Box::new([Oid::TEXT, Oid::INT4]) })
-/// }
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompositeLayout {
-    pub oid: Oid,
-    pub fields: Box<[Oid]>,
-}
-
-impl CompositeLayout {
-    /// 以已解析的复合类型元数据构造可复用的协议布局。
-    #[cfg(feature = "postgres-types")]
-    pub fn from_postgres_type(ty: &postgres_types::Type) -> Option<Self> {
-        let postgres_types::Kind::Composite(fields) = ty.kind() else {
-            return None;
-        };
-        Some(Self {
-            oid: Oid(ty.oid()),
-            fields: fields
-                .iter()
-                .map(|field| Oid(field.type_().oid()))
-                .collect(),
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CompositeView<'a, 'm> {
-    layout: &'m CompositeLayout,
-    raw: &'a [u8],
-    fields: &'a [u8],
-}
-
-impl<'a, 'm> CompositeView<'a, 'm> {
-    pub fn parse(value: RawValue<'a>, layout: &'m CompositeLayout) -> Result<Self, CodecError> {
-        Self::parse_with(value, layout, |_| Ok(()))
-    }
-
-    /// 按协议顺序一次校验并访问所有字段。回调先接收合法前缀，随后才可能发现损坏的尾部。
-    pub fn visit(
-        value: RawValue<'a>,
-        layout: &'m CompositeLayout,
-        on_field: impl FnMut(RawValue<'a>) -> Result<(), CodecError>,
-    ) -> Result<(), CodecError> {
-        Self::parse_with(value, layout, on_field).map(|_| ())
-    }
-
-    fn parse_with(
-        value: RawValue<'a>,
-        layout: &'m CompositeLayout,
-        mut on_field: impl FnMut(RawValue<'a>) -> Result<(), CodecError>,
-    ) -> Result<Self, CodecError> {
-        if layout.oid.0 == 0 {
-            return Err(CodecError::Invalid(
-                "composite layout requires a resolved OID",
-            ));
-        }
-        let raw = value.non_null(&[layout.oid], true)?;
-        let mut cursor = ValueCursor::new(raw);
-        let count = usize::try_from(cursor.i32()?)
-            .map_err(|_| CodecError::Invalid("negative composite field count"))?;
-        if count != layout.fields.len() {
-            return Err(CodecError::Invalid(
-                "composite field count differs from its resolved layout",
-            ));
-        }
-        let fields = cursor.remaining();
-        if count > fields.len() / 8 {
-            return Err(CodecError::Invalid(
-                "composite field count cannot fit in its body",
-            ));
-        }
-        for &oid in &layout.fields {
-            if Oid(cursor.u32()?) != oid || oid.0 == 0 {
-                return Err(CodecError::Invalid(
-                    "composite field OID differs from its resolved layout",
-                ));
-            }
-            on_field(RawValue {
-                oid,
+        let (&len_bytes, rest) = self.bytes.split_first_chunk::<4>()?;
+        let len = i32::from_be_bytes(len_bytes);
+        self.remaining = self.remaining.saturating_sub(1);
+        if len < 0 {
+            self.bytes = rest;
+            return Some(RawValue {
+                oid: self.element_oid,
                 format: Format::Binary,
-                bytes: cursor.nullable()?,
-            })?;
-        }
-        cursor.finish()?;
-        Ok(Self {
-            layout,
-            raw,
-            fields,
-        })
-    }
-    pub fn len(self) -> usize {
-        self.layout.fields.len()
-    }
-    pub fn is_empty(self) -> bool {
-        self.layout.fields.is_empty()
-    }
-    pub fn fields(self) -> CompositeFields<'a> {
-        CompositeFields {
-            cursor: ValueCursor::new(self.fields),
-            remaining: self.len(),
-        }
-    }
-    pub fn raw_value(self) -> RawValue<'a> {
-        RawValue {
-            oid: self.layout.oid,
-            format: Format::Binary,
-            bytes: Some(self.raw),
-        }
-    }
-}
-
-pub struct CompositeFields<'a> {
-    cursor: ValueCursor<'a>,
-    remaining: usize,
-}
-
-impl<'a> Iterator for CompositeFields<'a> {
-    type Item = Result<RawValue<'a>, CodecError>;
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        self.remaining -= 1;
-        let result = (|| {
-            Ok(RawValue {
-                oid: Oid(self.cursor.u32()?),
-                format: Format::Binary,
-                bytes: self.cursor.nullable()?,
-            })
-        })();
-        if result.is_err() {
-            self.remaining = 0;
-        }
-        Some(result)
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
-}
-
-impl ExactSizeIterator for CompositeFields<'_> {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RangeLayout {
-    pub oid: Oid,
-    pub subtype_oid: Oid,
-}
-
-impl RangeLayout {
-    /// 由已解析的区间类型取得区间与子类型的 OID。
-    #[cfg(feature = "postgres-types")]
-    pub fn from_postgres_type(ty: &postgres_types::Type) -> Option<Self> {
-        let postgres_types::Kind::Range(subtype) = ty.kind() else {
-            return None;
-        };
-        Some(Self {
-            oid: Oid(ty.oid()),
-            subtype_oid: Oid(subtype.oid()),
-        })
-    }
-}
-
-const RANGE_EMPTY: u8 = 0x01;
-const RANGE_LOWER_INCLUDED: u8 = 0x02;
-const RANGE_UPPER_INCLUDED: u8 = 0x04;
-const RANGE_LOWER_UNBOUNDED: u8 = 0x08;
-const RANGE_UPPER_UNBOUNDED: u8 = 0x10;
-const RANGE_FLAGS: u8 = RANGE_EMPTY
-    | RANGE_LOWER_INCLUDED
-    | RANGE_UPPER_INCLUDED
-    | RANGE_LOWER_UNBOUNDED
-    | RANGE_UPPER_UNBOUNDED;
-
-/// 区间的借用值。有限边界须提供子类型的非空二进制值。
-#[derive(Debug, Clone, Copy)]
-pub enum RangeValue<'a> {
-    Empty,
-    Bounds {
-        lower: Bound<RawValue<'a>>,
-        upper: Bound<RawValue<'a>>,
-    },
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct RangeView<'a> {
-    layout: RangeLayout,
-    raw: &'a [u8],
-    empty: bool,
-    lower: Bound<&'a [u8]>,
-    upper: Bound<&'a [u8]>,
-}
-
-impl<'a> RangeView<'a> {
-    pub fn parse(value: RawValue<'a>, layout: RangeLayout) -> Result<Self, CodecError> {
-        if layout.oid.0 == 0 || layout.subtype_oid.0 == 0 {
-            return Err(CodecError::Invalid("range layout requires resolved OIDs"));
-        }
-        Self::parse_body(value.non_null(&[layout.oid], true)?, layout)
-    }
-
-    fn parse_body(raw: &'a [u8], layout: RangeLayout) -> Result<Self, CodecError> {
-        let mut cursor = ValueCursor::new(raw);
-        let flags = cursor.byte()?;
-        if flags & !RANGE_FLAGS != 0 {
-            return Err(CodecError::Invalid("range has unsupported wire flags"));
-        }
-        if flags & RANGE_EMPTY != 0 {
-            if flags != RANGE_EMPTY {
-                return Err(CodecError::Invalid("empty range has bound flags"));
-            }
-            cursor.finish()?;
-            return Ok(Self {
-                layout,
-                raw,
-                empty: true,
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
+                bytes: None,
             });
         }
-        let lower = parse_bound(
-            &mut cursor,
-            flags & RANGE_LOWER_UNBOUNDED != 0,
-            flags & RANGE_LOWER_INCLUDED != 0,
-        )?;
-        let upper = parse_bound(
-            &mut cursor,
-            flags & RANGE_UPPER_UNBOUNDED != 0,
-            flags & RANGE_UPPER_INCLUDED != 0,
-        )?;
-        cursor.finish()?;
-        Ok(Self {
-            layout,
-            raw,
-            empty: false,
-            lower,
-            upper,
+        let len = usize::try_from(len).ok()?;
+        let (elem, next) = rest.split_at_checked(len)?;
+        self.bytes = next;
+        Some(RawValue {
+            oid: self.element_oid,
+            format: Format::Binary,
+            bytes: Some(elem),
         })
     }
-    pub fn is_empty(self) -> bool {
-        self.empty
-    }
-    pub fn layout(self) -> RangeLayout {
-        self.layout
-    }
-    pub fn value(self) -> RangeValue<'a> {
-        if self.empty {
-            RangeValue::Empty
-        } else {
-            RangeValue::Bounds {
-                lower: self.value_bound(self.lower),
-                upper: self.value_bound(self.upper),
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if n >= self.remaining {
+            self.remaining = 0;
+            self.bytes = &[];
+            return None;
+        }
+        let mut cursor = self.bytes;
+        for _ in 0..n {
+            let (&len_bytes, rest) = cursor.split_first_chunk::<4>()?;
+            let len = i32::from_be_bytes(len_bytes);
+            if len < 0 {
+                cursor = rest;
+            } else {
+                let len = usize::try_from(len).ok()?;
+                cursor = rest.get(len..)?;
             }
         }
+        self.bytes = cursor;
+        self.remaining = self.remaining.saturating_sub(n);
+        self.next()
     }
-    fn value_bound(self, bound: Bound<&'a [u8]>) -> Bound<RawValue<'a>> {
-        bound.map(|bytes| RawValue {
-            oid: self.layout.subtype_oid,
-            format: Format::Binary,
-            bytes: Some(bytes),
-        })
-    }
-    pub fn raw_value(self) -> RawValue<'a> {
-        RawValue {
-            oid: self.layout.oid,
-            format: Format::Binary,
-            bytes: Some(self.raw),
-        }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
     }
 }
 
-fn parse_bound<'a>(
-    cursor: &mut ValueCursor<'a>,
-    unbounded: bool,
-    inclusive: bool,
-) -> Result<Bound<&'a [u8]>, CodecError> {
-    if unbounded {
-        if inclusive {
+impl ExactSizeIterator for ArrayValues<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl std::iter::FusedIterator for ArrayValues<'_> {}
+
+/// 编码一维或多维二进制数组（支持任意 [`Parameter`] 成员及 NULL 元素）。
+pub fn encode_array(
+    layout: ArrayLayout,
+    dimensions: &[ArrayDimension],
+    elements: &[Parameter<'_>],
+    max_bytes: usize,
+) -> Result<EncodedValue, CodecError> {
+    if dimensions.is_empty() {
+        if !elements.is_empty() {
             return Err(CodecError::Invalid(
-                "unbounded range bound cannot be inclusive",
+                "empty array dimensions require zero elements",
             ));
         }
-        return Ok(Bound::Unbounded);
+        let mut out = value_storage(12, max_bytes)?;
+        let [o0, o1, o2, o3] = layout.element_oid.0.to_be_bytes();
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, o0, o1, o2, o3]);
+        return EncodedValue::from_raw(layout.oid, Format::Binary, Some(out), max_bytes);
     }
-    let length = usize::try_from(cursor.i32()?)
-        .map_err(|_| CodecError::Invalid("finite range bound cannot be SQL NULL"))?;
-    let value = cursor.take(length)?;
-    Ok(if inclusive {
-        Bound::Included(value)
-    } else {
-        Bound::Excluded(value)
+
+    if dimensions.len() > MAX_ARRAY_DIMENSIONS {
+        return Err(CodecError::Invalid(
+            "array exceeds PostgreSQL dimension limit",
+        ));
+    }
+    let ndim = i32::try_from(dimensions.len())
+        .map_err(|_| CodecError::Limit("array ndim exceeds i32::MAX"))?;
+    let mut expected_count = 1_usize;
+    for dim in dimensions {
+        let d = dim.element_count()?;
+        expected_count = expected_count
+            .checked_mul(d)
+            .ok_or_else(|| CodecError::Limit("array element count overflow"))?;
+    }
+    if expected_count != elements.len() {
+        return Err(CodecError::Invalid(
+            "array element count does not match dimensions",
+        ));
+    }
+
+    let dims_bytes = dimensions
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| CodecError::Limit("array header overflow"))?;
+    let mut total = add_length(12, dims_bytes)?;
+    let mut has_null = false;
+    for elem in elements {
+        let elem_oid = elem.oid();
+        let (elem_fmt, enc_len) = if let Some((fmt, maybe_bytes)) = elem.fast_wire_slice() {
+            (fmt, maybe_bytes.map(<[u8]>::len))
+        } else {
+            let fmt = elem.format();
+            let len = elem
+                .encoded_len()
+                .map_err(|_| CodecError::Limit("array element length overflow"))?;
+            (fmt, len)
+        };
+        if elem_oid != layout.element_oid || (enc_len.is_some() && elem_fmt != Format::Binary) {
+            return Err(CodecError::WrongType {
+                oid: elem_oid,
+                format: elem_fmt,
+            });
+        }
+        total = add_length(total, 4)?;
+        if let Some(len) = enc_len {
+            let _ = i32::try_from(len)
+                .map_err(|_| CodecError::Limit("array element exceeds i32::MAX"))?;
+            total = add_length(total, len)?;
+        } else {
+            has_null = true;
+        }
+    }
+
+    let mut out = value_storage(total, max_bytes)?;
+    let [n0, n1, n2, n3] = ndim.to_be_bytes();
+    let [o0, o1, o2, o3] = layout.element_oid.0.to_be_bytes();
+    out.extend_from_slice(&[n0, n1, n2, n3, 0, 0, 0, u8::from(has_null), o0, o1, o2, o3]);
+    for dim in dimensions {
+        let [l0, l1, l2, l3] = dim.len.to_be_bytes();
+        let [lb0, lb1, lb2, lb3] = dim.lower_bound.to_be_bytes();
+        out.extend_from_slice(&[l0, l1, l2, l3, lb0, lb1, lb2, lb3]);
+    }
+    for elem in elements {
+        elem.write_wire_value(&mut out)
+            .map_err(|_| CodecError::Limit("failed to encode array element"))?;
+    }
+    EncodedValue::from_raw(layout.oid, Format::Binary, Some(out), max_bytes)
+}
+
+/// 命名复合类型布局（已知固定字段 OID 列表）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositeLayout<'a> {
+    /// 复合类型 OID。
+    pub oid: Oid,
+    /// 各字段的类型 OID 序列。
+    pub field_oids: &'a [Oid],
+}
+
+/// 已整帧校验的命名复合类型借用视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompositeView<'a> {
+    field_count: usize,
+    fields_bytes: &'a [u8],
+}
+
+impl<'a> CompositeView<'a> {
+    /// 单遍校验并解析二进制命名复合类型载荷（同步验证字段数、嵌入 OID 与载荷边界）。
+    pub fn parse(layout: CompositeLayout<'_>, value: RawValue<'a>) -> Result<Self, CodecError> {
+        let bytes = value.non_null(&[layout.oid], true)?;
+        let (&count_bytes, fields_bytes) = bytes
+            .split_first_chunk::<4>()
+            .ok_or_else(|| CodecError::Invalid("truncated record header"))?;
+        let count_raw = i32::from_be_bytes(count_bytes);
+        let field_count = usize::try_from(count_raw)
+            .map_err(|_| CodecError::Invalid("negative record field count"))?;
+        if field_count != layout.field_oids.len() {
+            return Err(CodecError::Invalid(
+                "composite field count does not match layout",
+            ));
+        }
+        let mut cursor = fields_bytes;
+        for &expected_oid in layout.field_oids {
+            let (&[o0, o1, o2, o3, l0, l1, l2, l3], rest) = cursor
+                .split_first_chunk::<8>()
+                .ok_or_else(|| CodecError::Invalid("truncated record field header"))?;
+            let actual_oid = Oid(u32::from_be_bytes([o0, o1, o2, o3]));
+            if actual_oid != expected_oid {
+                return Err(CodecError::WrongType {
+                    oid: actual_oid,
+                    format: Format::Binary,
+                });
+            }
+            let len = i32::from_be_bytes([l0, l1, l2, l3]);
+            if len < 0 {
+                if len == -1 {
+                    cursor = rest;
+                    continue;
+                }
+                return Err(CodecError::Invalid("negative record field length"));
+            }
+            let len = usize::try_from(len)
+                .map_err(|_| CodecError::Invalid("negative record field length"))?;
+            cursor = rest
+                .get(len..)
+                .ok_or_else(|| CodecError::Invalid("truncated record field payload"))?;
+        }
+        if !cursor.is_empty() {
+            return Err(CodecError::Invalid("trailing bytes in record payload"));
+        }
+        Ok(Self {
+            field_count,
+            fields_bytes,
+        })
+    }
+
+    /// 字段数。
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.field_count
+    }
+
+    /// 是否不含字段。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.field_count == 0
+    }
+
+    /// 不可失败地按字段序迭代。
+    #[must_use]
+    #[inline]
+    pub const fn fields(&self) -> CompositeFields<'a> {
+        CompositeFields(RecordFields {
+            bytes: self.fields_bytes,
+            remaining: self.field_count,
+        })
+    }
+}
+
+/// [`CompositeView`] 的不可失败精确长度字段迭代器。
+#[derive(Debug, Clone)]
+pub struct CompositeFields<'a>(RecordFields<'a>);
+
+impl<'a> Iterator for CompositeFields<'a> {
+    type Item = RawValue<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl ExactSizeIterator for CompositeFields<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl std::iter::FusedIterator for CompositeFields<'_> {}
+
+/// PostgreSQL 匿名 `record`（`Oid::RECORD = 2249`）借用视图，各字段自携带嵌入类型 OID。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordView<'a> {
+    field_count: usize,
+    fields_bytes: &'a [u8],
+}
+
+fn parse_record_body<'a>(bytes: &'a [u8]) -> Result<RecordView<'a>, CodecError> {
+    let (&count_bytes, fields_bytes) = bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| CodecError::Invalid("truncated record header"))?;
+    let count_raw = i32::from_be_bytes(count_bytes);
+    let field_count = usize::try_from(count_raw)
+        .map_err(|_| CodecError::Invalid("negative record field count"))?;
+    let mut cursor = fields_bytes;
+    for _ in 0..field_count {
+        let (&[_, _, _, _, l0, l1, l2, l3], rest) = cursor
+            .split_first_chunk::<8>()
+            .ok_or_else(|| CodecError::Invalid("truncated record field header"))?;
+        let len = i32::from_be_bytes([l0, l1, l2, l3]);
+        if len < 0 {
+            if len == -1 {
+                cursor = rest;
+                continue;
+            }
+            return Err(CodecError::Invalid("negative record field length"));
+        }
+        let len = usize::try_from(len)
+            .map_err(|_| CodecError::Invalid("negative record field length"))?;
+        cursor = rest
+            .get(len..)
+            .ok_or_else(|| CodecError::Invalid("truncated record field payload"))?;
+    }
+    if !cursor.is_empty() {
+        return Err(CodecError::Invalid("trailing bytes in record payload"));
+    }
+    Ok(RecordView {
+        field_count,
+        fields_bytes,
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MultiRangeLayout {
+impl<'a> RecordView<'a> {
+    /// 解析匿名 `Oid::RECORD`（2249）二进制载荷。
+    pub fn parse(value: RawValue<'a>) -> Result<Self, CodecError> {
+        let bytes = value.non_null(&[Oid::RECORD], true)?;
+        parse_record_body(bytes)
+    }
+
+    /// 字段数。
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.field_count
+    }
+
+    /// 是否不含字段。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.field_count == 0
+    }
+
+    /// 不可失败地按序迭代所有匿名记录字段（每个 [`RawValue`] 带实际嵌入 OID）。
+    #[must_use]
+    #[inline]
+    pub const fn fields(&self) -> RecordFields<'a> {
+        RecordFields {
+            bytes: self.fields_bytes,
+            remaining: self.field_count,
+        }
+    }
+}
+
+/// [`RecordView`] 的不可失败精确长度字段迭代器。
+#[derive(Debug, Clone)]
+pub struct RecordFields<'a> {
+    bytes: &'a [u8],
+    remaining: usize,
+}
+
+impl<'a> Iterator for RecordFields<'a> {
+    type Item = RawValue<'a>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let (&[o0, o1, o2, o3, l0, l1, l2, l3], rest) = self.bytes.split_first_chunk::<8>()?;
+        let oid = Oid(u32::from_be_bytes([o0, o1, o2, o3]));
+        let len = i32::from_be_bytes([l0, l1, l2, l3]);
+        self.remaining = self.remaining.saturating_sub(1);
+        if len < 0 {
+            self.bytes = rest;
+            return Some(RawValue {
+                oid,
+                format: Format::Binary,
+                bytes: None,
+            });
+        }
+        let len = usize::try_from(len).ok()?;
+        let (field, next) = rest.split_at_checked(len)?;
+        self.bytes = next;
+        Some(RawValue {
+            oid,
+            format: Format::Binary,
+            bytes: Some(field),
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for RecordFields<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl std::iter::FusedIterator for RecordFields<'_> {}
+
+impl<'a> super::Decode<'a> for RecordView<'a> {
+    #[inline]
+    fn accepts(oid: Oid, format: Format) -> bool {
+        oid == Oid::RECORD && format == Format::Binary
+    }
+
+    #[inline]
+    fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
+        Self::parse(value)
+    }
+}
+
+/// 编码二进制命名复合类型参数。
+pub fn encode_composite(
+    layout: CompositeLayout<'_>,
+    fields: &[Parameter<'_>],
+    max_bytes: usize,
+) -> Result<EncodedValue, CodecError> {
+    if fields.len() != layout.field_oids.len() {
+        return Err(CodecError::Invalid(
+            "composite field count does not match layout",
+        ));
+    }
+    let count_i32 = i32::try_from(fields.len())
+        .map_err(|_| CodecError::Limit("composite field count exceeds i32::MAX"))?;
+    let mut total = 4_usize;
+    for (field, &expected_oid) in fields.iter().zip(layout.field_oids.iter()) {
+        let field_oid = field.oid();
+        let (field_fmt, enc_len) = if let Some((fmt, maybe_bytes)) = field.fast_wire_slice() {
+            (fmt, maybe_bytes.map(<[u8]>::len))
+        } else {
+            let fmt = field.format();
+            let len = field
+                .encoded_len()
+                .map_err(|_| CodecError::Limit("composite field length overflow"))?;
+            (fmt, len)
+        };
+        if field_oid != expected_oid || (enc_len.is_some() && field_fmt != Format::Binary) {
+            return Err(CodecError::WrongType {
+                oid: field_oid,
+                format: field_fmt,
+            });
+        }
+        total = add_length(total, 8)?;
+        if let Some(len) = enc_len {
+            let _ = i32::try_from(len)
+                .map_err(|_| CodecError::Limit("composite field exceeds i32::MAX"))?;
+            total = add_length(total, len)?;
+        }
+    }
+    let mut out = value_storage(total, max_bytes)?;
+    out.extend_from_slice(&count_i32.to_be_bytes());
+    for field in fields {
+        out.extend_from_slice(&field.oid().0.to_be_bytes());
+        field
+            .write_wire_value(&mut out)
+            .map_err(|_| CodecError::Limit("failed to encode composite field"))?;
+    }
+    EncodedValue::from_raw(layout.oid, Format::Binary, Some(out), max_bytes)
+}
+
+const RANGE_EMPTY: u8 = 0x01;
+const RANGE_LB_INC: u8 = 0x02;
+const RANGE_UB_INC: u8 = 0x04;
+const RANGE_LB_INF: u8 = 0x08;
+const RANGE_UB_INF: u8 = 0x10;
+const RANGE_VALID_MASK: u8 =
+    RANGE_EMPTY | RANGE_LB_INC | RANGE_UB_INC | RANGE_LB_INF | RANGE_UB_INF;
+
+/// 区间类型与其子类型 OID 的布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RangeLayout {
+    /// 区间类型 OID。
     pub oid: Oid,
+    /// 子类型 OID。
+    pub subtype_oid: Oid,
+}
+
+/// 区间编码输入（空区间或上下界 `Bound<T>`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeValue<T> {
+    /// 空区间（`empty`）。
+    Empty,
+    /// 非空区间。
+    Bounded {
+        /// 下界。
+        lower: Bound<T>,
+        /// 上界。
+        upper: Bound<T>,
+    },
+}
+
+/// 已校验的二进制区间借用视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeView<'a> {
+    value: RangeValue<RawValue<'a>>,
+}
+
+fn parse_range_bytes<'a>(subtype_oid: Oid, bytes: &'a [u8]) -> Result<RangeView<'a>, CodecError> {
+    let (&flags, mut rest) = bytes
+        .split_first()
+        .ok_or_else(|| CodecError::Invalid("truncated range flags byte"))?;
+    if (flags & !RANGE_VALID_MASK) != 0 {
+        return Err(CodecError::Invalid("unknown range flags bit"));
+    }
+    if (flags & RANGE_EMPTY) != 0 {
+        if flags != RANGE_EMPTY || !rest.is_empty() {
+            return Err(CodecError::Invalid(
+                "empty range must not have extra flags or bounds",
+            ));
+        }
+        return Ok(RangeView {
+            value: RangeValue::Empty,
+        });
+    }
+    let lower = if (flags & RANGE_LB_INF) != 0 {
+        if (flags & RANGE_LB_INC) != 0 {
+            return Err(CodecError::Invalid(
+                "unbounded lower range bound cannot be inclusive",
+            ));
+        }
+        Bound::Unbounded
+    } else {
+        let (&len_bytes, after_len) = rest
+            .split_first_chunk::<4>()
+            .ok_or_else(|| CodecError::Invalid("truncated range lower bound length"))?;
+        let len = usize::try_from(i32::from_be_bytes(len_bytes))
+            .map_err(|_| CodecError::Invalid("negative range lower bound length"))?;
+        let (val, next) = after_len
+            .split_at_checked(len)
+            .ok_or_else(|| CodecError::Invalid("truncated range lower bound payload"))?;
+        rest = next;
+        let raw = RawValue {
+            oid: subtype_oid,
+            format: Format::Binary,
+            bytes: Some(val),
+        };
+        if (flags & RANGE_LB_INC) != 0 {
+            Bound::Included(raw)
+        } else {
+            Bound::Excluded(raw)
+        }
+    };
+
+    let upper = if (flags & RANGE_UB_INF) != 0 {
+        if (flags & RANGE_UB_INC) != 0 {
+            return Err(CodecError::Invalid(
+                "unbounded upper range bound cannot be inclusive",
+            ));
+        }
+        Bound::Unbounded
+    } else {
+        let (&len_bytes, after_len) = rest
+            .split_first_chunk::<4>()
+            .ok_or_else(|| CodecError::Invalid("truncated range upper bound length"))?;
+        let len = usize::try_from(i32::from_be_bytes(len_bytes))
+            .map_err(|_| CodecError::Invalid("negative range upper bound length"))?;
+        let (val, next) = after_len
+            .split_at_checked(len)
+            .ok_or_else(|| CodecError::Invalid("truncated range upper bound payload"))?;
+        rest = next;
+        let raw = RawValue {
+            oid: subtype_oid,
+            format: Format::Binary,
+            bytes: Some(val),
+        };
+        if (flags & RANGE_UB_INC) != 0 {
+            Bound::Included(raw)
+        } else {
+            Bound::Excluded(raw)
+        }
+    };
+
+    if !rest.is_empty() {
+        return Err(CodecError::Invalid("trailing bytes in range payload"));
+    }
+    Ok(RangeView {
+        value: RangeValue::Bounded { lower, upper },
+    })
+}
+
+impl<'a> RangeView<'a> {
+    /// 借用已校验的区间边界与子类型原始值。
+    #[must_use]
+    pub const fn value(&self) -> &RangeValue<RawValue<'a>> {
+        &self.value
+    }
+
+    /// 校验并解析二进制区间载荷。
+    pub fn parse(layout: RangeLayout, value: RawValue<'a>) -> Result<Self, CodecError> {
+        let bytes = value.non_null(&[layout.oid], true)?;
+        parse_range_bytes(layout.subtype_oid, bytes)
+    }
+}
+
+fn range_encoded_len(
+    subtype_oid: Oid,
+    range: &RangeValue<Parameter<'_>>,
+) -> Result<usize, CodecError> {
+    match range {
+        RangeValue::Empty => Ok(1),
+        RangeValue::Bounded { lower, upper } => {
+            let mut total = 1_usize;
+            for bound in [lower, upper] {
+                if let Bound::Included(p) | Bound::Excluded(p) = bound {
+                    if p.oid() != subtype_oid {
+                        return Err(CodecError::WrongType {
+                            oid: p.oid(),
+                            format: p.format(),
+                        });
+                    }
+                    if p.is_null() {
+                        return Err(CodecError::UnexpectedNull);
+                    }
+                    if p.format() != Format::Binary {
+                        return Err(CodecError::WrongType {
+                            oid: p.oid(),
+                            format: p.format(),
+                        });
+                    }
+                    let len = p
+                        .encoded_len()
+                        .map_err(|_| CodecError::Limit("range bound length overflow"))?
+                        .unwrap_or(0);
+                    let _ = i32::try_from(len)
+                        .map_err(|_| CodecError::Limit("range bound exceeds i32::MAX"))?;
+                    total = add_length(total, add_length(4, len)?)?;
+                }
+            }
+            let _ = i32::try_from(total)
+                .map_err(|_| CodecError::Limit("range encoded length exceeds i32::MAX"))?;
+            Ok(total)
+        }
+    }
+}
+
+fn write_range_bytes(
+    out: &mut Vec<u8>,
+    range: &RangeValue<Parameter<'_>>,
+) -> Result<(), CodecError> {
+    match range {
+        RangeValue::Empty => {
+            out.push(RANGE_EMPTY);
+            Ok(())
+        }
+        RangeValue::Bounded { lower, upper } => {
+            let mut flags = 0_u8;
+            match lower {
+                Bound::Included(_) => flags |= RANGE_LB_INC,
+                Bound::Excluded(_) => {}
+                Bound::Unbounded => flags |= RANGE_LB_INF,
+            }
+            match upper {
+                Bound::Included(_) => flags |= RANGE_UB_INC,
+                Bound::Excluded(_) => {}
+                Bound::Unbounded => flags |= RANGE_UB_INF,
+            }
+            out.push(flags);
+            if let Bound::Included(p) | Bound::Excluded(p) = lower {
+                p.write_wire_value(out)
+                    .map_err(|_| CodecError::Limit("failed to encode range lower bound"))?;
+            }
+            if let Bound::Included(p) | Bound::Excluded(p) = upper {
+                p.write_wire_value(out)
+                    .map_err(|_| CodecError::Limit("failed to encode range upper bound"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 编码二进制区间参数（直接接受 `RangeValue<Parameter<'_>>`，与数组/复合类型对称）。
+pub fn encode_range(
+    layout: RangeLayout,
+    range: &RangeValue<Parameter<'_>>,
+    max_bytes: usize,
+) -> Result<EncodedValue, CodecError> {
+    let total = range_encoded_len(layout.subtype_oid, range)?;
+    let mut out = value_storage(total, max_bytes)?;
+    write_range_bytes(&mut out, range)?;
+    EncodedValue::from_raw(layout.oid, Format::Binary, Some(out), max_bytes)
+}
+
+/// 多区间类型布局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MultiRangeLayout {
+    /// 多区间类型 OID。
+    pub oid: Oid,
+    /// 元素区间布局。
     pub range: RangeLayout,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// 已整帧校验的二进制多区间借用视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiRangeView<'a> {
-    layout: MultiRangeLayout,
-    raw: &'a [u8],
-    ranges: &'a [u8],
+    subtype_oid: Oid,
     count: usize,
+    ranges_bytes: &'a [u8],
 }
 
 impl<'a> MultiRangeView<'a> {
-    pub fn parse(value: RawValue<'a>, layout: MultiRangeLayout) -> Result<Self, CodecError> {
-        Self::parse_with(value, layout, |_| Ok(()))
-    }
-
-    /// 按协议顺序一次校验并访问所有区间。回调先接收合法前缀，随后才可能发现损坏的尾部。
-    pub fn visit(
-        value: RawValue<'a>,
-        layout: MultiRangeLayout,
-        on_range: impl FnMut(RangeView<'a>) -> Result<(), CodecError>,
-    ) -> Result<(), CodecError> {
-        Self::parse_with(value, layout, on_range).map(|_| ())
-    }
-
-    fn parse_with(
-        value: RawValue<'a>,
-        layout: MultiRangeLayout,
-        mut on_range: impl FnMut(RangeView<'a>) -> Result<(), CodecError>,
-    ) -> Result<Self, CodecError> {
-        if layout.oid.0 == 0 || layout.range.oid.0 == 0 || layout.range.subtype_oid.0 == 0 {
-            return Err(CodecError::Invalid(
-                "multirange layout requires resolved OIDs",
-            ));
-        }
-        let raw = value.non_null(&[layout.oid], true)?;
-        let mut cursor = ValueCursor::new(raw);
-        let count = usize::try_from(cursor.i32()?)
-            .map_err(|_| CodecError::Invalid("negative multirange count"))?;
-        let ranges = cursor.remaining();
-        if count > ranges.len() / 5 {
-            return Err(CodecError::Invalid(
-                "multirange count cannot fit in its body",
-            ));
-        }
+    /// 校验并解析二进制多区间载荷。
+    pub fn parse(layout: MultiRangeLayout, value: RawValue<'a>) -> Result<Self, CodecError> {
+        let bytes = value.non_null(&[layout.oid], true)?;
+        let (&count_bytes, ranges_bytes) = bytes
+            .split_first_chunk::<4>()
+            .ok_or_else(|| CodecError::Invalid("truncated multirange header"))?;
+        let count = usize::try_from(u32::from_be_bytes(count_bytes))
+            .map_err(|_| CodecError::Invalid("multirange count overflow"))?;
+        let mut cursor = ranges_bytes;
         for _ in 0..count {
-            on_range(read_range(&mut cursor, layout.range)?)?;
+            let (&len_bytes, after_len) = cursor
+                .split_first_chunk::<4>()
+                .ok_or_else(|| CodecError::Invalid("truncated multirange item length"))?;
+            let len = usize::try_from(i32::from_be_bytes(len_bytes))
+                .map_err(|_| CodecError::Invalid("negative multirange item length"))?;
+            let (item_bytes, next) = after_len
+                .split_at_checked(len)
+                .ok_or_else(|| CodecError::Invalid("truncated multirange item payload"))?;
+            let _ = parse_range_bytes(layout.range.subtype_oid, item_bytes)?;
+            cursor = next;
         }
-        cursor.finish()?;
+        if !cursor.is_empty() {
+            return Err(CodecError::Invalid("trailing bytes in multirange payload"));
+        }
         Ok(Self {
-            layout,
-            raw,
-            ranges,
+            subtype_oid: layout.range.subtype_oid,
             count,
+            ranges_bytes,
         })
     }
-    pub fn len(self) -> usize {
+
+    /// 包含的区间个数。
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
         self.count
     }
-    pub fn is_empty(self) -> bool {
+
+    /// 是否为空多区间。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
-    pub fn ranges(self) -> MultiRangeValues<'a> {
+
+    /// 不可失败地迭代全部区间视图。
+    #[must_use]
+    #[inline]
+    pub const fn values(&self) -> MultiRangeValues<'a> {
         MultiRangeValues {
-            cursor: ValueCursor::new(self.ranges),
-            layout: self.layout.range,
+            subtype_oid: self.subtype_oid,
+            bytes: self.ranges_bytes,
             remaining: self.count,
         }
     }
-    pub fn raw_value(self) -> RawValue<'a> {
-        RawValue {
-            oid: self.layout.oid,
-            format: Format::Binary,
-            bytes: Some(self.raw),
-        }
-    }
 }
 
-fn read_range<'a>(
-    cursor: &mut ValueCursor<'a>,
-    layout: RangeLayout,
-) -> Result<RangeView<'a>, CodecError> {
-    let length = usize::try_from(cursor.i32()?)
-        .map_err(|_| CodecError::Invalid("negative multirange member length"))?;
-    RangeView::parse_body(cursor.take(length)?, layout)
-}
-
+/// [`MultiRangeView`] 的不可失败精确长度迭代器。
+#[derive(Debug, Clone)]
 pub struct MultiRangeValues<'a> {
-    cursor: ValueCursor<'a>,
-    layout: RangeLayout,
+    subtype_oid: Oid,
+    bytes: &'a [u8],
     remaining: usize,
 }
 
 impl<'a> Iterator for MultiRangeValues<'a> {
-    type Item = Result<RangeView<'a>, CodecError>;
+    type Item = RangeView<'a>;
+
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
         }
-        self.remaining -= 1;
-        let result = read_range(&mut self.cursor, self.layout);
-        if result.is_err() {
-            self.remaining = 0;
-        }
-        Some(result)
+        let (&len_bytes, rest) = self.bytes.split_first_chunk::<4>()?;
+        let len = usize::try_from(i32::from_be_bytes(len_bytes)).ok()?;
+        let (item_bytes, next) = rest.split_at_checked(len)?;
+        self.bytes = next;
+        self.remaining = self.remaining.saturating_sub(1);
+        parse_range_bytes(self.subtype_oid, item_bytes).ok()
     }
+
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
 }
 
-impl ExactSizeIterator for MultiRangeValues<'_> {}
-
-fn member_length(parameter: &Parameter<'_>, expected: Oid) -> Result<Option<usize>, CodecError> {
-    if parameter.oid() != expected || parameter.format() != Format::Binary {
-        return Err(CodecError::WrongType {
-            oid: parameter.oid(),
-            format: parameter.format(),
-        });
-    }
-    Ok(parameter.non_null_len())
-}
-
-fn append_nullable(output: &mut Vec<u8>, bytes: Option<&[u8]>) {
-    match bytes {
-        None => output.extend_from_slice(&(-1_i32).to_be_bytes()),
-        Some(bytes) => append_payload(output, bytes),
+impl ExactSizeIterator for MultiRangeValues<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
     }
 }
 
-pub fn encode_array(
-    layout: ArrayLayout,
-    dimensions: &[ArrayDimension],
-    values: &[Parameter<'_>],
-    max_bytes: usize,
-) -> Result<EncodedValue, CodecError> {
-    if dimensions.len() > 6 || layout.oid.0 == 0 || layout.element_oid.0 == 0 {
-        return Err(CodecError::Invalid("invalid array layout"));
-    }
-    let mut count = usize::from(!dimensions.is_empty());
-    for dimension in dimensions {
-        count = count
-            .checked_mul(validate_dimension(*dimension)?)
-            .ok_or(CodecError::Limit("array element count overflow"))?;
-    }
-    if count != values.len() {
-        return Err(CodecError::Invalid(
-            "array dimensions and element count differ",
-        ));
-    }
-    let mut length = 12 + dimensions.len() * 8;
-    let mut has_nulls = false;
-    for value in values {
-        let payload = member_length(value, layout.element_oid)?;
-        has_nulls |= payload.is_none();
-        length = add_length(add_length(length, 4)?, payload.unwrap_or(0))?;
-    }
-    let mut output = value_storage(length, max_bytes)?;
-    output.extend_from_slice(
-        &i32::try_from(dimensions.len())
-            .map_err(|_| CodecError::Limit("dimension count overflow"))?
-            .to_be_bytes(),
-    );
-    output.extend_from_slice(&i32::from(has_nulls).to_be_bytes());
-    output.extend_from_slice(&layout.element_oid.0.to_be_bytes());
-    for dimension in dimensions {
-        output.extend_from_slice(&dimension.len.to_be_bytes());
-        output.extend_from_slice(&dimension.lower_bound.to_be_bytes());
-    }
-    for value in values {
-        value.append_field::<false>(&mut output);
-    }
-    EncodedValue::from_raw(layout.oid, Format::Binary, Some(output), max_bytes)
-}
+impl std::iter::FusedIterator for MultiRangeValues<'_> {}
 
-pub fn encode_composite(
-    layout: &CompositeLayout,
-    values: &[Parameter<'_>],
-    max_bytes: usize,
-) -> Result<EncodedValue, CodecError> {
-    if layout.oid.0 == 0 {
-        return Err(CodecError::Invalid(
-            "composite layout requires resolved OIDs",
-        ));
-    }
-    if values.len() != layout.fields.len() {
-        return Err(CodecError::Invalid(
-            "composite field count differs from its layout",
-        ));
-    }
-    let count = i32::try_from(values.len())
-        .map_err(|_| CodecError::Limit("composite field count overflow"))?;
-    let mut length = 4;
-    for (value, oid) in values.iter().zip(layout.fields.iter()) {
-        if oid.0 == 0 {
-            return Err(CodecError::Invalid(
-                "composite layout requires resolved OIDs",
-            ));
-        }
-        let payload = member_length(value, *oid)?.unwrap_or(0);
-        length = add_length(add_length(length, 8)?, payload)?;
-    }
-    let mut output = value_storage(length, max_bytes)?;
-    output.extend_from_slice(&count.to_be_bytes());
-    for value in values {
-        output.extend_from_slice(&value.oid().0.to_be_bytes());
-        value.append_field::<false>(&mut output);
-    }
-    EncodedValue::from_raw(layout.oid, Format::Binary, Some(output), max_bytes)
-}
-
-pub fn encode_range(
-    layout: RangeLayout,
-    value: RangeValue<'_>,
-    max_bytes: usize,
-) -> Result<EncodedValue, CodecError> {
-    if layout.oid.0 == 0 || layout.subtype_oid.0 == 0 {
-        return Err(CodecError::Invalid("range layout requires resolved OIDs"));
-    }
-    let mut output = value_storage(range_size(value, layout.subtype_oid)?, max_bytes)?;
-    append_range(&mut output, value);
-    EncodedValue::from_raw(layout.oid, Format::Binary, Some(output), max_bytes)
-}
-
-fn range_size(value: RangeValue<'_>, subtype_oid: Oid) -> Result<usize, CodecError> {
-    let RangeValue::Bounds { lower, upper } = value else {
-        return Ok(1);
-    };
-    let mut length = 1;
-    for bound in [lower, upper] {
-        if let Bound::Included(value) | Bound::Excluded(value) = bound {
-            let bytes = value.non_null(&[subtype_oid], true)?;
-            length = add_length(add_length(length, 4)?, bytes.len())?;
-        }
-    }
-    Ok(length)
-}
-
-fn bound_flags(bound: Bound<RawValue<'_>>, included: u8, unbounded: u8) -> u8 {
-    match bound {
-        Bound::Included(_) => included,
-        Bound::Excluded(_) => 0,
-        Bound::Unbounded => unbounded,
-    }
-}
-
-fn append_range(output: &mut Vec<u8>, value: RangeValue<'_>) {
-    match value {
-        RangeValue::Empty => output.push(RANGE_EMPTY),
-        RangeValue::Bounds { lower, upper } => {
-            output.push(
-                bound_flags(lower, RANGE_LOWER_INCLUDED, RANGE_LOWER_UNBOUNDED)
-                    | bound_flags(upper, RANGE_UPPER_INCLUDED, RANGE_UPPER_UNBOUNDED),
-            );
-            for bound in [lower, upper] {
-                if let Bound::Included(value) | Bound::Excluded(value) = bound {
-                    append_nullable(output, value.bytes);
-                }
-            }
-        }
-    }
-}
-
-/// 在同一输出缓冲区编码所有成员。区间归并和排序由 PostgreSQL 完成。
+/// 编码二进制多区间参数。
 pub fn encode_multirange(
     layout: MultiRangeLayout,
-    ranges: &[RangeValue<'_>],
+    ranges: &[RangeValue<Parameter<'_>>],
     max_bytes: usize,
 ) -> Result<EncodedValue, CodecError> {
-    if layout.oid.0 == 0 || layout.range.oid.0 == 0 || layout.range.subtype_oid.0 == 0 {
-        return Err(CodecError::Invalid(
-            "multirange layout requires resolved OIDs",
-        ));
+    let count = u32::try_from(ranges.len())
+        .map_err(|_| CodecError::Limit("multirange count exceeds u32::MAX"))?;
+    let mut total = 4_usize;
+    for r in ranges {
+        let item_len = range_encoded_len(layout.range.subtype_oid, r)?;
+        total = add_length(total, add_length(4, item_len)?)?;
     }
-    let count =
-        i32::try_from(ranges.len()).map_err(|_| CodecError::Limit("multirange count overflow"))?;
-    let mut length = 4;
-    for &range in ranges {
-        length = add_length(
-            add_length(length, 4)?,
-            range_size(range, layout.range.subtype_oid)?,
-        )?;
+    let mut out = value_storage(total, max_bytes)?;
+    out.extend_from_slice(&count.to_be_bytes());
+    for r in ranges {
+        let len_pos = out.len();
+        out.extend_from_slice(&[0_u8; 4]);
+        let body_start = out.len();
+        write_range_bytes(&mut out, r)?;
+        let item_len = i32::try_from(out.len().saturating_sub(body_start))
+            .map_err(|_| CodecError::Limit("multirange item length overflow"))?;
+        if let Some(slot) = out.get_mut(len_pos..body_start) {
+            slot.copy_from_slice(&item_len.to_be_bytes());
+        }
     }
-    let mut output = value_storage(length, max_bytes)?;
-    output.extend_from_slice(&count.to_be_bytes());
-    for &range in ranges {
-        let length_start = output.len();
-        output.extend_from_slice(&[0; 4]);
-        let range_start = output.len();
-        append_range(&mut output, range);
-        // 整体长度已通过 i32 上限检查，成员长度可直接写入预留字段。
-        let length = (output.len() - range_start) as i32;
-        output
-            .get_mut(length_start..range_start)
-            .ok_or(CodecError::Invalid("missing multirange member length"))?
-            .copy_from_slice(&length.to_be_bytes());
-    }
-    EncodedValue::from_raw(layout.oid, Format::Binary, Some(output), max_bytes)
+    EncodedValue::from_raw(layout.oid, Format::Binary, Some(out), max_bytes)
 }

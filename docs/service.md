@@ -1,93 +1,109 @@
-# 连接池与派发
+# 服务层组件指南
 
-启用 `service` 可在应用所属的 Compio worker 上预热连接、复用预备语句并按容量派发工作。
-持有连接的任务可直接查询，需要共享热连接时用本地池租借。自建池可使用同一套 `Client`、语句和连接复用状态。
-连接忙时，应用可以自行决定限流、在当前 worker 排队，或显式使用派发器。
+启用 `service` 特性（默认启用）后，`compio_postgres::service` 提供三套面向单线程 Compio worker 的开箱即用组件。
+每套组件均遵循严格的有界资源控制与零跨线程同步设计，并暴露清晰契约以便使用方按需替换（完整可运行示例见 [examples/service.rs](../examples/service.rs)）。
 
-## 预热和归还
+## 选型边界
 
-用 `LocalPool::try_new` 指定容量和会话策略，再用 `prewarm` 建连、准备语句，将两者放入 `PoolEntry`。
-首次安装所属连接或启动派发驱动时，池绑定当前 runtime。
-`try_acquire` 优先租借最近归还的空闲连接，整个租借过程不分配内存或提交 I/O。
-所属 runtime 上的空池立即返回 `Ok(None)`。池绑定后，从其他 runtime 租借会返回错误。
+在 `compio` 的 share-nothing（每核单线程 runtime）模型下，
+在每个 worker 的 runtime 内构造连接池与派发器，并在同一 runtime 上驱动请求。
 
-SCRAM 建连时，口令派生在当前 worker 同步执行。对前台延迟敏感的服务可以在接纳请求前预热连接，并限制运行期间同时补建的连接数。复用已经认证的连接不再执行这一步。
+| 组件 | 适用场景 | 并发模型 | 延迟与吞吐特征 |
+| --- | --- | --- | --- |
+| `LocalPool<T, S>` | 短事务、交互式多步查询、需要独占连接或事务句柄 | 异步任务租借/归还热连接 | 零排队时 O(1) 获取空闲槽位，支持原生 `acquire().await` |
+| `BatchDispatcher<T, S, P, O>` | 高并发独立异步任务（如 HTTP/RPC handler）共享少量连接 | 各任务同步尝试入队，已接纳的请求异步等待答复 | 入队、出队和任意排队项取消均为 O(1)，已独立确认的结果可逐项交付 |
+| `BatchRing<Req, Resp, E>` | 自研事件循环、网关或状态机批处理 | 同步提交与收割，连接 I/O 由异步驱动推进 | 预热后的单项压入与收割无需堆分配，每个请求无需独立的 `Future` 或 `Waker` |
 
-| 策略 | 租约结束时的处理 |
-| --- | --- |
-| `PoolReuse::SharedSession` | 适用于共享数据库角色和会话设置的请求。普通租约释放时检查连接身份、所属 runtime 和协议状态，符合要求便归还。 |
-| `PoolReuse::VerifyOnRelease` | 调用方检查角色、临时对象等应用状态后，以 `SessionHygiene::Verified` 明确归还。未验证的租约进入隔离。 |
+对需要确认提交的写入，使用 `BatchRing` 完成回调或 `BatchDeliverer::deliver` 时应遵循[流水线事务边界](guide.md#双环流水线执行)。
+共享 Sync 的执行器须保留成员结果，待整组结果确定后再向调用方确认提交；显式事务还需等待 COMMIT。
 
-两种策略都可显式隔离连接。连接被替换、事务未结束、协议有待处理工作，或租约在 panic 展开期间释放时，池会隔离该连接。
-显式归还的 `ReleaseOutcome::Returned` 表示该连接已经可以再次租借。
-`reset_session` 执行 `DISCARD ALL`，清理后须重新准备会话语句。估算连接数时，把等候提交和归还的时间计入平均租期。
+## 本地热连接池：`LocalPool`
 
-## 直发、排队与调度
+构造时通过 `LocalPool::try_new(capacity, max_waiters, reuse)` 分别指定连接数和等待者数。
+等待槽一次性按 `max_waiters` 预留；达到等待上限时，`acquire().await` 立即返回 `Error::Limit`。
 
-`LocalDispatcher::try_new` 接管预热池，通过 `DispatchOperation` 逐项执行直接和排队请求。
-要合并积压请求，另实现 `BatchDispatchOperation` 并用 `LocalDispatcher::try_new_batched` 显式指定每批最多可以接纳多少成员。
-在池所属 runtime 轮询 `run_scanned`，或通过 `spawn_scanned`、`spawn_ready` 启动本地驱动任务。
-两个 `spawn` 入口在返回任务句柄时已开始接纳，可紧接着等待 `submit_queued`。手动驱动从首次轮询开始接纳。
-驱动也可在池尚未接纳连接时绑定其 runtime。同一派发器一次只接受一个驱动。
-保留任务句柄至停机完成。丢弃仍在运行的句柄会取消任务，退还尚未选中的请求。
-启动时为当前可租借的连接预分配作业槽。可先预热池，也可在启动驱动前用派发器的 `try_replace` 填充空槽。
+当 `max_waiters` 取 `0` 时只租借当前就绪的连接。`try_acquire()` 始终直接查询空闲连接，无连接时返回 `Ok(None)`。
 
-- `try_submit_inline` 在有空闲连接且队列为空时直接借用连接，在所属 worker 的提交者上下文中执行单个请求。选中前被拒绝时可取回原请求。已挂起的请求在其他 runtime 恢复时返回 `WrongRuntimeAfterSelection`，租约进入隔离区，SQL 可能已经执行。
-- `submit_queued` 将请求排入有界 FIFO。等待槽或回复槽已满时，可以从错误中取回未选中的请求。
-  若等待方在其他 runtime 恢复，未选中的请求会撤回并退还等待额度。已选中的请求由原 worker 继续执行，等待方收到 `WrongRuntimeAfterSelection`。
-- `run_scanned` 和 `spawn_scanned` 使用驱动的同一个唤醒器。若有 A 个活跃作业、每轮工作预算为 Q，一轮最多扫描每个挂起作业一次，调度开销为 O(A + Q)。已轮询的作业在本轮结束后批量接回队尾，无需搬移作业或队列元素。
-- `spawn_ready` 适合挂起作业多且同时就绪作业少的情况。每个执行槽保留独立的唤醒目标，合并重复唤醒，旧作业的通知不会传给复用同一槽的新作业。任意线程可通过唤醒器提交就绪通知，回调始终在连接所属 worker 执行。每次返回 Pending 的作业轮询计一单位。
+池按后进先出顺序复用空闲连接。租约独占连接与随附状态，可跨 `.await` 执行多步操作。
 
-队列驱动的接纳、完成和停机退回各按请求数计费，每轮合计不超过 Q。
-接纳批次时用剩余额度限制成员数，轮询既有作业前也要留足整批完成的额度。
-余额不足时，作业保留在队首，驱动让出 worker 后再继续。
-接纳用尽一轮额度时，驱动在下一轮先推进已选作业，避免连接较多时推迟 SQL 发起。
-Q 为 1 时逐项派发。希望一轮接纳并轮询 N 项短请求时，至少预留 2N 单位。
-直接提交、应用回调自身的工作量和任务析构分别计算。
+### 核心操作
 
-需要取消本地 I/O 时，在单项或单批回调内使用 Compio 的取消令牌。
-令牌保留 I/O 注册直至取消或释放，生命周期应覆盖一次有界操作。
-数据库取消使用独立的 PostgreSQL 协议操作。
-在 Linux 上，如需让驱动使用已在当前 io_uring 注册的操作身份，请引入 `expert::linux::DispatcherExt`，显式调用 `spawn_scanned_with_personality` 或 `spawn_ready_with_personality`，并在驱动结束后再注销该身份。
+- **并发预热**：
+  - 调用 `pool.prewarm(factory).await` 并发填满所有空槽位并初始化随附状态（如预备常用 SQL 语句）；取消预热会释放未完成的预约。
+  - 预热中途关闭池会唤醒预热任务并记录 `PrewarmFailure::Closed`；若工厂返回的连接已非 `ReuseState::ProtocolIdle`，池会隔离该连接并记录 `PrewarmFailure::Quarantined`，出错时返回已安装数量与最早发生的错误。
+- **获取租约**：
+  - `pool.try_acquire()`：非阻塞热路径，有空闲连接立即返回 `Ok(Some(Lease))`。
+  - `pool.acquire()` 在首次轮询时尝试租借。没有空闲连接时按 FIFO 排队。丢弃等待中的 Future 会摘除该项；若连接已移交但尚未取走，则转交下一位等待者或归还池。
+- **状态绑定**：
+  每个 `PoolEntry<T, S>` 允许随连接绑定专属状态 `S`（例如已预备语句集合），
+  通过 `lease.connection_and_state()` 同时借用连接与语句，免去查询期的语句表查找。
+- **健康隔离与维护替换**：
+  - **归还策略**：`PoolReuse::VerifyOnRelease` 仅在调用方核验会话并显式 `release(SessionHygiene::Verified)` 后复用连接，
+    直接丢弃或取消租约将转入隔离队列；`PoolReuse::IdleOnly` 允许丢弃租约时自动复用协议空闲连接。
+    两者均检查协议空闲态与所属 runtime，并遵从显式 `SessionHygiene::Quarantine`。
+  - **异属连接与池关闭**：通过租约或维护句柄换入异属 runtime 连接时，归还释放槽位并由显式归还返回 `ReleaseOutcome::Retired`；
+    关闭池时结束排队并关闭在池连接，已租出连接归还时释放并返回 `ReleaseOutcome::Retired`。
+  - **维护与替换**：通过 `try_acquire_quarantined()` 取出隔离连接（槽位计入 `Occupancy::maintenance`，丢弃句柄则退回 `quarantined`），
+    可修复后 `return_repaired()` 归还，或 `retire_for_replacement().await` 关闭旧连接（槽位转为 `Occupancy::connecting`）
+    再以 `Replacement::install()` 补入新连接。
+- **自定义替换契约**：
+  实现 `LocalPoolBackend`（须显式实现 `check_owner`、`capacity`、`ready_connections`、`try_acquire` 与 `acquire`）可提供自有连接池与等待策略。
+  派发器在构造时校验归属 runtime，通过 `capacity` 和 `ready_connections` 分配工作，通过 `try_acquire` 或可取消的 `acquire` 取得独占租约。
+  租约实现 `PoolLease`，提供连接与随附状态，并负责正常归还和析构时的槽位回收。
 
-| 限额 | 所限制的资源 |
-| --- | --- |
-| `queue` | 等待队列中的请求数和应用定义的计费字节数，开始派发即退回等待额度。 |
-| `max_reply_slots` | 等待、执行中和已完成但尚未领取的回复。等待队列大小为零时无需预留回复槽。 |
-| `try_new_batched` 的 `max_batch_requests` | 一次交给 `execute_batch` 的成员数。若在回调中提交一个 SQL 批次，须为它配置足够的 `BatchOptions::max_requests`。 |
-| `max_work_per_turn` | 上述各驱动模式的一轮工作预算。查询和批次另有各自的协议调度额度。 |
+## 批式流水线派发器：`BatchDispatcher`
 
-积压按 FIFO 派给可用连接，跨连接的完成顺序由数据库决定。单项调用 `execute_one`，多项调用 `execute_batch`。
-`batch.requests()` 按批次顺序借用尚在槽内的请求，并返回各自的原始槽位索引。
-需要取得请求所有权时，调用 `batch.take_request(index)`。每项只能取出一次，取出后迭代会跳过该项，其余槽位索引保持原值。
-`stage_reply` 暂存已确认成员的回复，回调结束且租约完成复用检查后才交付。
-回复已取出或重排的请求时，仍使用其原始槽位索引。单项和批次应执行相同的业务校验。
+当单个 worker 上的并发请求远大于可用数据库连接数时，
+`BatchDispatcher` 汇集多个异步请求并向业务操作提供连接租约。业务操作可调用 `pipeline_window` 成批提交请求，摊薄每项请求的网络往返与系统调用开销。
 
-等待者丢弃尚未选中的请求时，派发器按槽位在 O(1) 时间内撤回并归还额度。已选中的工作继续执行，放弃接收结果不会回滚 SQL。
-应用可在派发回调开始 SQL 前按单调时钟拒绝超期请求。
-已发出 SQL 的连接由执行方决定继续等待、恢复协议或请求取消。等待回复的任务可以放弃接收结果。
-自建派发器可通过 `BoundedFifo` 使用预分配的环形等待队列，同时限制项数和字节数。
+### 核心操作
 
-## 隔离、维护与停机
+- **侵入式双向链表 Slab FIFO**：
+  等待队列直接嵌入定长回复槽数组中，单项入队、摘取以及调用方超时丢弃请求时的中段取消均为 O(1)，
+  避免队列旋转搬移。
+- **多连接分担、持续拉取与逐项交付**：
+  - `BatchOperation::execute_batch` 接收不可变共享引用 `&BatchDeliverer`，内部维护在途槽映射：
+    `pipeline_window` 的请求源回调可通过 `deliverer.try_pull()` 持续拉取新积压请求，
+    并在相应同步边界确定结果后调用 `deliverer.deliver(batch_index, outcome)`
+    （首次交付返回 `true`，未拉取下标或重复交付返回 `false`）。
+  - 操作通过 `fail_remaining` 给出的错误会被保留；已拉取却未作答的请求在操作结束、取消或展开后返回 `DispatchError::MissingReply`。
+  - 多个并发 worker 按全局在途项与待处理队列的公平分片比例启动并持续补位，
+    避免单 worker 一次性抽干队列导致其他空闲连接饥饿，同时常驻 worker 复用内部请求与标记缓冲。
+- **严格背压与重入安全**：
+  - `try_submit(request)` 同步检查接纳条件；队列条数、字节或回复槽到达上限、派发器已关闭或 runtime 不符时，返回 `Rejected { reason, item }` 并原样退回请求。
+  - 成功入队时按需唤醒或启动 worker，调用方等待返回的 `ReplyFuture` 取得业务结果（已就绪的 `ReplyFuture` 若被再次轮询，稳定返回 `DispatchError::MissingReply`）；丢弃句柄会撤回排队请求，已经交给业务操作的请求可以继续执行。
+- **连接固定、runtime 校验与关闭**：
+  - 本地池与派发器只能在创建它们的线程上使用。即使在同一线程内，
+    `BatchDispatcher::try_new` 和 `BatchDispatcher::close` 也会核对当前 runtime，归属不符时返回 `Error::WrongRuntime`。
+  - worker 数同时受 `max_workers`、池容量及回复槽数限制；单 worker 在途表按批深度和回复槽数中的较小值向上取整到 2 的幂分配。
+  - 活跃 worker 仅在业务报告 `Verified` 且协议空闲时保留租约处理下一批；业务操作被取消或展开时自动以 `Quarantine` 归还租约。
+  - 所有 worker 均已退出时，尚未交给业务操作的请求返回 `DispatchError::WorkerUnavailable`；
+    显式关闭或释放最后一个派发器句柄时，排队中请求返回 `DispatchError::Closed`，等待连接的 worker 会撤回租借。
 
-用 `try_acquire_quarantined` 或派发器的 `maintain_one` 接管隔离连接，在所属 runtime 恢复或关闭。
-`try_acquire_quarantined` 在进入 Compio runtime 后，只筛选属于该 runtime 的连接。没有可接管的连接时返回 `Ok(None)`。
-确认连接和在途 I/O 已释放后才退还槽位。`PrewarmFailure::Vacant` 释放预占，`Uncertain` 保留维护编号。
-用 `pending_maintenance` 查看维护编号，用 `resume_retirement` 继续已保存的关闭操作，或在独立确认关闭后调用 `confirm_retired`。
-`try_replace` 先预占空槽，再调用连接工厂。自行维护池时，`reserve_replacement` 可在进入 runtime 前预占容量，安装连接时再验证归属。
-独立安装返回 `InstallOutcome`。`try_replace` 成功完成工厂调用后返回 `Ok(InstallOutcome)`，失败时返回 `DispatchReplaceError`。
-`InstallOutcome::Installed` 表示连接可以租借。协议尚未空闲或 worker 归属不符时，连接留在隔离区。
+## 同步双环队列：`BatchRing`
 
-等待维护租约、执行修复回调和轮询建连工厂都在发起操作的 worker 上继续。
-跨 runtime 恢复会返回 `WrongRuntime`。
-维护等待者会释放等待资格，回调仍持有的租约归入隔离区。
-若 `prewarm` 或 `try_replace` 已预留连接槽，错误中的 `pending` 给出仍待确认的维护编号。
-停机也保留这项义务。
+对于已经拥有外层事件循环（如代理网关、批量写入器、实时风控引擎）的场景，
+为每条数据库子请求构造独立的 Rust `Future` 和 `Waker` 会引入不必要的内存与调度开销。
 
-取消送达与本地连接关闭分别判断。
-`Error::CancelRequest` 表示取消路由失败但原连接已确认关闭。
-`Error::CancelRetirement` 表示原连接是否关闭仍待确认。
-正常停机先调用 `close_intake()` 停止接纳。驱动在每轮额度内按原值退回未选请求，并继续推进已选作业。
-可用 `drain_unselected(limit)` 立即退回指定数量以内的未选请求，例如应用尚未安排驱动再次轮询时。
-等待驱动结束后，释放其余派发器引用，用 `into_pool()` 取回连接池，再完成应用启动的维护和关闭操作。
-若主动丢弃驱动，已选等待方收到 `Unresolved`，放弃的租约进入隔离区，SQL 结果须由应用确认。
+`BatchRing<Req, Resp, E>` 在构造时按配置容量为提交环（SQ）与完成环（CQ）预留空间，
+单项提交和收割的时间复杂度均为 O(1)。这些操作同步完成，每个请求无需单独的 `Future` 或 `Waker`。
+连接 I/O 由调用方等待 `drive_once` 或 `drive_streaming` 推进。
+
+### 核心操作
+
+- **同步压入 SQ**：
+  - 用 `try_push(user_data, req)` 提交单项，或用 `push_batch(&mut iter)` 批量提交（遇到背压即停止，下次可用同一迭代器继续提交）。
+  - 配置的 SQ/CQ 容量即各自可接纳的条目上限（支持非二次幂）；若 `cq_capacity < sq_capacity` 或 `max_batch_size > sq_capacity`，构造时返回 `Error::InvalidInput`。
+- **有界背压不变量**：
+  每个已接纳的请求占用一个完成名额，收割后释放。
+  当 SQ 满时返回 `RejectReason::QueueFull`，当 CQ 预留空间不足时返回 `RejectReason::CompletionBackpressure`，原样退回请求载荷。
+- **单批或连续流式流水线驱动**：
+  - `ring.drive_once(conn, &mut state, &mut op).await` 在检查连接就绪后，通过 `SqBatch` 零拷贝原地借用 SQ 中至多 `ring.max_batch_size()` 条请求（连接检查失败时请求留在 SQ 内；跨越物理环尾的批次直接暴露双段视图，无需暂存缓冲拼合或搬移）。
+    业务操作可选择流水线，并须通过 `BatchRingCompleter::complete` 为每个摘取的请求写回一次结果；操作失败、遗漏结果或驱动被取消时，本批已出队，调用方可收割已写回的结果。
+  - `ring.drive_streaming(conn, &mut state, options, encode, on_row, on_done, on_cq).await`（纯流式场景可用 `BatchRingLimits::streaming(sq_capacity, cq_capacity)` 构造）：
+    由 `options.max_inflight` 与 CQ 剩余额度决定在途上限，在单次 `Executor::pipeline_window` 内直接原位读取 SQ 并编码请求，全程零动态分配。
+    每完成一条即刻在 `on_cq` 中收割结果并通过 `BatchRingSubmitter::try_push` 同步补推新请求，有待发请求且仍有在途额度时继续发送，无需等整批完成。
+- **同步批量收割 CQ**：
+  `try_pop()` 返回 `Option<CqEntry<Resp, E>>`，可通过 `user_data` 和 `result` 字段读取提交标识与结果。
+  `drain_completions(&mut out)` 将条目追加到调用方的向量，并返回本次取出的条数。
+  批量收割会先预留容量；预留失败时返回错误并保留 CQ。

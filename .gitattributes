@@ -1,2 +1,7 @@
 * text=auto
 *.sh text eol=lf
+*.py text eol=lf
+scripts/postgres-image.txt text eol=lf
+*.pem text eol=lf
+*.png binary
+*.gz binary

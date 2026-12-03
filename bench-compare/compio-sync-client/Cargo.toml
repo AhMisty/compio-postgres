@@ -1,0 +1,22 @@
+[package]
+name = "compare-compio-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "compio + 同步 postgres（spawn_blocking）对照基准客户端，不随 crate 发布"
+
+[features]
+alloc-stats = []
+
+[dependencies]
+compio = { workspace = true, features = ["runtime"] }
+postgres = { version = "0.19.14", default-features = false }
+tokio-postgres-rustls.workspace = true
+rustls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+compio = { workspace = true, features = ["io-uring"] }
+
+[lints]
+workspace = true

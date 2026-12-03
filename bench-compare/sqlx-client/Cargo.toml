@@ -1,0 +1,23 @@
+[package]
+name = "compare-sqlx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "sqlx（直连 PgConnection 与 PgPool）对照基准客户端，不随 crate 发布"
+
+[features]
+alloc-stats = []
+
+[dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"] }
+rustls.workspace = true
+sqlx = { workspace = true, features = [
+    "runtime-tokio",
+    "postgres",
+    "tls-rustls-aws-lc-rs",
+] }
+futures-util.workspace = true
+
+[lints]
+workspace = true

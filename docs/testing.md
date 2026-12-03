@@ -1,153 +1,216 @@
-# 构建、示例和集成测试
+# 测试与验证指南
 
-在仓库根目录使用 `rust-toolchain.toml` 指定的稳定版 Rust。
-构建需要目标平台的链接工具链。默认 TLS 特性通过 `ring` 编译原生密码学代码，也需要目标平台可用的 C 编译器。
-下文的 Bash、OpenSSL、Docker 和 PostgreSQL 命令用于各自的验证夹具。
+本文说明 `compio-postgres` 的离线契约测试、进程级稳态堆分配校验、
+本地无缓冲 TLS 夹具测试以及真实 PostgreSQL 19 验证流程。
 
-库、示例和基准均禁止不安全 Rust。
-Clippy 检查库、示例和基准中显式的 `unwrap`、`expect`、`panic!` 和 `unreachable!`。
-生产库同时启用 `indexing_slicing`。运行时槽位使用受检访问，定长编码中由私有构造器保证的边界就地说明。
-全部目标禁止 `todo!`、`unimplemented!`、直接按字节下标切分 UTF-8 字符串，以及可能因时间顺序错误而 panic 的时间减法。
-测试可以用断言定位夹具和协议错误。
+## 离线测试矩阵
 
-## 本地检查
+无需安装 PostgreSQL 或 Docker，即可在任意平台运行全部单元测试与本地模拟对端集成测试。
 
-这些命令无需 PostgreSQL 实例。
-常规测试在本机回环地址或本地 Unix 套接字上启动限时对端。
-GitHub Actions 在 Linux、Windows 和 macOS 上检查全功能及最小功能构建。
-Windows 和 macOS 单独运行本地 TLS 握手与分片测试，Linux 在真库夹具中运行同一组用例。
-Linux 另外验证默认功能、独立启用本地连接池和派发器的构建，以及 API 文档。
-Linux 真库检查覆盖 io_uring、TCP、Unix socket、TLS 1.2/1.3、SCRAM 通道绑定和客户端证书。
+### 全量构建、静态检查与文档校验
+
+在源码仓库根目录运行以下命令。Rustup 从 `rust-toolchain.toml` 选择开发工具链；若 shell 设置了 `RUSTUP_TOOLCHAIN`，该环境变量优先。
+
+发布包的 `Cargo.toml` 用 `rust-version` 声明可用编译器的版本下限，构建时使用调用方实际选择的工具链。可以先核对本次实际使用的编译器：
+
+```sh
+rustc --version
+```
 
 ```sh
 cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo clippy --locked --all-targets --no-default-features --features tls-custom -- -D warnings
+cargo clippy --locked --all-targets --no-default-features --features service -- -D warnings
+cargo clippy --locked --all-targets --no-default-features --features diagnostics -- -D warnings
+cargo rustdoc --locked --lib -- -D warnings
+cargo rustdoc --locked --all-features --lib -- -D warnings
+cargo rustdoc --locked --no-default-features --lib -- -D warnings
+cargo rustdoc --locked --no-default-features --features service --lib -- -D warnings
+cargo rustdoc --locked --no-default-features --features tls-custom --lib -- -D warnings
+cargo rustdoc --locked --no-default-features --features diagnostics --lib -- -D warnings
+```
+
+使用 Python 3 可枚举 Cargo 清单声明的全部特性组合，同一组有效特性仅运行一次；需要并行验证时可按分片运行：
+
+```sh
+python3 -B scripts/check-features.py
+python3 -B scripts/check-features.py --shards 4 --shard 0
+```
+
+### 运行离线测试与基准契约自检
+
+```sh
 cargo test --locked
 cargo test --locked --all-features
 cargo test --locked --no-default-features
 cargo test --locked --no-default-features --features service
-cargo rustdoc --locked --all-features --lib -- -D warnings
+cargo test --locked --no-default-features --features tls-custom
+cargo test --locked --no-default-features --features diagnostics
+cargo bench --locked --bench workload -- --self-check
+cargo bench --locked --bench workload -- --help
+cargo run --locked --example basic -- --help
+cargo run --locked --example service -- --help
 ```
 
-使用默认 Cargo 生成目录时，打开 `target/doc/compio_postgres/index.html` 阅读本地 API 文档。
-
-Linux CI 串行运行测试用例，降低并行建 runtime 对内核锁定内存额度的占用。各用例内部的并发与在途请求配置不变。
-如果 Linux 上创建 Compio runtime 返回 `ENOMEM`，可用与 CI 相同的设置复跑。
+在锁定内存上限较低的 Linux 容器或云主机上并行跑大量 `io_uring` 测试可能触发 `ENOMEM`，可先调高锁定内存上限或串行运行测试：
 
 ```sh
+ulimit -l
 RUST_TEST_THREADS=1 cargo test --locked --all-features
 ```
 
-运行进程级分配计数的库测试时，单独执行忽略用例。
+离线测试二进制按职责划分为以下模块：
+
+- `tests/protocol_and_types.rs`：线协议 3.2 帧的编码与解析，以及标量、数组、记录、时间等类型的编解码边界。
+- `tests/query_and_tx.rs`：
+  启动版本与降级拦截、SCRAM（含 SASLprep）、共享 `Executor`、
+  解码错误不毒化、`Portal`、`Listener`、`CancelHandle` 与跨 runtime 隔离。
+- `tests/pipeline_and_copy.rs`：
+  双环流水线背压与 `StopAdmission`、`SyncMode::Group` 严格单组与 `SyncMode::GroupStream` 连续多组、
+  `COPY IN/OUT` 及流式回调展开保护。
+- `tests/transport_and_tls.rs`：
+  跨平台套接字选项、TLS 证书与自定义 `CryptoProvider`、TLS 上的 `OAUTHBEARER` 握手与错误挑战、Unix 域套接字与就绪驱动。
+- `tests/service.rs`：`LocalPool`、`BatchDispatcher`（Slab FIFO 取消、背压与重入安全）与 `BatchRing`。
+
+## 进程级稳态堆分配契约
+
+`tests/alloc_contracts.rs` 安装独立的零依赖 `#[global_allocator]` 原子计数器，
+用于校验预热后的热路径零堆分配与零缓冲重分配，必须以单线程串行方式运行：
 
 ```sh
-cargo test --locked --all-features --lib --test limit_contract -- --ignored --test-threads=1
+cargo test --locked --release --test alloc_contracts -- --ignored --test-threads=1
 ```
 
-在准备发布的源码树中打包，Cargo 会解包并重新编译发行产物。
+## 本地无缓冲 TLS 夹具测试
 
-```sh
-cargo package --locked
-```
+无需启动数据库，仅用本地 OpenSSL（需支持 `ML-DSA` / `ML-KEM` 的 OpenSSL 3.5+）生成临时纯后量子 `ML-DSA-87` CA 与服务端证书（以及用于拒绝边界与混合过渡验证的辅助夹具），自动导出 `CPG_TLS_SERVER_NAME`、`CPG_TLS_CA_PEM`、`CPG_TLS_SERVER_CERT_PEM`、`CPG_TLS_SERVER_KEY_PEM`。
 
-Cargo 默认把发行包写到 `target/package/`。
-需要清理时，先确认 `target/` 属于本仓库、没有其他任务使用，且其中的发行包和其他生成物都可删除。
-在仓库根目录清理这个指定的生成目录。
+该模式验证跨平台无缓冲 TLS 1.3（含 Unix `Connection::connect_tls_readiness`）的纯后量子 `MLKEM1024` + `ML-DSA-87` 握手、纯经典曲线与传统证书拒绝边界、`HybridPostQuantum` 过渡通道绑定、`SSLRequest`、直连 ALPN 校验及断连关闭安全。
 
-```sh
-cargo clean --target-dir target
-```
-
-## 本地 TLS 夹具
-
-使用 Bash 和 OpenSSL 或兼容 CLI 的 LibreSSL，Windows 使用 Git Bash。
-脚本在临时目录生成 CA、服务端证书及私钥，用本地回环对端验证缺失的 PostgreSQL ALPN、跨 TLS 记录的帧和 COPY OUT 载荷处理。
-该模式无需 PostgreSQL 或 Docker，退出后清理夹具。
+Windows CI 使用此模式验证本地无缓冲 TLS 与证书夹具：
 
 ```sh
 bash scripts/test-postgres.sh --tls-only
 ```
 
-## 数据库和认证
+## 真实 PostgreSQL 19 集成测试
 
-使用独立 PostgreSQL 19 实例及允许创建测试对象的数据库角色。
-真实 SQL 用例会创建临时表。
-部分跨连接测试还需要创建普通数据库对象。
-冻结重放验证要求该角色能够在当前 schema 创建序列，并查询同一角色的后端状态和阻塞关系。
-使用 SCRAM 密码，允许该角色通过所测试的 TCP 及 Unix socket 路由登录。
-Linux 上的冻结重放与 io_uring 专项要求内核向测试进程开放 io_uring。
+Docker 测试夹具及本地基准工具共用 [PostgreSQL 镜像标签](../scripts/postgres-image.txt)。CI 在需要离线启动该镜像的检查前预先拉取。
 
-| 环境变量 | 含义 |
-| --- | --- |
-| `CPG_HOST`、`CPG_PORT` | 可解析的 TCP 主机和端口。 |
-| `CPG_DATABASE`、`CPG_USER`、`CPG_PASSWORD` | 测试数据库、登录角色及其 SCRAM 密码。 |
-| `CPG_UNIX_PATH` | Unix 上 PostgreSQL 套接字的绝对文件路径，例如 `/var/run/postgresql/.s.PGSQL.5432`。 |
-| `CPG_TLS_SERVER_NAME`、`CPG_TLS_CA_PEM` | 证书验证名称及用于签发服务端证书的 CA PEM 文件。 |
-| `CPG_TLS_SERVER_CERT_PEM`、`CPG_TLS_SERVER_KEY_PEM` | 本地 TLS 测试对端使用的服务端证书链和配套私钥。 |
-| `CPG_TLS_CLIENT_CERT_PEM`、`CPG_TLS_CLIENT_KEY_PEM` | 测试双向 TLS 使用的客户端证书链和配套私钥。 |
+`tests/live_pg19.rs` 覆盖 TCP、纯后量子密钥交换 TLS 1.3（`MLKEM1024` + `SCRAM-SHA-256-PLUS` 通道绑定）、Unix 域套接字、Unix 乐观就绪驱动（明文与 TLS）、
+PG 19 扩展类型、事务保存点、双环流水线、游标、`COPY`、`LISTEN/NOTIFY`、`CancelHandle` 以及服务层组件（含 `BatchRing::drive_streaming`），
+所有用例统一受 30 秒总超时保护。
 
-完整 TLS 矩阵需要 PostgreSQL 启用 SSL，允许 TLS 1.2 和 1.3，使用 SCRAM-SHA-256。
-测试同时覆盖 SSLRequest、直接 TLS 和通道绑定。
-服务端证书需包含验证名称。
-服务端与客户端证书应具有相应的 serverAuth 和 clientAuth 用途，证书链按叶证书在前排列。
-仓库随附的公开证书只用于解析单测，真实握手使用上述夹具证书。
-双向 TLS 需要将服务端的 `ssl_ca_file` 指向签发客户端证书的可信 CA。
-该用例通过数据库连接查询 `pg_stat_ssl`，核对服务端收到的客户端证书序列号。
-私钥应保存在源码树之外。
+Docker 和原生夹具另建专用数据库，配置 `ssl_groups = 'MLKEM1024:MLKEM768'` 并为夹具用户签发客户端证书。
+`tests/live_mtls.rs` 检查无客户端证书时数据库拒绝连接，分别用 PEM 和 DER 身份完成
+纯 `MLKEM1024` 密钥交换下的客户端证书与 `SCRAM-SHA-256-PLUS` 联合认证，再从 `pg_stat_ssl` 核实当前后端收到的证书。
 
-### 运行隔离夹具
+### 方式一：使用 Docker 自动拉起 PostgreSQL 19
 
-Linux 上可复用 CI 的入口。需要本机 Docker Engine、OpenSSL 和允许 io_uring 的内核。
-脚本使用官方 `postgres:19.0` 镜像，在回环地址分配端口，并生成本轮专用的套接字和证书。
-镜像按默认入口初始化数据库，脚本随后用 PostgreSQL 的配置文件和 `pg_ctl reload` 启用 TLS。
-真库测试在要求 TLS 的回环连接成功后开始。
-所有真库用例和进程级分配测试串行运行，退出时回收容器和夹具目录。
+需要 Bash、OpenSSL 和本机 Docker Engine，Windows 可使用 Git Bash。TCP 与 TLS 用例通过发布的回环端口访问容器。
+
+在 Unix 宿主运行完整矩阵时，测试还会通过共享目录连接容器创建的 Unix 域套接字，因此宿主必须能直接连接该套接字。
+macOS Docker Desktop 的容器位于独立的 Linux 虚拟机中，TCP 和 TLS 可通过端口转发访问；要从 macOS 宿主验证包括 Unix 域套接字在内的整套用例，请使用下节的原生 PostgreSQL 夹具。
 
 ```sh
 bash scripts/test-postgres.sh
 ```
 
-Linux 主机已安装 PostgreSQL 19 时，也可把其 `bin` 目录加入 `PATH`，以普通用户启动隔离实例。
-选择测试主机上空闲的回环端口。
-脚本生成并回收数据库、套接字和证书，使用与容器入口相同的测试命令。
+### 方式二：使用本机已安装的 PostgreSQL 19
+
+macOS 可使用 Homebrew 的 OpenSSL 3 与 PostgreSQL 19，并将原生工具加入当前 shell 的搜索路径。
 
 ```sh
-bash scripts/test-postgres.sh --native 55432
+brew install openssl@3 postgresql@19
+export PATH="$(brew --prefix openssl@3)/bin:$(brew --prefix postgresql@19)/bin:$PATH"
 ```
 
-### 使用已有测试实例
-
-示例在同一 worker 建连，然后执行单值查询、批量收集和逐项观察。
-选择 TLS 时，在上表的 TCP 和 SCRAM 参数之外，提供服务端名称和可信 CA 路径。
-服务器要求双向 TLS 时再提供客户端证书链和私钥。
+确保 PostgreSQL 19 的 `initdb`、`pg_ctl`、`postgres` 和 `createdb` 位于 `PATH` 中（Ubuntu PGDG 安装包若位于 `/usr/lib/postgresql/19/bin` 会自动识别；在 Linux 下以 `root` 执行时自动委托 `postgres` 系统账户运行数据库实例），
+指定一个空闲端口启动临时隔离实例（测试结束后自动回收数据目录；macOS 上建议配合 `TMPDIR=/tmp` 避免临时路径逼近 104 字节 Unix 套接字长度上限）：
 
 ```sh
-cargo run --locked --example api -- tls
+TMPDIR=/tmp bash scripts/test-postgres.sh --native 15432
 ```
 
-在可信测试网络上可显式选择明文 TCP。
+### 方式三：对接外部已运行的 PostgreSQL 19
+
+手动设置下列环境变量后再执行真库集成测试：
+
+| 环境变量 | 适用范围 | 说明 |
+| --- | --- | --- |
+| `CPG_HOST` | TCP / TLS | 数据库主机地址（例如 `127.0.0.1`） |
+| `CPG_PORT` | TCP / TLS | 数据库监听端口（例如 `5432`） |
+| `CPG_USER` | 全部 | 数据库用户名 |
+| `CPG_DATABASE` | 全部 | 目标数据库名 |
+| `CPG_PASSWORD` | 全部 | SCRAM 密码 |
+| `CPG_UNIX_PATH` | Unix | Unix 域套接字完整路径 |
+| `CPG_TLS_SERVER_NAME` | TLS | 证书校验所用服务端主机名（SNI） |
+| `CPG_TLS_CA_PEM` | TLS | 受信任 CA 证书 PEM 文件路径 |
+
+环境变量就绪后运行：
 
 ```sh
-cargo run --locked --example api -- tcp
+cargo test --locked --all-features --test live_pg19 -- --ignored --test-threads=1
 ```
 
-Unix 上设置 `CPG_UNIX_PATH` 和数据库登录参数后，可直接使用本机套接字。
+另行验证客户端身份时，设置 `CPG_MTLS_DATABASE` 指向测试专用数据库，并将 `CPG_TLS_CLIENT_CERT_PEM` 与 `CPG_TLS_CLIENT_KEY_PEM` 指向客户端证书链与私钥。
+
+服务端须信任客户端 CA，并对该数据库和登录用户使用优先匹配的 `hostssl` 规则，认证方法为 `scram-sha-256 clientcert=verify-full`，且证书身份与 `CPG_USER` 匹配。普通真库测试只需上表中的变量。
 
 ```sh
-cargo run --locked --example api -- unix
+cargo test --locked --all-features --test live_mtls -- --ignored --test-threads=1
 ```
 
-只验证基础真实数据库用例时，使用以下命令。
+## 对照基准客户端与矩阵工具校验
+
+在包含 `bench-compare/` 目录的完整源码仓库中，可离线校验 6 个 Rust 对照客户端、Go 对照客户端以及 Python 矩阵编排、报告与图表测试。
+
+完整运行图表渲染测试需先按 `bench-compare/requirements-charts.txt` 安装 `Pillow`（否则该子集自动跳过）；Linux 环境安装 `libpq` 开发包后可额外校验 `compare-diesel` 的 `libpq-copy` 特性：
 
 ```sh
-cargo test --locked --test live_pg -- --ignored --test-threads=1
+cargo fmt --manifest-path bench-compare/Cargo.toml --all -- --check
+cargo clippy --manifest-path bench-compare/Cargo.toml --workspace --locked --all-targets -- -D warnings
+cargo clippy --manifest-path bench-compare/Cargo.toml --workspace --locked --all-targets --features alloc-stats -- -D warnings
+cargo test --manifest-path bench-compare/Cargo.toml --workspace --locked
+cargo test --manifest-path bench-compare/Cargo.toml --workspace --locked --features alloc-stats
+python3 -B -m unittest discover -s bench-compare
+DRY_RUN=1 bash bench-compare/run-all.sh
+ALLOC_TIMESERIES=1 DRY_RUN=1 bash bench-compare/run-all.sh
+CPG_UNIX_PATH=/var/run/postgresql/.s.PGSQL.55432 DRY_RUN=1 bash bench-compare/run-all.sh
 ```
 
-配置了相应平台上的全部数据库和证书夹具后，运行所有标记为忽略的专项。单线程运行使进程级分配诊断能单独计数。
+在安装 `libpq` 开发包的 Linux 环境上额外校验同步 Diesel `COPY` 特性，以及在具备本机 Docker 的环境上启用 PG 19 监控容器测试：
 
 ```sh
-cargo test --locked --all-features -- --ignored --test-threads=1
+cargo clippy --manifest-path bench-compare/Cargo.toml -p compare-diesel --locked --all-targets --all-features -- -D warnings
+cargo test --manifest-path bench-compare/Cargo.toml -p compare-diesel --locked --all-features
+CPG_TEST_DB_POSTGRES=1 python3 -B -m unittest discover -s bench-compare -p test_db_postgres.py
 ```
 
-数据库连通性、行内容、Ready 和 COMMIT 是正确性检查。比较应用吞吐、调度影响或前台尾延迟时，使用[基准指南](bench.md)中的固定工作负载。
+在已安装 PostgreSQL 19 的 Linux 主机上，也可直接运行相同的原生采样契约测试（以普通用户或 `root` 执行均可；以 `root` 执行时自动委托 `postgres` 系统账户启动临时实例）。
+确保该版本的 `postgres`、`initdb`、`pg_ctl` 和 `psql` 可用（或已安装于 `/usr/lib/postgresql/19/bin`）。测试在临时私有目录内创建 Unix 套接字和数据目录，结束时停止实例并回收目录。
+
+```sh
+CPG_TEST_DB_POSTGRES=native python3 -B -m unittest discover -s bench-compare -p test_db_postgres.py
+```
+
+在 `bench-compare/go-pgx-client` 目录校验 Go 对照客户端：
+
+```sh
+test -z "$(gofmt -l .)"
+GOWORK=off go vet -mod=readonly ./...
+GOWORK=off go test -mod=readonly ./...
+```
+
+## 发布包自检
+
+列出发布文件，并构建解包后的 crate；对已核实的未提交改动进行预检时使用 `--allow-dirty`：
+
+```sh
+cargo package --locked --list
+cargo package --locked
+cargo package --locked --allow-dirty
+```

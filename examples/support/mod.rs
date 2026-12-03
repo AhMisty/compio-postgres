@@ -1,134 +1,130 @@
-//! 示例与基准共用的数据库地址、认证和可信证书配置。
-use compio::{net::ToSocketAddrsAsync, runtime::Runtime};
-use compio_postgres::{AuthenticationPolicy, TcpConfig, TcpNoDelay, TcpOptions, WireLimits};
-use std::{env, error::Error, io};
+//! 示例与基准共享的环境变量配置解析与连接辅助。
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+use std::{
+    env, error,
+    net::{SocketAddr, ToSocketAddrs},
+};
 
-#[derive(Clone, Copy)]
-pub(crate) enum Transport {
+#[cfg(unix)]
+use compio_postgres::SendPolicy;
+use compio_postgres::{AuthenticationPolicy, ConnectionOptions, TcpConfig, TcpOptions, WireLimits};
+
+/// 示例与基准统一错误类型。
+pub(crate) type AppResult<T = ()> = Result<T, Box<dyn error::Error>>;
+
+/// 命令行选择的传输形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportKind {
+    /// 完成式明文 TCP。
     Tcp,
-    #[cfg(feature = "tls")]
+    /// 基于 TCP 的跨平台无缓冲 TLS。
     Tls,
-    #[cfg(unix)]
+    /// Unix 域套接字完成式传输。
     Unix,
+    /// 跨 Unix 平台乐观就绪式 TCP 传输。
+    TcpReadiness,
+    /// 跨 Unix 平台乐观就绪式无缓冲 TLS 传输。
+    TlsReadiness,
+    /// Unix 域套接字就绪式传输。
+    UnixReadiness,
 }
 
-pub(crate) enum Config {
-    Tcp(TcpConfig),
-    #[cfg(feature = "tls")]
-    Tls(compio_postgres::SecureConfig),
-    #[cfg(unix)]
-    Unix(compio_postgres::UnixConfig),
-}
-
-impl Transport {
-    pub(crate) const CHOICES: &'static str = match (cfg!(feature = "tls"), cfg!(unix)) {
-        (true, true) => "tcp|tls|unix",
-        (true, false) => "tcp|tls",
-        (false, true) => "tcp|unix",
-        (false, false) => "tcp",
-    };
-
-    pub(crate) fn parse(value: &str) -> Result<Self> {
-        match value {
-            "tcp" => Ok(Self::Tcp),
-            #[cfg(feature = "tls")]
-            "tls" => Ok(Self::Tls),
-            #[cfg(not(feature = "tls"))]
-            "tls" => Err("使用 TLS 需要启用 tls 特性".into()),
-            #[cfg(unix)]
-            "unix" => Ok(Self::Unix),
-            #[cfg(not(unix))]
-            "unix" => Err("当前平台的客户端不支持 Unix 套接字".into()),
-            _ => Err(format!("传输方式须为 {}", Self::CHOICES).into()),
-        }
-    }
-
-    pub(crate) fn config(self, runtime: &Runtime) -> Result<Config> {
-        let user = setting("CPG_USER")?;
-        let database = setting("CPG_DATABASE")?;
-        let tcp = TcpOptions::new(TcpNoDelay::Enabled);
-        let limits = WireLimits::short_queries();
-        let auth = AuthenticationPolicy::ScramSha256 {
-            password: setting("CPG_PASSWORD")?,
-            max_iterations: 100_000,
-        };
-        match self {
-            Self::Tcp => Ok(Config::Tcp(TcpConfig::plaintext(
-                tcp_endpoint(runtime)?,
-                user,
-                database,
-                auth,
-                limits,
-                tcp,
-            ))),
-            #[cfg(feature = "tls")]
-            Self::Tls => Ok(Config::Tls(TcpConfig::tls(
-                tcp_endpoint(runtime)?,
-                user,
-                database,
-                auth,
-                limits,
-                tls_config()?,
-                tcp,
-            ))),
-            #[cfg(unix)]
-            Self::Unix => Ok(Config::Unix(compio_postgres::UnixConfig::plaintext(
-                env::var_os("CPG_UNIX_PATH").ok_or("请设置 CPG_UNIX_PATH 为套接字的绝对路径")?,
-                user,
-                database,
-                auth,
-                limits,
-                compio_postgres::SendPolicy::BeforeBufferedRead,
-            )?)),
+impl TransportKind {
+    /// 解析命令行参数。
+    pub(crate) fn parse(arg: Option<&str>) -> AppResult<Self> {
+        match arg {
+            None | Some("tcp") => Ok(Self::Tcp),
+            Some("tls") => Ok(Self::Tls),
+            Some("unix") => Ok(Self::Unix),
+            Some("tcp_readiness") => Ok(Self::TcpReadiness),
+            Some("tls_readiness") => Ok(Self::TlsReadiness),
+            Some("unix_readiness") => Ok(Self::UnixReadiness),
+            Some(other) => Err(format!(
+                "未知传输模式 {other:?}，可选值为 tcp、tls、unix、tcp_readiness、tls_readiness、unix_readiness"
+            )
+            .into()),
         }
     }
 }
 
-fn tcp_endpoint(runtime: &Runtime) -> Result<std::net::SocketAddr> {
-    let host = setting("CPG_HOST")?;
-    let port = setting("CPG_PORT")?.parse::<std::num::NonZeroU16>()?.get();
-    runtime
-        .block_on((host.as_str(), port).to_socket_addrs_async())?
+/// 读取非空环境变量。
+fn required_env(name: &str) -> AppResult<String> {
+    let val = env::var(name).map_err(|_| format!("缺少环境变量 {name}"))?;
+    if val.is_empty() {
+        return Err(format!("环境变量 {name} 不能为空").into());
+    }
+    Ok(val)
+}
+
+/// 解析 `CPG_HOST` 与 `CPG_PORT`。
+fn tcp_endpoint() -> AppResult<SocketAddr> {
+    let host = required_env("CPG_HOST")?;
+    let port: u16 = required_env("CPG_PORT")?
+        .parse()
+        .map_err(|_| "CPG_PORT 必须是 1..=65535 范围内的整数")?;
+    if port == 0 {
+        return Err("CPG_PORT 不能为 0".into());
+    }
+    (host.as_str(), port)
+        .to_socket_addrs()?
         .next()
-        .ok_or_else(|| io::Error::other("CPG_HOST 未解析出地址").into())
+        .ok_or_else(|| "CPG_HOST 无法解析为有效套接字地址".into())
 }
 
-fn setting(name: &str) -> Result<String> {
-    match env::var(name) {
-        Ok(value) if !value.is_empty() => Ok(value),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("环境变量 {name} 需要非空的 Unicode 值"),
-        )
-        .into()),
-    }
+/// 按环境变量构造明文 TCP 配置。
+pub(crate) fn load_tcp_config(wire: WireLimits, tcp: TcpOptions) -> AppResult<TcpConfig> {
+    let mut opts = ConnectionOptions::internet_service();
+    opts.wire_limits = wire;
+    Ok(TcpConfig::plaintext(
+        tcp_endpoint()?,
+        required_env("CPG_USER")?,
+        required_env("CPG_DATABASE")?,
+        AuthenticationPolicy::scram_sha256(required_env("CPG_PASSWORD")?),
+        tcp,
+        opts,
+    ))
 }
 
+/// 按环境变量构造 TLS 配置（仅启用 `tls` 特性时可用）。
 #[cfg(feature = "tls")]
-fn tls_config() -> Result<compio_postgres::TlsConfig> {
-    use compio_postgres::{TlsConfig, TlsNegotiation, TlsOptions, TlsResumption, TlsVersions};
-    let ca = std::fs::read(setting("CPG_TLS_CA_PEM")?)?;
-    let mut tls = TlsConfig::from_ca_pem(
-        &setting("CPG_TLS_SERVER_NAME")?,
-        &ca,
-        TlsOptions {
-            negotiation: TlsNegotiation::Direct,
-            versions: TlsVersions::Tls13,
-            resumption: TlsResumption::Disabled,
-            send_buffer_limit: std::num::NonZeroUsize::new(64 * 1024),
-        },
+pub(crate) fn load_tls_config(
+    wire: WireLimits,
+    tcp: TcpOptions,
+) -> AppResult<compio_postgres::TlsConnectConfig> {
+    let ca_pem = std::fs::read(required_env("CPG_TLS_CA_PEM")?)?;
+    let server_name = required_env("CPG_TLS_SERVER_NAME")?;
+    let tls = compio_postgres::TlsConfig::from_ca_pem(
+        &server_name,
+        &ca_pem,
+        compio_postgres::TlsOptions::standard(),
     )?;
-    match (
-        env::var_os("CPG_TLS_CLIENT_CERT_PEM"),
-        env::var_os("CPG_TLS_CLIENT_KEY_PEM"),
-    ) {
-        (None, None) => {}
-        (Some(cert), Some(key)) => {
-            tls = tls.with_client_identity_pem(&std::fs::read(cert)?, &std::fs::read(key)?)?;
-        }
-        _ => return Err("请同时设置 CPG_TLS_CLIENT_CERT_PEM 和 CPG_TLS_CLIENT_KEY_PEM".into()),
-    }
-    Ok(tls)
+    let mut opts = ConnectionOptions::internet_service();
+    opts.wire_limits = wire;
+    Ok(compio_postgres::TlsConnectConfig::new(
+        tcp_endpoint()?,
+        required_env("CPG_USER")?,
+        required_env("CPG_DATABASE")?,
+        AuthenticationPolicy::scram_sha256_auto(required_env("CPG_PASSWORD")?),
+        tls,
+        tcp,
+        opts,
+    ))
+}
+
+/// 按环境变量构造 Unix 域套接字配置。
+#[cfg(unix)]
+pub(crate) fn load_unix_config(
+    wire: WireLimits,
+    send_policy: SendPolicy,
+) -> AppResult<compio_postgres::UnixConfig> {
+    let mut opts = ConnectionOptions::internet_service();
+    opts.wire_limits = wire;
+    Ok(compio_postgres::UnixConfig::new(
+        required_env("CPG_UNIX_PATH")?,
+        required_env("CPG_USER")?,
+        required_env("CPG_DATABASE")?,
+        AuthenticationPolicy::scram_sha256(required_env("CPG_PASSWORD")?),
+        send_policy,
+        opts,
+    ))
 }

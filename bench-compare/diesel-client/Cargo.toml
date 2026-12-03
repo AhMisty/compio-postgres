@@ -1,0 +1,22 @@
+[package]
+name = "compare-diesel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "diesel-async（AsyncPgConnection 与 deadpool）对照基准客户端，不随 crate 发布"
+
+[features]
+alloc-stats = []
+libpq-copy = ["diesel/postgres"]
+
+[dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"] }
+diesel = { version = "2.4.0", default-features = false, features = ["postgres_backend"] }
+diesel-async = { version = "0.10.0", default-features = false, features = ["postgres", "deadpool"] }
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+rustls.workspace = true
+
+[lints]
+workspace = true

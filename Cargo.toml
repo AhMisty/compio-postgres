@@ -1,102 +1,221 @@
 [package]
 name = "compio-postgres"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-description = "PostgreSQL 19 client for Compio with worker-local connections and pipelining"
-repository = "https://github.com/AhMisty/compio-postgres"
+description = "PostgreSQL 19 (wire 3.2) async client for Compio with worker-local pooling and pipelining"
 documentation = "https://docs.rs/compio-postgres"
+repository = "https://github.com/AhMisty/compio-postgres"
+readme = "README.md"
 license = "MIT"
 keywords = ["postgresql", "compio", "io-uring", "async", "pipelining"]
 categories = ["database", "asynchronous"]
+# 随 crate 分发的文件白名单；Cargo 自动包含 Cargo.toml 与 Cargo.lock。
 include = [
     "/LICENSE",
     "/README.md",
-    "/rust-toolchain.toml",
+    "/CHANGELOG.md",
     "/src/**",
-    "/docs/**",
+    "/docs/guide.md",
+    "/docs/service.md",
+    "/docs/testing.md",
+    "/docs/performance.md",
     "/examples/**",
     "/scripts/test-postgres.sh",
-    "/benches/**",
+    "/scripts/postgres-image.txt",
+    "/scripts/check-features.py",
+    "/benches/workload.rs",
     "/tests/**",
 ]
 
 [package.metadata.docs.rs]
 all-features = true
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+]
 
 [[bench]]
-name = "service_workload"
+name = "workload"
 harness = false
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-
 [features]
-default = ["tls"]
-tls = [
-    "dep:rustls", "dep:futures-rustls", "dep:x509-parser", "dep:sha2",
-    "futures-util/io",
-]
+default = ["tls", "service"]
+# 默认 TLS 特性使用 aws-lc-rs 后端并默认启用纯后量子密钥交换策略（MLKEM1024/MLKEM768 + 256 位 AEAD）；需要自定义 CryptoProvider 时可选用 tls-custom。
+tls = ["tls-custom", "rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+tls-custom = ["dep:rustls"]
 postgres-types = ["dep:postgres-types", "dep:bytes"]
 uuid = ["dep:uuid"]
-time = ["dep:time"]
-serde_json = ["dep:serde_json"]
+jiff = ["dep:jiff"]
+serde_json = ["dep:serde_json", "dep:serde_core"]
 diagnostics = []
 service = []
-window-cache = []
 
 [dependencies]
+# 运行时、认证摘要、安全清零、SASLprep、流抽象与套接字配置基础依赖。
 compio = { version = "0.19.2", default-features = false, features = ["net"] }
-postgres-protocol = "0.6.12"
-socket2 = "0.6.5"
-futures-util = { version = "0.3.34", default-features = false }
-bytes = { version = "1.12.2", optional = true }
-postgres-types = { version = "0.2.14", optional = true }
+base64 = { version = "0.23.1", default-features = false }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+futures-core = { version = "0.3.34", default-features = false }
+getrandom = { version = "0.4.3", default-features = false }
+sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
+socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
+stringprep = { version = "0.1.5", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+# 由 Cargo 特性启用的编解码与 TLS 依赖。
+bytes = { version = "1.12.2", default-features = false, optional = true }
+postgres-types = { version = "0.2.14", default-features = false, optional = true }
 uuid = { version = "1.29.3", default-features = false, optional = true }
-time = { version = "0.3.55", default-features = false, optional = true }
-serde_json = { version = "1.0.154", optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"], optional = true }
-futures-rustls = { version = "0.26.0", default-features = false, optional = true }
-x509-parser = { version = "0.18.1", default-features = false, optional = true }
-sha2 = { version = "0.11.1", default-features = false, optional = true }
+jiff = { version = "1.1.0", default-features = false, features = ["perf-inline"], optional = true }
+serde_core = { version = "1.0.229", default-features = false, optional = true }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"], optional = true }
+rustls = { version = "0.23.47", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 compio = { version = "0.19.2", default-features = false, features = ["io-uring"] }
 
-[target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1.1.6", features = ["fs", "net"] }
-
 [dev-dependencies]
-bytes = "1.12.2"
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 compio = { version = "0.19.2", default-features = false, features = ["time"] }
-stats_alloc = "0.1.10"
 
 [lints.rust]
-unsafe_code = "forbid"
+# 库本体在 src/lib.rs 顶部另行声明 `#![forbid(unsafe_code)]` 与生产路径崩溃红线（`unwrap_used` / `expect_used` / `panic` / `indexing_slicing` 等），不可被局部覆写；
+# 工作区/测试目标使用 deny，仅允许分配契约测试的 GlobalAlloc 最小边界与测试断言显式声明 #[expect(...)]。
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = "deny"
 unused_must_use = "deny"
 unfulfilled_lint_expectations = "deny"
 unreachable_pub = "deny"
 unreachable_code = "deny"
 unreachable_patterns = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+noop_method_call = "deny"
+unused_lifetimes = "deny"
+unused_macro_rules = "deny"
+unused_qualifications = "deny"
+unused_import_braces = "deny"
+unused_extern_crates = "deny"
+redundant_imports = "deny"
+redundant_lifetimes = "deny"
+single_use_lifetimes = "deny"
+let_underscore_drop = "deny"
+meta_variable_misuse = "deny"
+ambiguous_negative_literals = "deny"
+unit_bindings = "deny"
+explicit_outlives_requirements = "deny"
+elided_lifetimes_in_paths = "deny"
+missing_docs = "deny"
+missing_debug_implementations = "deny"
 
 [lints.rustdoc]
 broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+invalid_codeblock_attributes = "deny"
+invalid_rust_codeblocks = "deny"
+invalid_html_tags = "deny"
+unescaped_backticks = "deny"
+redundant_explicit_links = "deny"
+missing_crate_level_docs = "deny"
+bare_urls = "deny"
 
 [lints.cargo]
 unused_dependencies = "deny"
 
 [lints.clippy]
-allow_attributes_without_reason = "deny"
-await_holding_lock = "deny"
-await_holding_refcell_ref = "deny"
+# 生产安全红线：统一收口于根 Cargo.toml，覆盖 lib、examples、benches 与 tests。
+unwrap_used = "deny"
+unwrap_in_result = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+missing_asserts_for_indexing = "deny"
+todo = "deny"
+unimplemented = "deny"
 dbg_macro = "deny"
 exit = "deny"
+mem_forget = "deny"
+empty_drop = "deny"
+infinite_loop = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+unnecessary_safety_comment = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+cargo_common_metadata = "deny"
+negative_feature_names = "deny"
+redundant_feature_names = "deny"
+wildcard_dependencies = "deny"
+# 数值、异步、性能与类型安全。
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+as_conversions = "deny"
+as_underscore = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+checked_conversions = "deny"
+clear_with_drain = "deny"
+cloned_instead_of_copied = "deny"
+cloned_ref_to_slice_refs = "deny"
+collection_is_never_read = "deny"
+debug_assert_with_mut_call = "deny"
+doc_markdown = "deny"
 fallible_impl_from = "deny"
+flat_map_option = "deny"
+fn_to_numeric_cast_any = "deny"
+format_push_string = "deny"
+implicit_clone = "deny"
+inefficient_to_string = "deny"
+iter_with_drain = "deny"
+large_futures = "deny"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+large_types_passed_by_value = "deny"
 let_underscore_future = "deny"
+manual_let_else = "deny"
+must_use_candidate = "deny"
+mutex_atomic = "deny"
+mutex_integer = "deny"
+needless_collect = "deny"
+needless_pass_by_ref_mut = "deny"
+or_fun_call = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_clone = "deny"
+ref_option = "deny"
+return_self_not_must_use = "deny"
+semicolon_if_nothing_returned = "deny"
+significant_drop_in_scrutinee = "deny"
+significant_drop_tightening = "deny"
+str_to_string = "deny"
+string_add = "deny"
 string_slice = "deny"
-todo = "deny"
+suspicious_xor_used_as_pow = "deny"
+try_err = "deny"
 unchecked_time_subtraction = "deny"
-unimplemented = "deny"
+uninlined_format_args = "deny"
+unnecessary_box_returns = "deny"
+unnecessary_wraps = "deny"
+unused_async = "deny"
+verbose_file_reads = "deny"
+zero_sized_map_values = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+cast_lossless = "deny"
+lossy_float_literal = "deny"
+
+# 本仓自身构建（发行、基准、真库测试）使用的优化配置。
+# 保持默认 panic = "unwind"，确保连接、租约与事务守卫在展开时能够正常隔离或标记不可复用。
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+inherits = "release"

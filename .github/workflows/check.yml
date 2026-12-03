@@ -5,36 +5,168 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  check:
+  fmt:
+    name: 格式检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+
+  lint-and-docs:
+    name: Clippy 与文档（${{ matrix.os }}）
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 固定到 v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features tls-custom -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features service -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features diagnostics -- -D warnings
+      - run: cargo rustdoc --locked --lib -- -D warnings
+      - run: cargo rustdoc --locked --all-features --lib -- -D warnings
+      - run: cargo rustdoc --locked --no-default-features --lib -- -D warnings
+      - run: cargo rustdoc --locked --no-default-features --features service --lib -- -D warnings
+      - run: cargo rustdoc --locked --no-default-features --features tls-custom --lib -- -D warnings
+      - run: cargo rustdoc --locked --no-default-features --features diagnostics --lib -- -D warnings
+
+  feature-matrix:
+    name: 全特性组合 Clippy（${{ matrix.shard }}）
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/check-features.py --shards 4 --shard "${{ matrix.shard }}"
+        env:
+          CARGO_INCREMENTAL: "0"
+
+  test:
+    name: 测试与基准自检（${{ matrix.os }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
-      - if: runner.os == 'Linux'
         name: 限制并行用例创建的 io_uring 实例
         run: printf 'RUST_TEST_THREADS=1\n' >> "$GITHUB_ENV"
+      - run: cargo test --locked
       - run: cargo test --locked --all-features
       - run: cargo test --locked --no-default-features
-      - if: runner.os != 'Linux'
-        name: 本地 TLS 握手与分片检查
+      - run: cargo test --locked --no-default-features --features service
+      - run: cargo test --locked --no-default-features --features tls-custom
+      - run: cargo test --locked --no-default-features --features diagnostics
+      - run: cargo test --locked --release --test alloc_contracts -- --ignored --test-threads=1
+      - run: cargo bench --locked --bench workload -- --self-check
+      - run: cargo bench --locked --bench workload -- --help
+      - run: cargo run --locked --example basic -- --help
+      - run: cargo run --locked --example service -- --help
+      - if: runner.os == 'Windows'
+        name: 本地无缓冲 TLS 握手与分片检查
         shell: bash
         run: bash scripts/test-postgres.sh --tls-only
+      - if: runner.os == 'macOS'
+        name: macOS 原生 PostgreSQL 19 真库测试
+        env:
+          TMPDIR: /tmp
+        run: |
+          brew install openssl@3 postgresql@19
+          export PATH="$(brew --prefix openssl@3)/bin:$(brew --prefix postgresql@19)/bin:$PATH"
+          bash scripts/test-postgres.sh --native 15432
       - if: runner.os == 'Linux'
-        run: cargo test --locked
-      - if: runner.os == 'Linux'
-        run: cargo test --locked --no-default-features --features service
-      - if: runner.os == 'Linux'
-        run: cargo rustdoc --locked --all-features --lib -- -D warnings
-      - if: runner.os == 'Linux'
-        name: PostgreSQL 19 TCP、TLS、Unix socket 与分配检查
+        name: PostgreSQL 19 真库与全量 ignored 测试矩阵
         run: bash scripts/test-postgres.sh
+
+  package:
+    name: 发布包验证
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo package --locked
+
+  benchmark-clients:
+    name: 对照客户端（${{ matrix.client }}）
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [compio, compio-sync, tokio, diesel, seaorm, sqlx]
+    env:
+      BENCH_MANIFEST: bench-compare/${{ matrix.client }}-client/Cargo.toml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.client == 'diesel'
+        run: sudo bash bench-compare/install-postgres.sh client
+      - run: cargo fmt --manifest-path "$BENCH_MANIFEST" -- --check
+      - run: cargo clippy --manifest-path "$BENCH_MANIFEST" --locked --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path "$BENCH_MANIFEST" --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --manifest-path "$BENCH_MANIFEST" --locked
+      - run: cargo test --manifest-path "$BENCH_MANIFEST" --locked --all-features
+
+  benchmark-matrix:
+    name: 对照矩阵与 Go 客户端
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Go 格式、静态检查与测试
+        working-directory: bench-compare/go-pgx-client
+        run: |
+          go_chain=$(awk '$1 == "go" {print "go" $2}' go.mod)
+          export GOTOOLCHAIN="$go_chain"
+          export GOWORK=off
+          test -z "$(gofmt -l .)"
+          go vet -mod=readonly ./...
+          go test -mod=readonly ./...
+      - name: 矩阵编排、报告与图表测试
+        run: |
+          docker pull "$(<scripts/postgres-image.txt)"
+          python3 -m venv "$RUNNER_TEMP/benchmark-python"
+          python="$RUNNER_TEMP/benchmark-python/bin/python"
+          "$python" -m pip install -r bench-compare/requirements-charts.txt
+          CPG_TEST_DB_POSTGRES=1 "$python" -B -m unittest discover -s bench-compare
+      - run: DRY_RUN=1 bash bench-compare/run-all.sh
+      - run: ALLOC_TIMESERIES=1 DRY_RUN=1 bash bench-compare/run-all.sh
+      - run: CPG_UNIX_PATH=/var/run/postgresql/.s.PGSQL.55432 DRY_RUN=1 bash bench-compare/run-all.sh
+
+  benchmark-live:
+    name: 对照客户端的 PostgreSQL 19 功能验证
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo bash bench-compare/install-postgres.sh client
+      - run: bash bench-compare/build.sh
+      - run: bash scripts/test-postgres.sh --bench-clients bench-compare/bin/native
+      - run: bash scripts/test-postgres.sh --bench-clients bench-compare/bin/allocations
