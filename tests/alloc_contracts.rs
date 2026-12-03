@@ -177,6 +177,15 @@ impl<'a> Region<'a> {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::new();
 
+/// 单次完成式套接字往返中 Compio 底层驱动自身的分配上界：
+/// - Linux `io_uring` 与 Windows IOCP 复用完成队列缓冲，单次往返不超过 4 次 `RawOp` 级分配；
+/// - macOS / BSD `polling`（`kqueue`）后端每次 `Proactor::poll` 额外构造一次临时 `polling::Events` 缓冲，单次往返不超过 6 次驱动分配。
+const COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP: usize = if cfg!(any(target_os = "linux", windows)) {
+    4
+} else {
+    6
+};
+
 /// 零堆分配读取一条短前端消息（固定栈缓冲），避免模拟对端污染进程级分配统计。
 fn read_frontend_zero_alloc(sock: &mut impl Read, scratch: &mut [u8; 256]) -> std::io::Result<u8> {
     let mut hdr = [0_u8; 5];
@@ -347,11 +356,15 @@ fn scalar_query_and_owned_batch_reuse_zero_steady_allocations() {
             stats.reallocations, 0,
             "稳态标量查询与 OwnedBatch Fixed 复用不得发生任何缓冲重分配，实际 {stats:?}"
         );
-        // 预算包含 Compio 的收发提交及平台事件轮询，每次查询最多计入 4 次分配。
+        assert_eq!(
+            stats.allocations, stats.deallocations,
+            "稳态查询不得残留未释放堆分配，实际 {stats:?}"
+        );
+        // 预算仅包含 Compio 底层驱动自身的收发提交与平台事件轮询开销。
         assert!(
-            stats.allocations <= ROUNDS * 2 * 4,
+            stats.allocations <= ROUNDS * 2 * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
             "稳态 64 次查询堆分配超过 Compio 驱动有界预算（<= {}），实际 {stats:?}",
-            ROUNDS * 2 * 4
+            ROUNDS * 2 * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP
         );
 
         conn.close().await.unwrap();
@@ -734,7 +747,7 @@ fn batch_ring_drive_streaming_steady_state_zero_reallocations() {
             "BatchRing::drive_streaming 稳态流式驱动不得发生任何缓冲重分配，实际 {stats:?}"
         );
         assert!(
-            stats.allocations <= MEASURED_TOTAL * 4,
+            stats.allocations <= MEASURED_TOTAL * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
             "BatchRing::drive_streaming 稳态分配超过 Compio I/O 驱动上界，实际 {stats:?}"
         );
 
@@ -847,8 +860,12 @@ fn server_info_and_multi_row_collect_into_steady_state_zero_reallocations() {
             stats.reallocations, 0,
             "多行 query_collect_into 批排空稳态不得发生缓冲重分配，实际 {stats:?}"
         );
+        assert_eq!(
+            stats.allocations, stats.deallocations,
+            "多行 query_collect_into 稳态不得残留未释放堆分配，实际 {stats:?}"
+        );
         assert!(
-            stats.allocations <= ROUNDS * 4,
+            stats.allocations <= ROUNDS * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
             "多行 query_collect_into 稳态分配应与行数无关且受 Compio 驱动常数上界约束，实际 {stats:?}"
         );
 
@@ -1027,31 +1044,83 @@ fn batch_dispatcher_steady_state_zero_allocations() {
 
         // 预热 worker 常驻任务与 runtime 唤醒队列。
         for round in 0..4_i32 {
-            let f0 = disp.try_submit(round * 10).unwrap();
-            let f1 = disp.try_submit(round * 10 + 1).unwrap();
-            drop(f1);
-            assert_eq!(f0.await.unwrap(), round * 10 + 1);
-        }
-
-        let region = Region::new(&GLOBAL);
-        for round in 0..64_i32 {
             let base = round * 10;
             let f0 = disp.try_submit(base).unwrap();
             let f1 = disp.try_submit(base + 1).unwrap();
             let f2 = disp.try_submit(base + 2).unwrap();
             let f3 = disp.try_submit(base + 3).unwrap();
-            // 中段取消排队请求，验证侵入式 Slab 摘链与槽位回收严格零堆分配。
+            let f4 = disp.try_submit(base + 4).unwrap();
+            let f5 = disp.try_submit(base + 5).unwrap();
+            let f6 = disp.try_submit(base + 6).unwrap();
+            let f7 = disp.try_submit(base + 7).unwrap();
             drop(f1);
+            drop(f3);
+            drop(f5);
             assert_eq!(f0.await.unwrap(), base + 1);
             assert_eq!(f2.await.unwrap(), base + 3);
-            assert_eq!(f3.await.unwrap(), base + 4);
+            assert_eq!(f4.await.unwrap(), base + 5);
+            assert_eq!(f6.await.unwrap(), base + 7);
+            assert_eq!(f7.await.unwrap(), base + 8);
         }
-        let stats = region.change();
+
+        const ROUNDS: usize = 64;
+        // 对照组 1：每轮提交 2 项、取消 1 项、交付 1 项。
+        let region_small = Region::new(&GLOBAL);
+        for round in 0..i32::try_from(ROUNDS).unwrap() {
+            let base = round * 10;
+            let f0 = disp.try_submit(base).unwrap();
+            let f1 = disp.try_submit(base + 1).unwrap();
+            drop(f1);
+            assert_eq!(f0.await.unwrap(), base + 1);
+        }
+        let stats_small = region_small.change();
+
+        // 对照组 2：相同轮数下每轮提交 8 项（4 倍）、中段取消 3 项（3 倍）、交付 5 项（5 倍）。
+        let region_large = Region::new(&GLOBAL);
+        for round in 0..i32::try_from(ROUNDS).unwrap() {
+            let base = round * 10;
+            let f0 = disp.try_submit(base).unwrap();
+            let f1 = disp.try_submit(base + 1).unwrap();
+            let f2 = disp.try_submit(base + 2).unwrap();
+            let f3 = disp.try_submit(base + 3).unwrap();
+            let f4 = disp.try_submit(base + 4).unwrap();
+            let f5 = disp.try_submit(base + 5).unwrap();
+            let f6 = disp.try_submit(base + 6).unwrap();
+            let f7 = disp.try_submit(base + 7).unwrap();
+            drop(f1);
+            drop(f3);
+            drop(f5);
+            assert_eq!(f0.await.unwrap(), base + 1);
+            assert_eq!(f2.await.unwrap(), base + 3);
+            assert_eq!(f4.await.unwrap(), base + 5);
+            assert_eq!(f6.await.unwrap(), base + 7);
+            assert_eq!(f7.await.unwrap(), base + 8);
+        }
+        let stats_large = region_large.change();
+
         assert_eq!(
-            (stats.allocations, stats.reallocations),
+            (stats_small.reallocations, stats_large.reallocations),
             (0, 0),
-            "BatchDispatcher 稳态提交、拉取、交付、唤醒与中段取消必须严格零堆分配，实际 {stats:?}"
+            "BatchDispatcher 稳态不得发生任何重分配，实际 small={stats_small:?}, large={stats_large:?}"
         );
+        // 无论底层驱动（如 macOS kqueue polling::Events）每轮事件循环是否产生固定轮询缓冲，
+        // 请求数放大 4 倍、取消数放大 3 倍、交付数放大 5 倍的边际堆分配与字节数必须严格为 0。
+        assert_eq!(
+            (stats_large.allocations, stats_large.bytes_allocated),
+            (stats_small.allocations, stats_small.bytes_allocated),
+            "BatchDispatcher 提交、拉取、交付、唤醒与中段取消的边际堆分配必须严格为 0，实际 small={stats_small:?}, large={stats_large:?}"
+        );
+        if cfg!(any(target_os = "linux", windows)) {
+            assert_eq!(
+                stats_large.allocations, 0,
+                "Linux io_uring 与 Windows IOCP 下 BatchDispatcher 全进程稳态必须严格零堆分配，实际 {stats_large:?}"
+            );
+        } else {
+            assert!(
+                stats_large.allocations <= ROUNDS,
+                "polling 驱动下每轮事件循环至多产生 1 次平台 Events 轮询缓冲分配，实际 {stats_large:?}"
+            );
+        }
 
         disp.close().unwrap();
         pool.close().await.unwrap();
