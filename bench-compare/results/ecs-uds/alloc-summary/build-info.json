@@ -1,0 +1,18 @@
+{
+  "mode": "allocations",
+  "source_sha256": "b4fc0cef0424249f3093f9f404ac4af6b1db6f2ebf4e995e765f0299179f1ba8",
+  "flags_sha256": "2bd89563174c63f999802192f773f6c171f6ef9947264c34c9fdff07a2dcd3e5",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "go": "go1.27.4",
+  "libpq": "19.0",
+  "binaries": {
+    "compare-compio": "066c20a6c98115ab2c0d9e812039bd3d0a5bbcf1fd97970ff624e9e565b6c296",
+    "compare-compio-sync": "c2f989291629bf9adb84271c184fd974e6253d5844e65e1e371175f290d59406",
+    "compare-tokio": "8ed2de4ed3229ccdcbfd7a3047dc6e4749873825f90c2d5b4f8544c4d7e656b0",
+    "compare-sqlx": "260f8396cfe20d3a9edada914fc3c9e9918c42c0a21109c175643b2c46f9b14a",
+    "compare-diesel": "02e74dfefc04be0f952cf36c133a87fbfad28e5f14cc4b085b9bd7277371838d",
+    "compare-seaorm": "75b9d9db1c9ece383c72b80b3febf885dc89f9ef06e59aaef849b4d15a2183b2",
+    "compare-pgx": "ebf423d86aebeb46a30912f0ffcb5dca18ac3da981bcc766e21949eb6f935bbf"
+  }
+}
