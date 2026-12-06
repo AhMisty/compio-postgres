@@ -149,9 +149,9 @@ def next_sample(pid, start, ticks, allowed, iface, interval):
 
 
 def resolve_target_pid(root_pid: int) -> int:
-    """若 root_pid 是 timeout/taskset/time 包装进程，递归跟踪实际被压测子进程 PID。"""
+    """若 root_pid 是 env/timeout/taskset/time/shell 包装进程，递归跟踪实际被压测子进程 PID。"""
     comm = read_text(f"/proc/{root_pid}/comm").strip()
-    if comm in {"timeout", "taskset", "time"}:
+    if comm in {"env", "timeout", "taskset", "time", "sh", "bash"}:
         children = read_text(f"/proc/{root_pid}/task/{root_pid}/children").split()
         for child in children:
             if child.isdigit():
@@ -196,7 +196,7 @@ def main() -> None:
                         time.sleep(0.01)
                         continue
                     if not comm.startswith("compare-"):
-                        time.sleep(interval)
+                        time.sleep(min(0.01, interval))
                         continue
                     target = pid, start
                 row = next_sample(*target, ticks, allowed, iface, interval)

@@ -1,4 +1,5 @@
 //! 线协议 3.2 帧解析/编码与 PostgreSQL 19 完整数据类型编解码契约测试。
+#![forbid(unsafe_code)]
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -114,7 +115,7 @@ fn debug_omits_wire_payloads_and_connection_credentials() {
         AuthenticationPolicy::oauth_bearer_with_endpoint(PRIVATE, Some(PRIVATE.into()), None);
     check(&options);
     check(&auth);
-    let cfg = TcpConfig::plaintext(
+    let cfg = TcpConfig::new(
         "192.0.2.1:5432".parse().unwrap(),
         PRIVATE,
         PRIVATE,
@@ -1029,7 +1030,7 @@ fn containers_arrays_record_ipaddr_null_and_option_params() {
         Oid::TIMESTAMP
     );
 
-    let pg_tstz = PgTimestampTz(PgTimestamp::Finite(123_456));
+    let pg_tstz = PgTimestampTz::finite(123_456);
     assert_eq!(
         PgTimestampTz::decode(
             Parameter::try_from(pg_tstz)
@@ -1040,6 +1041,7 @@ fn containers_arrays_record_ipaddr_null_and_option_params() {
         .unwrap(),
         pg_tstz
     );
+    assert_eq!(PgTimestamp::from(pg_tstz), PgTimestamp::Finite(123_456));
     assert!(
         Parameter::try_from(None::<PgTimestampTz>)
             .unwrap()
@@ -1050,13 +1052,15 @@ fn containers_arrays_record_ipaddr_null_and_option_params() {
         Oid::TIMESTAMPTZ
     );
 
-    let interval = PgInterval {
-        micros: 500,
-        days: 1,
-        months: 2,
-    };
+    let interval = PgInterval::finite(500, 1, 2);
     assert_eq!(
-        PgInterval::decode(Parameter::from(interval).try_raw_value().unwrap()).unwrap(),
+        PgInterval::decode(
+            Parameter::try_from(interval)
+                .unwrap()
+                .try_raw_value()
+                .unwrap()
+        )
+        .unwrap(),
         interval
     );
 
@@ -1090,8 +1094,25 @@ fn containers_arrays_record_ipaddr_null_and_option_params() {
     );
 
     let jp = JsonPath("$.a");
+    assert!(jp.as_parameter().try_raw_value().is_none());
+    let mut jp_wire = Vec::new();
+    compio_postgres::protocol::encode_bind(
+        &mut jp_wire,
+        "",
+        "s1",
+        &[jp.as_parameter()],
+        &compio_postgres::ResultFormats::All(Format::Binary),
+        256,
+    )
+    .unwrap();
+    assert!(jp_wire.windows(4).any(|w| w == b"\x01$.a"));
     assert_eq!(
-        JsonPath::decode(jp.as_parameter().try_raw_value().unwrap()).unwrap(),
+        JsonPath::decode(RawValue {
+            oid: Oid::JSONPATH,
+            format: Format::Text,
+            bytes: Some(b"$.a"),
+        })
+        .unwrap(),
         jp
     );
     assert_eq!(
@@ -1164,7 +1185,7 @@ fn containers_arrays_record_ipaddr_null_and_option_params() {
                 jiff::civil::DateTime::decode(p_dt_inf.try_raw_value().unwrap()),
                 Err(CodecError::Invalid(_))
             ));
-            let p_tz_inf = Parameter::try_from(PgTimestampTz(inf_ts)).unwrap();
+            let p_tz_inf = Parameter::try_from(PgTimestampTz::from(inf_ts)).unwrap();
             assert!(matches!(
                 jiff::Timestamp::decode(p_tz_inf.try_raw_value().unwrap()),
                 Err(CodecError::Invalid(_))
@@ -1216,6 +1237,58 @@ fn containers_arrays_record_ipaddr_null_and_option_params() {
 
     #[cfg(feature = "postgres-types")]
     {
+        use ::postgres_types::{IsNull, ToSql, Type};
+        use bytes::{BufMut, BytesMut};
+        use compio_postgres::types::{decode_postgres, encode_postgres};
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct TextOnlyTag(String);
+
+        impl ToSql for TextOnlyTag {
+            fn to_sql(
+                &self,
+                _ty: &Type,
+                out: &mut BytesMut,
+            ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+                out.put_slice(self.0.as_bytes());
+                Ok(IsNull::No)
+            }
+
+            fn accepts(ty: &Type) -> bool {
+                *ty == Type::TEXT
+            }
+
+            fn encode_format(&self, _ty: &Type) -> ::postgres_types::Format {
+                ::postgres_types::Format::Text
+            }
+
+            ::postgres_types::to_sql_checked!();
+        }
+
+        let tag_in = TextOnlyTag("wire-3.2-text".to_owned());
+        let encoded_tag = encode_postgres(&Type::TEXT, &tag_in, 128).unwrap();
+        assert_eq!(encoded_tag.format(), Format::Text);
+        // `postgres_types::FromSql` 契约仅覆盖二进制非空载荷；文本格式 SQL NULL 仍可解码为 `Option::None`。
+        assert!(matches!(
+            decode_postgres::<String>(&Type::TEXT, encoded_tag.raw_value()),
+            Err(CodecError::WrongType {
+                format: Format::Text,
+                ..
+            })
+        ));
+        assert_eq!(
+            decode_postgres::<Option<String>>(
+                &Type::TEXT,
+                RawValue {
+                    oid: Oid::TEXT,
+                    format: Format::Text,
+                    bytes: None,
+                }
+            )
+            .unwrap(),
+            None
+        );
+
         assert_eq!(
             Oid::OID8_ARRAY.builtin_postgres_type().unwrap().oid(),
             Oid::OID8_ARRAY.0
@@ -1444,9 +1517,11 @@ fn array_dimensions_network_prefix_and_lexeme_views_are_checked() {
         format: Format::Binary,
         bytes: Some(&body),
     };
-    let TsVector::Binary(mut iter) = TsVector::decode(raw).unwrap() else {
+    let TsVector::Binary(bin) = TsVector::decode(raw).unwrap() else {
         panic!("预期二进制词位")
     };
+    assert_eq!(bin.len(), 2);
+    let mut iter = bin.lexemes();
     assert_eq!(iter.len(), 2);
     assert_eq!(iter.next().unwrap().word(), "a");
     assert_eq!(iter.len(), 1);
@@ -1486,7 +1561,10 @@ fn finite_temporal_ranges_match_postgresql() {
     ] {
         let value = PgTimestamp::Finite(us);
         assert_eq!(Parameter::try_from(value).is_ok(), valid);
-        assert_eq!(Parameter::try_from(PgTimestampTz(value)).is_ok(), valid);
+        assert_eq!(
+            Parameter::try_from(PgTimestampTz::Finite(us)).is_ok(),
+            valid
+        );
         let bytes = us.to_be_bytes();
         let raw = RawValue {
             oid: Oid::TIMESTAMP,
@@ -1558,11 +1636,11 @@ fn core_type_layouts_and_fast_codecs() {
     use compio_postgres::DatabaseError;
     use compio_postgres::types::{JsonPath, ScaledNumeric, TypedParameter};
 
-    // 1. 错误值限制传递成本，参数布局须容纳内联标量；JsonPath 默认文本绑定；ScaledNumeric 支持 From 与 TypedParameter。
+    // 1. 错误值限制传递成本，参数布局须容纳内联标量；JsonPath 默认零拷贝二进制绑定；ScaledNumeric 支持 From 与 TypedParameter。
     assert!(size_of::<DatabaseError>() <= 8);
     assert!(size_of::<Error>() <= 24);
     assert!(size_of::<Parameter<'_>>() <= 24);
-    assert_eq!(JsonPath::DEFAULT_FORMAT, Format::Text);
+    assert_eq!(JsonPath::DEFAULT_FORMAT, Format::Binary);
     let scaled = encode_scaled_numeric(12345, 2, 64).unwrap();
     let p_scaled = Parameter::from(&scaled);
     assert_eq!(p_scaled.oid(), Oid::NUMERIC);
@@ -1794,7 +1872,8 @@ fn row_layout_and_temporal_codec_contracts() {
         size_of::<ArrayView<'_>>(),
         5 * size_of::<usize>() + array_flags
     );
-    assert!(size_of::<PreparedStatement>() <= 96);
+    // 预备语句内联承载 96 字节双层预烘焙 Bind+Execute+Sync 模板，整体严格控制在 3 缓存行（192 B）以内。
+    assert!(size_of::<PreparedStatement>() <= 192);
     assert!(size_of::<Portal<'_, TcpTransport>>() <= 96);
 
     // 2. 超长十进制字符串在分配任何堆缓冲前即被 max_bytes 拒绝。
@@ -1948,7 +2027,7 @@ fn wire_codecs_and_iterator_boundaries() {
     use compio_postgres::types::{BitString, JsonPath, Parameter, TypedParameter};
     let jp_param = Parameter::jsonpath("$.items[*].id");
     assert_eq!(jp_param.oid(), Oid::JSONPATH);
-    assert_eq!(jp_param.format(), Format::Text);
+    assert_eq!(jp_param.format(), Format::Binary);
     let jp = JsonPath("$.items[*].id");
     assert_eq!(jp.as_parameter().oid(), Oid::JSONPATH);
     assert_eq!(jp.into_parameter().oid(), Oid::JSONPATH);
@@ -2210,17 +2289,19 @@ fn vec_u8_parameter_and_fused_iterators_contracts() {
     assert_fused(num_view.digits());
 
     assert_eq!(
-        PgTimestampTz(PgTimestamp::Finite(0)).validate().unwrap(),
-        PgTimestampTz(PgTimestamp::Finite(0))
+        PgTimestampTz::Finite(0).validate().unwrap(),
+        PgTimestampTz::Finite(0)
     );
     assert_eq!(
-        PgTimestampTz(PgTimestamp::PositiveInfinity)
-            .validate()
-            .unwrap(),
-        PgTimestampTz(PgTimestamp::PositiveInfinity)
+        PgTimestampTz::PositiveInfinity.validate().unwrap(),
+        PgTimestampTz::PositiveInfinity
+    );
+    assert_eq!(
+        PgTimestampTz::NegativeInfinity.validate().unwrap(),
+        PgTimestampTz::NegativeInfinity
     );
     assert!(matches!(
-        PgTimestampTz(PgTimestamp::Finite(i64::MIN)).validate(),
+        PgTimestampTz::Finite(i64::MIN).validate(),
         Err(CodecError::Invalid(_))
     ));
 
@@ -2235,4 +2316,610 @@ fn vec_u8_parameter_and_fused_iterators_contracts() {
     }
     assert_eq!(infallible_to_error(Ok(7)).unwrap(), 7);
     assert_eq!(infallible_to_codec_error(Ok(9)).unwrap(), 9);
+}
+
+#[test]
+fn pg19_interval_infinity_bitstring_ord_binary_tsvector_and_negative_count_contracts() {
+    // 1. PostgreSQL 17+/19 PgInterval 正负无穷、相等性与边界哨兵拒绝，以及 PgDate 无穷全序。
+    let neg_inf = PgInterval::NegativeInfinity.validate().unwrap();
+    let zero_iv = PgInterval::finite(0, 0, 0).validate().unwrap();
+    let pos_iv = PgInterval::finite(1_000_000, 1, 0).validate().unwrap();
+    let pos_inf = PgInterval::PositiveInfinity.validate().unwrap();
+    assert_ne!(neg_inf, zero_iv);
+    assert_ne!(zero_iv, pos_iv);
+    assert_ne!(pos_iv, pos_inf);
+    assert!(PgDate::NegativeInfinity < PgDate::Finite(0));
+    assert!(PgDate::Finite(0) < PgDate::PositiveInfinity);
+
+    assert!(matches!(
+        PgInterval::finite(i64::MIN, 0, 0).validate(),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(matches!(
+        PgInterval::finite(0, i32::MIN, 0).validate(),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(matches!(
+        PgInterval::finite(i64::MAX, i32::MAX, i32::MAX).validate(),
+        Err(CodecError::Invalid(_))
+    ));
+
+    let p_pos_inf = Parameter::try_from(PgInterval::PositiveInfinity).unwrap();
+    let mut pos_inf_bytes = Vec::with_capacity(16);
+    pos_inf_bytes.extend_from_slice(&i64::MAX.to_be_bytes());
+    pos_inf_bytes.extend_from_slice(&i32::MAX.to_be_bytes());
+    pos_inf_bytes.extend_from_slice(&i32::MAX.to_be_bytes());
+    assert_eq!(
+        p_pos_inf.try_raw_value().unwrap(),
+        RawValue {
+            oid: Oid::INTERVAL,
+            format: Format::Binary,
+            bytes: Some(&pos_inf_bytes),
+        }
+    );
+    assert_eq!(
+        PgInterval::decode(p_pos_inf.try_raw_value().unwrap()).unwrap(),
+        PgInterval::PositiveInfinity
+    );
+
+    let p_neg_inf = Parameter::try_from(PgInterval::NegativeInfinity).unwrap();
+    let mut neg_inf_bytes = Vec::with_capacity(16);
+    neg_inf_bytes.extend_from_slice(&i64::MIN.to_be_bytes());
+    neg_inf_bytes.extend_from_slice(&i32::MIN.to_be_bytes());
+    neg_inf_bytes.extend_from_slice(&i32::MIN.to_be_bytes());
+    assert_eq!(
+        PgInterval::decode(p_neg_inf.try_raw_value().unwrap()).unwrap(),
+        PgInterval::NegativeInfinity
+    );
+    assert_eq!(
+        PgInterval::decode(RawValue {
+            oid: Oid::INTERVAL,
+            format: Format::Binary,
+            bytes: Some(&neg_inf_bytes),
+        })
+        .unwrap(),
+        PgInterval::NegativeInfinity
+    );
+    // 半途 i64::MIN（非完整 -infinity 三元哨兵）在线协议解码时同样必须拒绝。
+    let mut partial_min = [0_u8; 16];
+    partial_min[0] = 0x80;
+    assert!(matches!(
+        PgInterval::decode(RawValue {
+            oid: Oid::INTERVAL,
+            format: Format::Binary,
+            bytes: Some(&partial_min),
+        }),
+        Err(CodecError::Invalid(_))
+    ));
+    assert_eq!(
+        Parameter::try_from(None::<PgInterval>)
+            .unwrap()
+            .try_raw_value()
+            .unwrap()
+            .bytes,
+        None
+    );
+
+    // 2. BitString 按 PostgreSQL bitcmp 最高有效位字典序比较（B'1' > B'01'，B'1' < B'10'）。
+    let b_one = BitString::new(1, b"\x80").unwrap();
+    let b_zero_one = BitString::new(2, b"\x40").unwrap();
+    let b_one_zero = BitString::new(2, b"\x80").unwrap();
+    assert!(b_one > b_zero_one);
+    assert!(b_one < b_one_zero);
+
+    // 3. BinaryTsVector 的 Copy / len / is_empty / IntoIterator 与 ScaledNumeric Display + view()。
+    let TsVector::Binary(bin_tsv) = TsVector::decode(RawValue {
+        oid: Oid::TSVECTOR,
+        format: Format::Binary,
+        bytes: Some(b"\0\0\0\x01cat\0\0\x01\0\x01"),
+    })
+    .unwrap() else {
+        panic!("预期 Binary TsVector");
+    };
+    let copied_tsv = bin_tsv;
+    assert_eq!(copied_tsv.len(), 1);
+    assert!(!copied_tsv.is_empty());
+    let collected_lexemes: Vec<&str> = copied_tsv.into_iter().map(|l| l.word()).collect();
+    assert_eq!(collected_lexemes, vec!["cat"]);
+
+    let scaled = encode_scaled_numeric(-12345, 2, 128).unwrap();
+    assert_eq!(scaled.to_string(), "-123.45");
+    assert_eq!(scaled.view().sign(), NumericSign::Negative);
+
+    // Numeric NaN / ±Infinity 严禁携带非零 weight 或非零 scale（与 PostgreSQL numeric_recv 对齐）。
+    for (sign_bits, weight, dscale) in [
+        (0xC000_u16, 1_i16, 0_u16),
+        (0xC000, 0, 2),
+        (0xD000, -1, 0),
+        (0xF000, 0, 1),
+    ] {
+        let mut bad_num = Vec::with_capacity(8);
+        bad_num.extend_from_slice(&0_u16.to_be_bytes());
+        bad_num.extend_from_slice(&weight.to_be_bytes());
+        bad_num.extend_from_slice(&sign_bits.to_be_bytes());
+        bad_num.extend_from_slice(&dscale.to_be_bytes());
+        assert!(matches!(
+            NumericView::decode(RawValue {
+                oid: Oid::NUMERIC,
+                format: Format::Binary,
+                bytes: Some(&bad_num),
+            }),
+            Err(CodecError::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        compio_postgres::types::encode_numeric(NumericSign::NaN, 1, 0, &[], 64),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(matches!(
+        compio_postgres::types::encode_numeric(NumericSign::PositiveInfinity, 0, 1, &[], 64),
+        Err(CodecError::Invalid(_))
+    ));
+
+    // EncodedValue::try_clone / try_into_bytes、u32 XID/CID、OwnedRows 双向迭代与 decode_postgres 空值契约。
+    let enc_orig = encode_numeric_str("98.76", 64).unwrap();
+    let enc_copy = enc_orig.try_clone().unwrap();
+    assert_eq!(enc_orig, enc_copy);
+    assert!(enc_copy.try_into_bytes().unwrap().is_some());
+    for sys_oid in [Oid::OID, Oid::XID, Oid::CID] {
+        let raw_u32 = RawValue {
+            oid: sys_oid,
+            format: Format::Binary,
+            bytes: Some(&42_u32.to_be_bytes()),
+        };
+        assert_eq!(u32::decode(raw_u32).unwrap(), 42);
+    }
+    let empty_batch = compio_postgres::OwnedBatch::new(64, compio_postgres::AllocationPolicy::Grow);
+    let mut empty_rows = empty_batch.rows();
+    assert_eq!(empty_rows.len(), 0);
+    assert!(empty_rows.next().is_none());
+    assert!(empty_rows.next_back().is_none());
+    assert!(empty_rows.nth_back(0).is_none());
+    assert_eq!(empty_batch.rows().rfold(0_usize, |acc, _| acc + 1), 0);
+    #[cfg(feature = "postgres-types")]
+    {
+        assert!(matches!(
+            compio_postgres::types::decode_postgres::<i32>(
+                &::postgres_types::Type::INT4,
+                RawValue {
+                    oid: Oid::INT4,
+                    format: Format::Binary,
+                    bytes: None,
+                },
+            ),
+            Err(CodecError::UnexpectedNull)
+        ));
+        assert_eq!(
+            compio_postgres::types::decode_postgres::<Option<i32>>(
+                &::postgres_types::Type::INT4,
+                RawValue {
+                    oid: Oid::INT4,
+                    format: Format::Text,
+                    bytes: None,
+                },
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    // 4. TsVector / TsQuery / MultiRangeView 拒绝负 i32 头部计数，bytea 文本模式拒绝非法 UTF-8。
+    let neg_count = (-1_i32).to_be_bytes();
+    assert!(matches!(
+        TsVector::decode(RawValue {
+            oid: Oid::TSVECTOR,
+            format: Format::Binary,
+            bytes: Some(&neg_count),
+        }),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(matches!(
+        TsQuery::decode(RawValue {
+            oid: Oid::TSQUERY,
+            format: Format::Binary,
+            bytes: Some(&neg_count),
+        }),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(matches!(
+        MultiRangeView::parse(
+            MultiRangeLayout::INT4MULTIRANGE,
+            RawValue {
+                oid: Oid::INT4MULTIRANGE,
+                format: Format::Binary,
+                bytes: Some(&neg_count),
+            }
+        ),
+        Err(CodecError::Invalid(_))
+    ));
+    assert!(matches!(
+        Vec::<u8>::decode(RawValue {
+            oid: Oid::BYTEA,
+            format: Format::Text,
+            bytes: Some(&[0xff, 0xfe]),
+        }),
+        Err(CodecError::InvalidUtf8)
+    ));
+}
+
+#[test]
+fn slice_parameters_numeric_view_to_encoded_scaled_numeric_size_and_debug_redaction() {
+    use compio_postgres::types::{
+        ArrayLayout, ArrayView, BitString, NumericView, ScaledNumeric, TsQuery, TsVector, Uuid,
+        encode_scaled_numeric,
+    };
+
+    // 1. ScaledNumeric 紧凑 32 字节布局与 Debug 命名/脱敏。
+    assert_eq!(size_of::<ScaledNumeric>(), 32);
+    let scaled = encode_scaled_numeric(123_456, 2, 64).unwrap();
+    let dbg_scaled = format!("{scaled:?}");
+    assert!(
+        dbg_scaled.starts_with("ScaledNumeric"),
+        "ScaledNumeric Debug 必须标识自身类型名：{dbg_scaled}"
+    );
+    let view = scaled.view();
+    let encoded = view.to_encoded(64).unwrap();
+    let decoded = NumericView::decode(encoded.raw_value()).unwrap();
+    assert_eq!(decoded, view);
+
+    // 2. 一维切片与全文检索类型的零分配 Parameter / TypedParameter 对称转换。
+    let u1 = Uuid([0x11; 16]);
+    let u2 = Uuid([0x22; 16]);
+    let uuids = [u1, u2];
+    let p_uuids = Parameter::from(uuids.as_slice());
+    assert_eq!(p_uuids.oid(), Oid::UUID_ARRAY);
+
+    let ints = [1_i32, 2, 3];
+    assert_eq!(Parameter::from(ints.as_slice()).oid(), Oid::INT4_ARRAY);
+    let strs = ["alpha", "beta"];
+    assert_eq!(Parameter::from(strs.as_slice()).oid(), Oid::TEXT_ARRAY);
+    let bools = [true, false];
+    assert_eq!(Parameter::from(bools.as_slice()).oid(), Oid::BOOL_ARRAY);
+    let opt_ints: Option<&[i32]> = None;
+    let p_null_ints = Parameter::from(opt_ints);
+    assert_eq!(p_null_ints.oid(), Oid::INT4_ARRAY);
+    assert!(p_null_ints.is_null());
+
+    let tsv = TsVector::Text("'cat':1 'dog':2");
+    assert_eq!(Parameter::from(tsv).oid(), Oid::TSVECTOR);
+    let tsq = TsQuery::Text("'cat' & 'dog'");
+    assert_eq!(Parameter::from(tsq).oid(), Oid::TSQUERY);
+
+    // 3. BitString / ArrayView 等视图类型的 Debug 不泄露原始敏感载荷字节。
+    let secret = [0xDE_u8, 0xAD, 0xBE, 0xEF];
+    let bits = BitString::new(32, &secret).unwrap();
+    let dbg_bits = format!("{bits:?}");
+    assert!(!dbg_bits.contains("222") && !dbg_bits.contains("173"));
+
+    let mut arr_buf = Vec::new();
+    arr_buf.extend_from_slice(&1_i32.to_be_bytes()); // 维度数 = 1
+    arr_buf.extend_from_slice(&0_i32.to_be_bytes()); // 标志位 = 0
+    arr_buf.extend_from_slice(&Oid::BYTEA.0.to_be_bytes());
+    arr_buf.extend_from_slice(&1_i32.to_be_bytes()); // 元素个数 = 1
+    arr_buf.extend_from_slice(&1_i32.to_be_bytes()); // 下界 = 1
+    arr_buf.extend_from_slice(&4_i32.to_be_bytes());
+    arr_buf.extend_from_slice(&secret);
+    let arr_view = ArrayView::parse(
+        ArrayLayout {
+            oid: Oid::BYTEA_ARRAY,
+            element_oid: Oid::BYTEA,
+        },
+        RawValue {
+            oid: Oid::BYTEA_ARRAY,
+            format: Format::Binary,
+            bytes: Some(&arr_buf),
+        },
+    )
+    .unwrap();
+    let dbg_arr = format!("{arr_view:?}");
+    assert!(!dbg_arr.contains("222") && !dbg_arr.contains("173"));
+}
+
+#[test]
+fn encode_bind_exact_columns_row_layout_iter_param_desc_nth_and_slice_array_symmetry() {
+    use compio_postgres::{
+        Column, ResultFormats, RowLayout, protocol::encode_bind, types::TypedParameter,
+    };
+
+    // 1. 公开 protocol::encode_bind 对 ResultFormats::Columns 必须原样编码 R = cols.len()，绝不静默折叠为 R = 1。
+    let mut bind_wire = Vec::new();
+    let cols_fmt = ResultFormats::Columns(Box::from([Format::Binary, Format::Binary]));
+    encode_bind(&mut bind_wire, "", "", &[], &cols_fmt, 128).unwrap();
+    // 布局：'B'(1) + len(4) + ""\0(1) + ""\0(1) + param_fmts=0(2) + params=0(2) = 偏移 11 处为结果格式数 R。
+    assert_eq!(&bind_wire[11..13], &2_u16.to_be_bytes());
+    assert_eq!(&bind_wire[13..17], &[0, 1, 0, 1]);
+
+    // 2. RowLayout::iter() 与 &RowLayout IntoIterator 对称遍历。
+    let empty_layout = RowLayout::empty();
+    assert_eq!(empty_layout.iter().count(), 0);
+    assert_eq!((&empty_layout).into_iter().count(), 0);
+
+    let layout = RowLayout::from_columns(vec![
+        Column {
+            name: "id".into(),
+            table_oid: 0,
+            column_attr: 0,
+            type_oid: Oid::INT4,
+            type_size: 4,
+            type_modifier: -1,
+            format: Format::Binary,
+        },
+        Column {
+            name: "name".into(),
+            table_oid: 0,
+            column_attr: 0,
+            type_oid: Oid::TEXT,
+            type_size: -1,
+            type_modifier: -1,
+            format: Format::Text,
+        },
+    ]);
+    let names_via_iter: Vec<&str> = layout.iter().map(|c| &*c.name).collect();
+    let mut names_via_for = Vec::new();
+    for col in &layout {
+        names_via_for.push(&*col.name);
+    }
+    assert_eq!(names_via_iter, vec!["id", "name"]);
+    assert_eq!(names_via_for, vec!["id", "name"]);
+
+    // 3. ParameterDescriptionIter O(1) nth / nth_back 精确跳转与耗尽熔断。
+    let mut pd_payload = Vec::new();
+    pd_payload.extend_from_slice(&4_u16.to_be_bytes());
+    for oid in [Oid::BOOL, Oid::INT2, Oid::INT4, Oid::INT8] {
+        pd_payload.extend_from_slice(&oid.0.to_be_bytes());
+    }
+    let BackendMessage::ParameterDescription(pd) = parse_backend(Frame {
+        tag: b't',
+        payload: &pd_payload,
+    })
+    .unwrap() else {
+        panic!("预期 ParameterDescription");
+    };
+    let mut pd_it = pd.iter();
+    assert_eq!(pd_it.nth(1), Some(Oid::INT2));
+    assert_eq!(pd_it.len(), 2);
+    assert_eq!(pd_it.nth_back(1), Some(Oid::INT4));
+    assert_eq!(pd_it.len(), 0);
+    assert_eq!(pd_it.next(), None);
+    assert_eq!(pd_it.nth_back(0), None);
+
+    // 4. BinaryTsVector / TsLexeme / BinaryTsQuery 只读方法完备性。
+    let tsv_raw = b"\0\0\0\x01cat\0\0\x02\0\x01\0\x05";
+    let TsVector::Binary(btsv) = TsVector::decode(RawValue {
+        oid: Oid::TSVECTOR,
+        format: Format::Binary,
+        bytes: Some(tsv_raw),
+    })
+    .unwrap() else {
+        panic!("预期 BinaryTsVector");
+    };
+    assert_eq!(btsv.lexeme_count(), 1);
+    assert_eq!(btsv.as_bytes(), tsv_raw);
+    let lex = btsv.lexemes().next().unwrap();
+    assert_eq!(lex.position_count(), 2);
+
+    // 单节点 BinaryTsQuery：项数 = 1，节点类型 = 1（QI_VAL），权重 = 0，前缀标志 = 0，词位 = "cat\0"。
+    let tsq_raw = b"\0\0\0\x01\x01\x00\x00cat\0";
+    let TsQuery::Binary(btsq) = TsQuery::decode(RawValue {
+        oid: Oid::TSQUERY,
+        format: Format::Binary,
+        bytes: Some(tsq_raw),
+    })
+    .unwrap() else {
+        panic!("预期 BinaryTsQuery");
+    };
+    assert_eq!(btsq.item_count(), 1);
+    assert_eq!(btsq.len(), 1);
+    assert!(!btsq.is_empty());
+    assert_eq!(btsq.as_bytes(), tsq_raw);
+
+    // 5. 全套一维切片构造器与 TypedParameter / From 对称性。
+    let s_i16 = [1_i16, -2];
+    let s_i64 = [10_i64, -20];
+    let s_f32 = [1.5_f32, -2.5];
+    let s_f64 = [3.5_f64, -4.5];
+    let s_bool = [true, false];
+    let s_raw_uuid = [[0xAA_u8; 16], [0xBB_u8; 16]];
+    let s_cpg_uuid = [Uuid([0x11; 16]), Uuid([0x22; 16])];
+
+    assert_eq!(Parameter::int2_array(&s_i16).oid(), Oid::INT2_ARRAY);
+    assert_eq!(Parameter::from(s_i16.as_slice()).oid(), Oid::INT2_ARRAY);
+    assert_eq!(
+        Parameter::from(Option::<&[i16]>::None).oid(),
+        Oid::INT2_ARRAY
+    );
+    assert_eq!(<&[i64] as TypedParameter>::DEFAULT_OID, Oid::INT8_ARRAY);
+    assert_eq!(Parameter::from(s_i64.as_slice()).oid(), Oid::INT8_ARRAY);
+    assert_eq!(Parameter::float4_array(&s_f32).oid(), Oid::FLOAT4_ARRAY);
+    assert_eq!(Parameter::from(s_f32.as_slice()).oid(), Oid::FLOAT4_ARRAY);
+    assert_eq!(Parameter::float8_array(&s_f64).oid(), Oid::FLOAT8_ARRAY);
+    assert_eq!(Parameter::from(s_f64.as_slice()).oid(), Oid::FLOAT8_ARRAY);
+    assert_eq!(Parameter::bool_array(&s_bool).oid(), Oid::BOOL_ARRAY);
+    assert_eq!(
+        Parameter::from(s_raw_uuid.as_slice()).oid(),
+        Oid::UUID_ARRAY
+    );
+    assert_eq!(
+        Parameter::from_uuid_slice(&s_cpg_uuid).oid(),
+        Oid::UUID_ARRAY
+    );
+
+    #[cfg(feature = "uuid")]
+    {
+        let ext_uuids = [
+            ::uuid::Uuid::from_bytes([0x33; 16]),
+            ::uuid::Uuid::from_bytes([0x44; 16]),
+        ];
+        let p_ext = Parameter::from(ext_uuids.as_slice());
+        assert_eq!(p_ext.oid(), Oid::UUID_ARRAY);
+        assert!(Parameter::from(Option::<&[::uuid::Uuid]>::None).is_null());
+        let enc_uuids = compio_postgres::types::encode_uuid_array(&ext_uuids, 128).unwrap();
+        assert_eq!(enc_uuids.raw_value().oid, Oid::UUID_ARRAY);
+    }
+}
+
+#[test]
+fn tcp_config_socket_option_builders_and_copy_info_column_formats_empty_and_hash() {
+    use std::{collections::HashSet, num::NonZeroU32, time::Duration};
+
+    use compio_postgres::{
+        AuthenticationPolicy, ConnectionOptions, CopyColumnFormats, CopyInfo, ReceiveMode,
+        SendPolicy, SocketBufferPolicy, TcpConfig, TcpKeepalive, TcpNoDelay, TcpOptions,
+    };
+
+    let endpoint = ([127, 0, 0, 1], 5432).into();
+    let keepalive = TcpKeepalive::new(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let rcv_buf = SocketBufferPolicy::RequestBytes(NonZeroU32::new(65_536).unwrap());
+    let snd_buf = SocketBufferPolicy::RequestBytes(NonZeroU32::new(32_768).unwrap());
+
+    let cfg = TcpConfig::new(
+        endpoint,
+        "app_user",
+        "app_db",
+        AuthenticationPolicy::scram_sha256("secret"),
+        TcpOptions::low_latency(),
+        ConnectionOptions::internet_service(),
+    )
+    .with_no_delay(TcpNoDelay::Disabled)
+    .with_keepalive(keepalive)
+    .with_send_policy(SendPolicy::CoalesceBuffered)
+    .with_recv_buffer(rcv_buf)
+    .with_send_buffer(snd_buf)
+    .with_receive_mode(ReceiveMode::PreferMultishot);
+
+    assert_eq!(cfg.tcp.no_delay, TcpNoDelay::Disabled);
+    assert_eq!(cfg.tcp.keepalive, Some(keepalive));
+    assert_eq!(cfg.tcp.send_policy, SendPolicy::CoalesceBuffered);
+    assert_eq!(cfg.tcp.recv_buffer, rcv_buf);
+    assert_eq!(cfg.tcp.send_buffer, snd_buf);
+    assert_eq!(cfg.tcp.receive_mode, ReceiveMode::PreferMultishot);
+    cfg.validate().unwrap();
+
+    let empty = CopyColumnFormats::empty();
+    assert_eq!(empty, CopyColumnFormats::EMPTY);
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+
+    let info_empty = CopyInfo {
+        overall_format: Format::Text,
+        column_formats: CopyColumnFormats::empty(),
+    };
+    let info_inline = CopyInfo {
+        overall_format: Format::Binary,
+        column_formats: CopyColumnFormats::from([Format::Text, Format::Binary].as_slice()),
+    };
+    let info_heap = CopyInfo {
+        overall_format: Format::Binary,
+        column_formats: CopyColumnFormats::from(vec![Format::Binary; 33]),
+    };
+
+    let mut set = HashSet::new();
+    assert!(set.insert(info_empty.clone()));
+    assert!(!set.insert(CopyInfo {
+        overall_format: Format::Text,
+        column_formats: CopyColumnFormats::EMPTY,
+    }));
+    assert!(set.insert(info_inline.clone()));
+    assert!(set.insert(info_heap.clone()));
+    assert_eq!(set.len(), 3);
+    assert!(set.contains(&info_empty));
+    assert!(set.contains(&info_inline));
+    assert!(set.contains(&info_heap));
+}
+
+#[test]
+fn named_view_iterators_support_debug_clone_and_double_ended_stepping() {
+    use compio_postgres::{
+        protocol::CopyResponseIter,
+        types::{ArrayDimensions, NumericDigits, TsPositions},
+    };
+
+    // 1. CopyResponse 与 CopyResponseIter（含零列、多列、双向步进与 IntoIterator）
+    let BackendMessage::CopyInResponse(empty_copy) = parse_backend(Frame {
+        tag: b'G',
+        payload: &[0, 0, 0],
+    })
+    .unwrap() else {
+        panic!("需要 CopyInResponse")
+    };
+    assert!(empty_copy.is_empty());
+    assert_eq!(empty_copy.len(), 0);
+    assert_eq!(empty_copy.into_iter().count(), 0);
+
+    let BackendMessage::CopyOutResponse(copy_resp) = parse_backend(Frame {
+        tag: b'H',
+        payload: &[1, 0, 3, 0, 0, 0, 1, 0, 0],
+    })
+    .unwrap() else {
+        panic!("需要 CopyOutResponse")
+    };
+    assert!(!copy_resp.is_empty());
+    assert_eq!(copy_resp.len(), 3);
+    let mut copy_iter: CopyResponseIter<'_> = copy_resp.column_formats();
+    assert!(format!("{copy_iter:?}").contains("CopyResponseIter"));
+    assert_eq!(
+        (&copy_resp).into_iter().collect::<Vec<_>>(),
+        vec![Format::Text, Format::Binary, Format::Text]
+    );
+    assert_eq!(copy_iter.clone().nth(1), Some(Format::Binary));
+    assert_eq!(copy_iter.next_back(), Some(Format::Text));
+    assert_eq!(copy_iter.nth_back(1), Some(Format::Text));
+    assert_eq!(copy_iter.next(), None);
+
+    // 2. ArrayDimensions
+    let dims = [
+        ArrayDimension {
+            len: 2,
+            lower_bound: 1,
+        },
+        ArrayDimension {
+            len: 1,
+            lower_bound: -3,
+        },
+    ];
+    let elems = [Parameter::from(10_i32), Parameter::from(20_i32)];
+    let encoded_arr = encode_array(ArrayLayout::INT4, &dims, &elems, 256).unwrap();
+    let arr_view = ArrayView::parse(ArrayLayout::INT4, encoded_arr.raw_value()).unwrap();
+    let mut dim_iter: ArrayDimensions<'_> = arr_view.dimensions();
+    assert!(format!("{dim_iter:?}").contains("ArrayDimensions"));
+    assert_eq!(dim_iter.len(), 2);
+    assert_eq!(dim_iter.clone().nth(1), Some(dims[1]));
+    assert_eq!(dim_iter.next_back(), Some(dims[1]));
+    assert_eq!(dim_iter.nth_back(0), Some(dims[0]));
+    assert_eq!(dim_iter.next(), None);
+
+    // 3. NumericDigits
+    let encoded_num = encode_numeric_str("123456789012.3456", 256).unwrap();
+    let num_view = NumericView::decode(encoded_num.raw_value()).unwrap();
+    let mut num_iter: NumericDigits<'_> = num_view.digits();
+    assert!(format!("{num_iter:?}").contains("NumericDigits"));
+    assert_eq!(num_iter.len(), 4);
+    assert_eq!(num_iter.clone().nth(2), Some(9012));
+    assert_eq!(num_iter.next_back(), Some(3456));
+    assert_eq!(num_iter.nth_back(1), Some(5678));
+    assert_eq!(num_iter.next(), Some(1234));
+    assert_eq!(num_iter.next(), None);
+
+    // 4. TsPositions
+    let ts_payload = [
+        0, 0, 0, 1, b'k', b'e', b'y', 0, 0, 3, 0xC0, 0x01, 0x80, 0x02, 0x00, 0x05,
+    ];
+    let TsVector::Binary(ts_bin) = TsVector::decode(RawValue {
+        oid: Oid::TSVECTOR,
+        format: Format::Binary,
+        bytes: Some(&ts_payload),
+    })
+    .unwrap() else {
+        panic!("需要二进制 TsVector")
+    };
+    let lexeme = ts_bin.lexemes().next().unwrap();
+    let mut pos_iter: TsPositions<'_> = lexeme.positions();
+    assert!(format!("{pos_iter:?}").contains("TsPositions"));
+    assert_eq!(pos_iter.len(), 3);
+    assert_eq!(pos_iter.clone().nth(1), Some((2, 'B')));
+    assert_eq!(pos_iter.next_back(), Some((5, 'D')));
+    assert_eq!(pos_iter.nth_back(1), Some((1, 'A')));
+    assert_eq!(pos_iter.next(), None);
 }

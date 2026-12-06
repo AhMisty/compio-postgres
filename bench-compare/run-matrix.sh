@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
+# 用法：[PHASE=<阶段>] [WORKLOAD=<负载>] [CONFIGS=<配置列表>] [DRY_RUN=1] [ALLOC_TIMESERIES=0|1]
+#       [CLIENT_CPUS=<CPU0,CPU1>] [CPG_UNIX_PATH=<套接字路径> CPG_DB_CPUS=<数据库核列表>]
+#       bash bench-compare/run-matrix.sh [--phase <阶段>]
+#
 # 在客户端机上轮转运行一组对照配置，每轮把每个客户端的一行 CSV 追加到统一结果文件，
-# 同时用 client_monitor.py 记录客户端 CPU、RSS 与网卡时序，并在 write / copy_in 负载前
-# 重置数据库表状态以消除表膨胀与 WAL 积压带来的漂移。
+# 同时用 client_monitor.py 记录客户端 CPU、RSS 与网卡时序，并在除 tls_connect 外的
+# 所有数据负载前后重建/清理专用数据库表并执行 CHECKPOINT，消除表膨胀与 WAL 积压漂移。
 
 set -euo pipefail
 umask 077
 export PYTHONDONTWRITEBYTECODE=1
+case ${OSTYPE:-} in
+    cygwin*|msys*)
+        # 保留 CPG_UNIX_PATH 的原始 POSIX 套接字路径，避免 MSYS2 调用原生 Python 时改写为宿主盘符路径。
+        export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+${MSYS2_ENV_CONV_EXCL};}CPG_UNIX_PATH"
+        ;;
+esac
 
 usage() {
     awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
 }
-if [[ ${1-} == -h || ${1-} == --help ]]; then
+if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
     usage
     exit 0
 fi
@@ -37,7 +47,7 @@ seconds=$measure_seconds
 if [[ $workload == copy_in ]]; then warmup=${WARMUP:-0}; else warmup=${WARMUP:-5}; fi
 workers=${WORKERS:-2}
 client_cpus=${CLIENT_CPUS:-auto}
-min_samples=${MIN_SAMPLES:-auto}
+min_samples=${MIN_SAMPLES:-${CPG_MIN_SAMPLES:-auto}}
 max_seconds=${MAX_SECONDS:-604800}
 write_rows=${WRITE_ROWS:-200000}
 copy_in_rows=${COPY_IN_ROWS:-1000}
@@ -77,7 +87,7 @@ parse_arguments() {
     while (($# > 0)); do
         case $1 in
             --phase)
-                (($# >= 2)) || die "--phase 需要一个阶段名"
+                (($# >= 2)) || die "--phase 需要一个阶段名" 2
                 phase=$2
                 suffix="-$phase"
                 all_csv="$out_dir/all$suffix.csv"
@@ -85,23 +95,22 @@ parse_arguments() {
                 shift 2
                 ;;
             --help | -h)
-                usage
-                exit 0
+                die "请单独使用 -h 或 --help 查看用法" 2
                 ;;
             *)
-                die "未知参数 $1；用 --help 查看用法"
+                die "未知参数 $1；用 --help 查看用法" 2
                 ;;
         esac
     done
     if [[ -n $phase && ! $phase =~ ^[A-Za-z0-9_-]+$ ]]; then
-        die "PHASE 只能包含字母、数字、连字符和下划线：$phase"
+        die "PHASE 只能包含字母、数字、连字符和下划线：$phase" 2
     fi
 }
 
 require_environment() {
     if [[ -n $unix_path ]]; then
         if [[ $workload == tls || $workload == tls_connect ]]; then
-            die "Unix 域套接字模式不支持 TLS 工作负载：$workload"
+            die "Unix 域套接字模式不支持 TLS 工作负载：$workload" 2
         fi
         if ((dry_run == 1)); then
             CPG_USER=${CPG_USER:-cpg}
@@ -109,11 +118,11 @@ require_environment() {
             db_cpus=${db_cpus:-2-15,18-31}
             read -r unix_port unix_dir < <(
                 CPG_UNIX_PATH=$unix_path python3 "$repo_root/bench-compare/topology.py" --parse-unix
-            ) || die "CPG_UNIX_PATH 格式无效：$unix_path"
+            ) || die "CPG_UNIX_PATH 格式无效：$unix_path" 2
         else
             local name
             for name in CPG_USER CPG_PASSWORD CPG_DB_CPUS; do
-                [[ -n ${!name:-} ]] || die "同机 Unix 域套接字模式要求设置环境变量 $name"
+                [[ -n ${!name:-} ]] || die "同机 Unix 域套接字模式要求设置环境变量 $name" 2
             done
             db_cpus=$CPG_DB_CPUS
             read -r unix_port unix_dir < <(
@@ -133,13 +142,13 @@ require_environment() {
         else
             local name
             for name in CPG_HOST CPG_PORT CPG_USER CPG_PASSWORD; do
-                [[ -n ${!name:-} ]] || die "环境变量 $name 未设置"
+                [[ -n ${!name:-} ]] || die "环境变量 $name 未设置" 2
             done
         fi
         CPG_DATABASE=${CPG_DATABASE:-postgres}
         export CPG_HOST CPG_PORT CPG_DATABASE CPG_USER CPG_PASSWORD
     fi
-    export CPG_WORKERS=$workers CPG_WORKLOAD=$workload CPG_MIN_SAMPLES=$min_samples
+    export CPG_WORKERS=$workers CPG_WORKLOAD=$workload
     export CPG_MAX_SECONDS=$max_seconds CPG_WRITE_ROWS=$write_rows
     export CPG_COPY_IN_ROWS=$copy_in_rows CPG_COPY_OUT_ROWS=$copy_out_rows
     export CPG_TLS_CA_PEM=$tls_ca_pem CPG_TLS_SERVER_NAME=$tls_server_name
@@ -148,13 +157,21 @@ require_environment() {
 
 binary_for_client() {
     case $1 in
-        compio | compio-pool | compio-service | compio-multishot | compio-readiness | compio-tls-readiness | compio-ring | compio-group) printf 'compare-compio' ;;
+        compio | compio-pool | compio-pool-crate | compio-service | compio-multishot | compio-ring | compio-group | compio-tx-pipeline) printf 'compare-compio' ;;
         compio-sync) printf 'compare-compio-sync' ;;
+        compio-bridge) printf 'compare-compio-bridge' ;;
+        zero-compio | zero-compio-group | zero-compio-pool | zero-compio-tx-pipeline)
+            if [[ $workload == tls || $workload == tls_connect ]]; then
+                printf 'compare-zero-compio-tls'
+            else
+                printf 'compare-zero-compio'
+            fi
+            ;;
         tokio | tokio-tpc | tokio-mux | tokio-tpc-mux | deadpool) printf 'compare-tokio' ;;
         sqlx | sqlx-pool) printf 'compare-sqlx' ;;
         diesel | diesel-sync-copy) printf 'compare-diesel' ;;
         seaorm | seaorm-sqlx-copy) printf 'compare-seaorm' ;;
-        pgx | pgx-group | pgx-batch | pgxpool | pgx-mux | pgx-mux-drain) printf 'compare-pgx' ;;
+        pgx | pgx-group | pgx-batch | pgx-tx-pipeline | pgxpool | pgx-mux | pgx-mux-drain) printf 'compare-pgx' ;;
         *) return 1 ;;
     esac
 }
@@ -169,59 +186,69 @@ check_capability() {
         diesel-sync-copy | seaorm-sqlx-copy)
             [[ $workload == copy_in || $workload == copy_out ]] || die "$client 仅实现 COPY 模式"
             ;;
+        compio-tx-pipeline | zero-compio-tx-pipeline | pgx-tx-pipeline)
+            [[ $phase == tx_pipeline && $workload == write ]] && ((depth == 1)) || die "单往返流水线事务需在独立 tx_pipeline 阶段按 D=1 测量"
+            ;;
     esac
     case $workload in
         tls_connect)
             case $client in
-                compio | compio-tls-readiness | compio-sync | tokio | tokio-tpc | sqlx | pgx | diesel | seaorm) ;;
+                compio | compio-sync | compio-bridge | zero-compio | tokio | tokio-tpc | sqlx | pgx | diesel | seaorm) ;;
                 *) die "$client 未实现独立 TLS 建连测量" ;;
             esac
             ((depth == 1)) || die "每个建连任务只允许一个在途握手"
             ;;
         copy_in | copy_out)
             case $client in
-                compio | compio-readiness | compio-multishot | compio-sync | tokio | tokio-tpc | pgx | sqlx | diesel-sync-copy | seaorm-sqlx-copy) ;;
+                compio | compio-multishot | compio-sync | tokio | tokio-tpc | pgx | sqlx | diesel-sync-copy | seaorm-sqlx-copy) ;;
                 *) die "$client 未提供本场景的流式 COPY 适配" ;;
             esac
             ((depth == 1)) || die "COPY 每连接只允许一个数据流"
             ;;
         write)
-            case $client in
-                compio | compio-readiness | compio-multishot | compio-pool | compio-service | compio-sync | tokio | tokio-tpc | deadpool | sqlx | sqlx-pool | diesel | seaorm | pgx | pgxpool) ;;
-                *) die "$client 未实现此写事务" ;;
-            esac
+            if [[ $phase == tx_pipeline ]]; then
+                case $client in
+                    compio-tx-pipeline | zero-compio-tx-pipeline | pgx-tx-pipeline) ;;
+                    *) die "tx_pipeline 阶段只接纳单往返流水线事务客户端" ;;
+                esac
+            else
+                case $client in
+                    compio | compio-multishot | compio-pool | compio-pool-crate | compio-service | compio-sync | compio-bridge | zero-compio | zero-compio-pool | tokio | tokio-tpc | deadpool | sqlx | sqlx-pool | diesel | seaorm | pgx | pgxpool) ;;
+                    *) die "$client 未实现此写事务" ;;
+                esac
+            fi
             ((depth == 1)) || die "写事务每连接采用 D=1"
             ;;
         concurrency)
             case $client in
-                compio-pool | deadpool | pgxpool | sqlx-pool | diesel | seaorm | compio-sync)
+                compio-pool | compio-pool-crate | zero-compio-pool | deadpool | pgxpool | sqlx-pool | diesel | seaorm | compio-sync)
                     ((depth == 1)) || die "独占连接池每连接采用 D=1" ;;
                 tokio-mux | tokio-tpc-mux | pgx-mux | pgx-mux-drain | compio-service)
                     ((depth > 1)) || die "多路复用比较需要 D>1" ;;
+                compio-bridge)
+                    ((depth >= 1)) || die "桥接并发比较需要 D>=1" ;;
                 *) die "$client 未实现队列或租借完成时延测量" ;;
             esac
             ;;
         read | tls)
             case $client in
-                compio-pool | compio-sync | pgxpool | sqlx-pool | sqlx | deadpool | seaorm)
+                compio-pool | compio-pool-crate | zero-compio-pool | compio-sync | pgxpool | sqlx-pool | sqlx | deadpool | seaorm)
                     ((depth == 1)) || die "$client 仅支持 D=1" ;;
-                compio-group | pgx-group | pgx-batch)
+                compio-group | zero-compio-group | pgx-group | pgx-batch)
                     [[ $phase == group_batch && $workload == read ]] && ((depth > 1)) || die "组同步需在独立阶段使用 D>1" ;;
                 compio-ring)
                     ((depth > 1)) || die "批环适配器需要 D>1" ;;
                 tokio-mux | tokio-tpc-mux | pgx-mux | pgx-mux-drain)
                     die "$client 只能用于并发阶段" ;;
             esac
-            if [[ $workload == tls ]]; then
-                case $client in compio-readiness) die "$client 未实现此 TLS 模式" ;; esac
-            elif [[ $client == compio-tls-readiness ]]; then
-                die "TLS 就绪式配置需要加密连接"
-            fi
             ;;
         *) die "未知的负载名称" ;;
     esac
-    if [[ $phase == group_batch && $client != compio-group && $client != pgx-group && $client != pgx-batch ]]; then
+    if [[ $phase == group_batch && $client != compio-group && $client != zero-compio-group && $client != pgx-group && $client != pgx-batch ]]; then
         die "组同步阶段只接纳独立组批接口"
+    fi
+    if [[ $phase == tx_pipeline && $client != compio-tx-pipeline && $client != zero-compio-tx-pipeline && $client != pgx-tx-pipeline ]]; then
+        die "单往返流水线事务阶段只接纳独立流水线事务接口"
     fi
     if [[ $workload != concurrency ]] && ((tasks != connections * depth)); then
         die "只有排队场景可独立调整任务数"
@@ -240,6 +267,7 @@ validate_configs() {
         [[ $min_samples =~ ^[1-9][0-9]*$ ]] || die "MIN_SAMPLES 须为正整数或 auto"
         (( min_samples >= floor )) || die "每轮有效观测不足正式门槛（需 >= $floor）"
     fi
+    export CPG_MIN_SAMPLES=$min_samples
     ((workers <= connections && max_seconds >= seconds)) || die "worker 超过连接数或最大运行时间小于采样时间"
     if [[ $workload == copy_in ]]; then
         [[ $warmup == 0 ]] || die "COPY IN 按等额批数单独预热，WARMUP 应为 0"
@@ -544,8 +572,8 @@ run_client_binary() (
         if [[ -n $histogram ]]; then segmented=1; fi
         if (( ! alloc_timeseries )); then heap_trace=""; fi
         env -u PGHOST -u PGHOSTADDR -u PGPORT -u PGDATABASE -u PGUSER -u PGPASSWORD \
-            -u PGOPTIONS -u PGSERVICE -u PGSERVICEFILE -u PGSSLMODE -u PGSSLROOTCERT \
-            -u PGCHANNELBINDING -u PGCONNECT_TIMEOUT \
+            -u PGPASSFILE -u PGOPTIONS -u PGSERVICE -u PGSERVICEFILE -u PGSSLMODE -u PGSSLROOTCERT \
+            -u PGSSLCERT -u PGSSLKEY -u PGCHANNELBINDING -u PGAPPNAME -u PGCONNECT_TIMEOUT \
             CPG_MIN_SAMPLES="$quota" CPG_MAX_SECONDS="$hard_limit" \
             CPG_COPY_IN_SEGMENT="$segmented" CPG_HISTOGRAM_PATH="$histogram" \
             CPG_HEAP_TRACE_PATH="$heap_trace" \
@@ -598,27 +626,27 @@ run_client_binary() (
     }
 
     local -a identity=("$workload" "$client" "$connections" "$inflight" "$concurrency" "$workers")
-    local unit_min=$min_samples
     local output_log=$log_file
     if [[ $workload == copy_in ]]; then
+        local segment_rows=$((segment_batches * copy_in_rows))
         local segment_dir="$raw_dir/segments-round-$round-$tag"
         mkdir -- "$segment_dir"
         local visibility="$segment_dir/visible-rows.csv"
         printf 'segment,expected_rows,visible_rows\n' >"$visibility"
-        # 用同一提交配额预热数据库，再进入独立的计时窗口。预热观测单独存放。
+        # 用同一提交行配额预热数据库，再进入独立的计时窗口。预热观测单独存放。
         local stem="$segment_dir/warmup"
-        measure_window "$stem.csv" "$stem.cpu.csv" "$stem.heap.csv" "$stem.hist.json" "$segment_batches" 0 "$max_seconds"
+        measure_window "$stem.csv" "$stem.cpu.csv" "$stem.heap.csv" "$stem.hist.json" "$segment_rows" 0 "$max_seconds"
         python3 "$repo_root/bench-compare/summarize.py" --check-copy-warmup "$stem.csv" "$stem.hist.json" "$stem.cpu.csv" "$segment_batches" "$copy_in_rows" "${identity[@]}" || die "COPY 预热验证失败"
         verify_and_reset_copy warmup "$visibility"
         local start_ns now_ns remaining segment=0 active_ns=0 elapsed last_calibration=$SECONDS
         start_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
-        while ((segment * segment_batches < unit_min || active_ns < seconds * 1000000000)); do
+        while ((segment * segment_rows < min_samples || active_ns < seconds * 1000000000)); do
             now_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
             remaining=$((max_seconds - (now_ns - start_ns) / 1000000000))
             ((remaining > 0)) || die "COPY 整轮超时"
             segment=$((segment + 1))
             printf -v stem '%s/%06d' "$segment_dir" "$segment"
-            measure_window "$stem.csv" "$stem.cpu.csv" "$stem.heap.csv" "$stem.hist.json" "$segment_batches" 0 "$remaining"
+            measure_window "$stem.csv" "$stem.cpu.csv" "$stem.heap.csv" "$stem.hist.json" "$segment_rows" 0 "$remaining"
             elapsed=$(python3 "$repo_root/bench-compare/summarize.py" --segment-duration "$stem.csv" "$stem.cpu.csv" "$segment_batches" "$copy_in_rows" "${identity[@]}") || die "COPY 分段观测与计划不符"
             active_ns=$((active_ns + elapsed))
             verify_and_reset_copy "${stem##*/}" "$visibility"
@@ -631,17 +659,17 @@ run_client_binary() (
         ((now_ns - start_ns <= max_seconds * 1000000000)) || die "COPY 整轮超时"
         output_log="$segment_dir/merged.csv"
         ts_file=""
-        python3 "$repo_root/bench-compare/summarize.py" --merge-copy "$segment_dir" "$segment" "$segment_batches" "$((now_ns-start_ns))" "$unit_min" "${identity[@]}" || die "COPY 整轮合并失败"
+        python3 "$repo_root/bench-compare/summarize.py" --merge-copy "$segment_dir" "$segment" "$segment_batches" "$copy_in_rows" "$((now_ns-start_ns))" "$min_samples" "${identity[@]}" || die "COPY 整轮合并失败"
     else
         if [[ $workload == tls_connect ]]; then
             capture_tcp_counters >"$raw_dir/tcp-before-round-$round-$tag.txt"
         fi
-        measure_window "$log_file" "$ts_file" "$raw_dir/heap-round-${round}-${tag}.csv" "" "$unit_min" "$warmup" "$max_seconds"
+        measure_window "$log_file" "$ts_file" "$raw_dir/heap-round-${round}-${tag}.csv" "" "$min_samples" "$warmup" "$max_seconds"
         if [[ $workload == tls_connect ]]; then
             capture_tcp_counters >"$raw_dir/tcp-after-round-$round-$tag.txt"
         fi
     fi
-    python3 "$repo_root/bench-compare/summarize.py" --check-row "$output_log" "$ts_file" "$unit_min" "$seconds" "$max_seconds" "$copy_in_rows" "$copy_out_rows" "${identity[@]}" || die "采样无效：$tag"
+    python3 "$repo_root/bench-compare/summarize.py" --check-row "$output_log" "$ts_file" "$min_samples" "$seconds" "$max_seconds" "$copy_in_rows" "$copy_out_rows" "${identity[@]}" || die "采样无效：$tag"
     local row
     row=$(sed -n '2p' "$output_log")
     finish_batch || die "数据库收尾失败" "$?"

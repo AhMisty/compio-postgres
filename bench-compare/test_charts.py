@@ -29,7 +29,7 @@ def write_csv(path, rows):
 
 
 def summary(client, depth, concurrency, phase):
-    row = dict(phase=phase, workload="read" if phase == "group_batch" else phase, client=client, connections=8, workers=2,
+    row = dict(phase=phase, workload={"group_batch": "read", "tx_pipeline": "write"}.get(phase, phase), client=client, connections=8, workers=2,
                inflight=depth, concurrency=concurrency, samples=100_000_000, rate=100_000,
                payload_mib_s=4, mean_us=12, max_us=20_000, client_cores=1, client_us_per_query=10,
                db_cores=2, db_us_per_query=20, rss_mib=128, steady_rss_mib=100, db_memory_mib=512,
@@ -45,7 +45,14 @@ class ChartTests(unittest.TestCase):
             root = Path(tmp)
             source = root / "summary.csv"
             short = summary("tokio", 1, 8, "read")
-            full = summary("compio", 1, 8, "read")
+            full = summary("compio", 1, 8, "read") | {
+                "db_rx_bytes_per_query": 42.5,
+                "db_tx_bytes_per_query": 84.25,
+                "db_cpu_budget_cores": 30.0,
+                "db_cpu_mask_hex": "3fffffff",
+            }
+            short.update(db_rx_bytes_per_query="", db_tx_bytes_per_query="",
+                         db_cpu_budget_cores="", db_cpu_mask_hex="")
             for col, _ in charts.PERCENTILES[-2:]:
                 short["resolvable_" + col[:-3]] = 0
                 full["resolvable_" + col[:-3]] = 1
@@ -53,6 +60,14 @@ class ChartTests(unittest.TestCase):
             write_csv(source, [short, full])
             rows = charts.load_summary_csv(source)
             self.assertIsNone(rows[0]["p99999999_us"])
+            self.assertIsNone(rows[0]["db_rx"])
+            self.assertIsNone(rows[0]["db_tx"])
+            self.assertIsNone(rows[0]["db_cpu_budget_cores"])
+            self.assertIsNone(rows[0]["db_cpu_mask_hex"])
+            self.assertEqual(rows[1]["db_rx"], 42.5)
+            self.assertEqual(rows[1]["db_tx"], 84.25)
+            self.assertEqual(rows[1]["db_cpu_budget_cores"], 30.0)
+            self.assertEqual(rows[1]["db_cpu_mask_hex"], "3fffffff")
             with patch.object(charts, "draw_text", wraps=charts.draw_text) as text:
                 charts.chart_latency_curve(rows, 1, "test", root / "mixed.png")
             self.assertIn("p99.999999", [call.args[2] for call in text.call_args_list])
@@ -66,14 +81,21 @@ class ChartTests(unittest.TestCase):
         self.assertIn("vary by configuration", charts.connection_shape([first, other]))
 
     def test_copy_panels_follow_available_phases_and_label_row_delivery(self):
-        clients = ("compio", "compio-multishot", "compio-readiness", "compio-sync", "tokio",
+        clients = ("compio", "compio-multishot", "compio-sync", "tokio",
                    "tokio-tpc", "sqlx", "diesel-sync-copy", "seaorm-sqlx-copy", "pgx")
         for phases in (("copy_in",), ("copy_out",), ("copy_in", "copy_out")):
             with self.subTest(phases=phases), tempfile.TemporaryDirectory() as tmp:
                 root, output = Path(tmp), Path(tmp) / "png"
                 for phase in phases:
-                    write_csv(root / f"summary-{phase}.csv",
-                              (summary(c, 1, 8, phase) | {"payload_mib_s": i + 1} for i, c in enumerate(clients)))
+                    extra_cols = (
+                        {"requests_s": 100.0, "inclusive_batches_s": 85.0}
+                        if phase == "copy_in"
+                        else {}
+                    )
+                    write_csv(
+                        root / f"summary-{phase}.csv",
+                        (summary(c, 1, 8, phase) | {"payload_mib_s": i + 1} | extra_cols for i, c in enumerate(clients)),
+                    )
                 with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(output)]), \
                      patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                     charts.main()
@@ -90,6 +112,13 @@ class ChartTests(unittest.TestCase):
                     for left, right in ((.25, .49), (.75, .98)):
                         colors = img.crop((int(width * left), 120, int(width * right), height - 50)).getcolors(100_000)
                         self.assertIn(charts.COLORS["pgx"], {color for _, color in colors})
+                self.assertEqual((output / "copy-in-maintenance.png").is_file(), "copy_in" in phases)
+                if "copy_in" in phases:
+                    self.assertIn("COPY IN batch throughput", texts)
+                    self.assertIn("Driver-reported batches (batches/s)", texts)
+                    self.assertIn("Including row verification and reset (batches/s)", texts)
+                    with Image.open(output / "copy-in-maintenance.png") as img:
+                        img.verify()
                 self.assertEqual((output / "latency-copy-out.png").is_file(), "copy_out" in phases)
                 if "copy_out" in phases:
                     self.assertIn("COPY OUT row delivery intervals", texts)
@@ -192,11 +221,20 @@ class ChartTests(unittest.TestCase):
                      client_host_iowait_cores=0.02, client_host_softirq_cores=0.08,
                      client_rss_mib=32.0, client_rx_mib_s=12.5, client_tx_mib_s=8.4,
                      db_cores=2.0, db_user_cores=1.2, db_sys_cores=0.8,
-                     db_host_iowait_cores=0.05, db_host_softirq_cores=0.10, db_memory_mib=256.0)
+                     db_host_iowait_cores=0.05, db_host_softirq_cores=0.10,
+                     db_rx_mib_s=8.4, db_tx_mib_s=12.5, db_memory_mib=256.0)
                 for t in (0.2, 0.4, 0.6)
             ])
-            with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(output)]):
+            with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(output)]), \
+                 patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                 charts.main()
+            texts = {call.args[2] for call in draw.call_args_list}
+            self.assertTrue({
+                "Client NIC RX (MiB/s)", "Client NIC TX (MiB/s)",
+                "Database NIC RX (MiB/s)", "Database NIC TX (MiB/s)",
+            }.issubset(texts))
+            with Image.open(output / "timeseries-net-read.png") as net_img:
+                self.assertEqual(net_img.size, (1680, 1240))
             for filename in (
                 "latency-d1.png",
                 "latency-read-d16.png",
@@ -241,19 +279,80 @@ class ChartTests(unittest.TestCase):
             alloc = root / "alloc"
             for path, mode, sha in ((native, "native", "1"*64), (alloc, "allocations", "2"*64)):
                 path.mkdir()
-                (path / "campaign.json").write_text(json.dumps(dict(mode=mode, source=sha, phase="read")))
+                (path / "campaign.json").write_text(json.dumps(dict(mode=mode, source=sha, phase="read")), encoding="utf-8")
                 write_csv(path / "summary-read.csv", [summary("tokio", 1, 8, "read")])
             command = ["make_charts.py", "--results-dir", str(native), "--alloc-dir", str(alloc),
                        "--out-dir", str(root / "out")]
             with patch.object(sys, "argv", command), self.assertRaisesRegex(ValueError, "不同源码"):
                 charts.main()
             self.assertFalse((root / "out").exists())
+            # 同一目录下 campaign.json 与 build-info.json 的源码摘要或模式冲突时必须拒绝。
+            info_conflict = dict(
+                binaries={"compare-" + n: "0" * 64 for n in charts.build_info.BINARIES},
+                flags_sha256="1" * 64, source_sha256="9" * 64,
+                rustc="fixture", cargo="fixture", go="fixture", libpq="fixture", mode="native",
+            )
+            (native / "build-info.json").write_text(json.dumps(info_conflict), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "唯一源码身份"):
+                charts.source_identity(native, "native")
+            (native / "build-info.json").write_text(
+                json.dumps(info_conflict | {"source_sha256": "1" * 64, "mode": "allocations"}), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "构建模式不符"):
+                charts.source_identity(native, "native")
+            (native / "build-info.json").unlink()
+            # 双轨均含 campaign.json 时，阶段集合或传输环境不一致必须拒绝。
+            (alloc / "campaign.json").write_text(
+                json.dumps(dict(mode="allocations", source="1" * 64, phases=["read", "write"])), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "阶段集合不一致"):
+                charts.validate_dual_campaigns(native, alloc)
+            (alloc / "campaign.json").write_text(
+                json.dumps(dict(mode="allocations", source="1" * 64, phase="read", transport="unix")), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "传输环境不一致"):
+                charts.validate_dual_campaigns(native, alloc)
+            (native / "campaign.json").write_text(
+                json.dumps(dict(mode="native", source="1" * 64, phase="read", conditions={"target": "a" * 64})),
+                encoding="utf-8",
+            )
+            (alloc / "campaign.json").write_text(
+                json.dumps(dict(mode="allocations", source="1" * 64, phase="read", conditions={"target": "b" * 64})),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "运行环境不一致"):
+                charts.validate_dual_campaigns(native, alloc)
+            # 双轨仅单侧存在 campaign.json 时必须拦截不对称归档。
+            (alloc / "campaign.json").unlink()
+            with self.assertRaisesRegex(ValueError, "归档记录不对称"):
+                charts.validate_dual_campaigns(native, alloc)
+            (alloc / "campaign.json").write_text(
+                json.dumps(dict(mode="allocations", source="1" * 64, phase="read")), encoding="utf-8"
+            )
+            (native / "campaign.json").unlink()
+            with self.assertRaisesRegex(ValueError, "归档记录不对称"):
+                charts.validate_dual_campaigns(native, alloc)
+            (native / "campaign.json").write_text(
+                json.dumps(dict(mode="native", source="1" * 64, phase="read")), encoding="utf-8"
+            )
             write_csv(alloc / "summary-read.csv", [summary("tokio", 1, 8, "tls")])
             with self.assertRaisesRegex(ValueError, "阶段或负载"):
                 charts.load_summary_csv(alloc / "summary-read.csv")
             row = charts.load_summary_csv(native / "summary-read.csv")[0]
             with self.assertRaisesRegex(ValueError, "worker"):
                 charts.overlay_allocations([row], [row | {"workers": row["workers"] + 1}])
+            # 直跑模式下无 campaign.json 时，仍通过 db_cpu_mask_hex 与 db_cpu_budget_cores 拦截 VPC 与 UDS 汇总混叠。
+            alloc_base = row | {"allocs_per_op": 1.0, "alloc_bytes_per_op": 32.0}
+            with self.assertRaisesRegex(ValueError, "亲和掩码不一致"):
+                charts.overlay_allocations(
+                    [row | {"db_cpu_mask_hex": "3fffffff", "db_cpu_budget_cores": 30.0}],
+                    [alloc_base | {"db_cpu_mask_hex": "3ffffffc", "db_cpu_budget_cores": 30.0}],
+                )
+            with self.assertRaisesRegex(ValueError, "预算核数不一致"):
+                charts.overlay_allocations(
+                    [row | {"db_cpu_mask_hex": "3fffffff", "db_cpu_budget_cores": 30.0}],
+                    [alloc_base | {"db_cpu_mask_hex": "3fffffff", "db_cpu_budget_cores": 28.0}],
+                )
 
     def test_alloc_dir_overlays_allocs_while_preserving_native_cpu(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -265,7 +364,7 @@ class ChartTests(unittest.TestCase):
                         flags_sha256="1"*64, source_sha256="2"*64, rustc="fixture", cargo="fixture",
                         go="fixture", libpq="fixture")
             for path, mode in ((native_dir, "native"), (alloc_dir, "allocations")):
-                (path / "build-info.json").write_text(json.dumps(info | {"mode": mode}))
+                (path / "build-info.json").write_text(json.dumps(info | {"mode": mode}), encoding="utf-8")
             rich = dict(
                 client_user_cores=0.6, client_sys_cores=0.4,
                 client_host_iowait_cores=0.05, client_host_softirq_cores=0.12,
@@ -317,9 +416,187 @@ class ChartTests(unittest.TestCase):
                 )
             self.assertEqual(draw_group.call_count, 1)
             self.assertIn("K=per-client", draw_group.call_args.args[7])
-            # 局部阶段目录（例如 Unix 无 TLS 阶段）叠加全阶段 alloc_rows 时不得报错。
+            # 低层 overlay_allocations 在任一侧输入为空列表时直接短路返回原行与未叠加标记。
             empty_out, empty_overlaid = charts.overlay_allocations([], rows)
             self.assertEqual((empty_out, empty_overlaid), ([], False))
+            # 单侧工作负载（如 UDS 仅有 write 无 tls）使用单栏标题与全宽绘图，且带完整分配数据时输出专用分配明细图。
+            out = root / "uds_png"
+            write_csv(root / "summary-write.csv", [
+                summary("compio", 1, 16, "write") | {"allocs_per_op": 0.0, "alloc_bytes_per_op": 0.0,
+                    "client_user_cores": 0.5, "client_sys_cores": 0.2, "db_user_cores": 1.0, "db_sys_cores": 0.5,
+                    "read_write_calls_per_op": 1.0},
+            ])
+            with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(out)]), \
+                 patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
+                charts.main()
+            texts = {call.args[2] for call in draw.call_args_list}
+            self.assertIn("Transactional Write (BEGIN; UPDATE ... RETURNING; COMMIT) Throughput", texts)
+            self.assertFalse(any("TLS 1.3" in t for t in texts))
+            for fn in ("workloads-write-tls.png", "allocations-write.png"):
+                with Image.open(out / fn) as img:
+                    img.verify()
+
+    def test_multi_phase_campaign_json_and_all_nine_phases_alloc_overlay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_dir, alloc_dir, output = root / "native", root / "alloc", root / "png"
+            native_dir.mkdir()
+            alloc_dir.mkdir()
+            all_phases = [
+                "read", "group_batch", "write", "tx_pipeline", "tls",
+                "tls_connect", "copy_in", "copy_out", "concurrency",
+            ]
+            for path, mode in ((native_dir, "native"), (alloc_dir, "allocations")):
+                (path / "campaign.json").write_text(
+                    json.dumps(dict(mode=mode, source="5" * 64, phases=all_phases)),
+                    encoding="utf-8",
+                )
+            rich = dict(
+                client_user_cores=0.6, client_sys_cores=0.4,
+                client_host_iowait_cores=0.05, client_host_softirq_cores=0.12,
+                db_user_cores=1.3, db_sys_cores=0.7,
+                db_host_iowait_cores=0.08, db_host_softirq_cores=0.15,
+                read_write_calls_per_op=1.5, voluntary_switches=120, involuntary_switches=10,
+            )
+            phase_samples = {
+                "read": [("compio", 1, 8)],
+                "group_batch": [("compio-group", 64, 512)],
+                "write": [("compio", 1, 8)],
+                "tx_pipeline": [("compio-tx-pipeline", 1, 8)],
+                "tls": [("compio", 1, 8)],
+                "tls_connect": [("compio", 1, 8), ("diesel", 1, 8), ("seaorm", 1, 8)],
+                "copy_in": [("compio", 1, 8)],
+                "copy_out": [("compio", 1, 8)],
+                "concurrency": [("compio-pool", 1, 64), ("compio-pool", 1, 256)],
+            }
+            for phase_name, items in phase_samples.items():
+                write_csv(
+                    native_dir / f"summary-{phase_name}.csv",
+                    [summary(c, d, k, phase_name) | rich | {"allocs_per_op": "", "alloc_bytes_per_op": ""}
+                     for c, d, k in items],
+                )
+                write_csv(
+                    alloc_dir / f"summary-{phase_name}.csv",
+                    [summary(c, d, k, phase_name) | rich | {"allocs_per_op": 1.0, "alloc_bytes_per_op": 32.0}
+                     for c, d, k in items],
+                )
+
+            with patch.object(
+                sys, "argv",
+                ["make_charts.py", "--results-dir", str(native_dir), "--alloc-dir", str(alloc_dir), "--out-dir", str(output)],
+            ), patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
+                charts.main()
+
+            texts = {call.args[2] for call in draw.call_args_list}
+            self.assertIn("k64", texts)
+            self.assertIn("k256", texts)
+            for slug in ("read", "group-batch", "write", "tx-pipeline", "tls",
+                         "tls-connect", "copy-in", "copy-out", "concurrency"):
+                for prefix_name in ("resource-breakdown", "allocations"):
+                    png = output / f"{prefix_name}-{slug}.png"
+                    self.assertTrue(png.is_file(), f"缺少图表 {png.name}")
+                    with Image.open(png) as img:
+                        img.verify()
+
+            for tls_chart in ("throughput-tls-connect.png", "latency-tls-connect-driver.png", "latency-tls-connect-orm.png"):
+                self.assertTrue((output / tls_chart).is_file())
+                with Image.open(output / tls_chart) as img:
+                    img.verify()
+
+            # 分配目录缺失主目录已存在的阶段汇总，或主目录缺失分配目录多出的阶段汇总时，均必须拒绝。
+            (alloc_dir / "summary-copy_out.csv").unlink()
+            with patch.object(
+                sys, "argv",
+                ["make_charts.py", "--results-dir", str(native_dir), "--alloc-dir", str(alloc_dir), "--out-dir", str(root / "bad-out")],
+            ), self.assertRaisesRegex(ValueError, "summary-copy_out.csv"):
+                charts.main()
+            write_csv(
+                alloc_dir / "summary-copy_out.csv",
+                [summary("compio", 1, 8, "copy_out") | rich | {"allocs_per_op": 1.0, "alloc_bytes_per_op": 32.0}],
+            )
+            with self.assertRaisesRegex(ValueError, "summary-tls.csv"):
+                charts._overlay_phase("tls", [], alloc_dir)
+
+            # campaign.json 的 phases 列表不包含实际出现的阶段时必须拒绝。
+            (native_dir / "campaign.json").write_text(
+                json.dumps(dict(mode="native", source="5" * 64, phases=["read"])),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "阶段不一致"):
+                charts.source_identity(native_dir, "native")
+
+    def test_unix_seven_phases_alloc_dir_end_to_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native_dir, alloc_dir, output = root / "uds-native", root / "uds-alloc", root / "uds-png"
+            native_dir.mkdir()
+            alloc_dir.mkdir()
+            unix_phases = [
+                "read", "group_batch", "write", "tx_pipeline", "copy_in", "copy_out", "concurrency",
+            ]
+            for path, mode in ((native_dir, "native"), (alloc_dir, "allocations")):
+                (path / "campaign.json").write_text(
+                    json.dumps(dict(mode=mode, source="7" * 64, transport="unix", phases=unix_phases)),
+                    encoding="utf-8",
+                )
+            rich = dict(
+                client_user_cores=0.6, client_sys_cores=0.4,
+                client_host_iowait_cores=0.02, client_host_softirq_cores=0.01,
+                db_user_cores=1.5, db_sys_cores=0.5,
+                db_host_iowait_cores=0.03, db_host_softirq_cores=0.01,
+                db_rx_bytes_per_query=0.0, db_tx_bytes_per_query=0.0,
+                rx_bytes_per_query=0.0, tx_bytes_per_query=0.0,
+                read_write_calls_per_op=2.0, voluntary_switches=80, involuntary_switches=5,
+            )
+            samples = {
+                "read": [("compio", 1, 16), ("compio", 64, 1024)],
+                "group_batch": [("compio-group", 64, 1024)],
+                "write": [("compio", 1, 64)],
+                "tx_pipeline": [("compio-tx-pipeline", 1, 64)],
+                "copy_in": [("compio", 1, 4)],
+                "copy_out": [("compio", 1, 4)],
+                "concurrency": [("compio-pool", 1, 64), ("compio-service", 64, 64)],
+            }
+            for phase_name, items in samples.items():
+                extra = {"requests_s": 500.0, "inclusive_batches_s": 420.0} if phase_name == "copy_in" else {}
+                write_csv(
+                    native_dir / f"summary-{phase_name}.csv",
+                    [summary(c, d, k, phase_name) | rich | extra | {"allocs_per_op": "", "alloc_bytes_per_op": ""}
+                     for c, d, k in items],
+                )
+                write_csv(
+                    alloc_dir / f"summary-{phase_name}.csv",
+                    [summary(c, d, k, phase_name) | rich | extra | {"allocs_per_op": 0.0, "alloc_bytes_per_op": 0.0}
+                     for c, d, k in items],
+                )
+            write_csv(native_dir / "timeseries-read.csv", [
+                dict(client="compio", inflight=1, concurrency=16, segment="", round=1, rel_sec=t,
+                     client_cores=1.0, client_user_cores=0.6, client_sys_cores=0.4,
+                     client_host_iowait_cores=0.01, client_host_softirq_cores=0.01,
+                     client_rss_mib=24.0, client_rx_mib_s=0.0, client_tx_mib_s=0.0,
+                     db_cores=2.0, db_user_cores=1.5, db_sys_cores=0.5,
+                     db_host_iowait_cores=0.02, db_host_softirq_cores=0.01,
+                     db_rx_mib_s=0.0, db_tx_mib_s=0.0, db_memory_mib=256.0)
+                for t in (0.2, 0.4, 0.6)
+            ])
+            with patch.object(
+                sys, "argv",
+                ["make_charts.py", "--results-dir", str(native_dir), "--alloc-dir", str(alloc_dir), "--out-dir", str(output)],
+            ):
+                charts.main()
+            for slug in ("read", "group-batch", "write", "tx-pipeline", "copy-in", "copy-out", "concurrency"):
+                for prefix_name in ("resource-breakdown", "allocations"):
+                    png = output / f"{prefix_name}-{slug}.png"
+                    self.assertTrue(png.is_file(), f"缺少 Unix 图表 {png.name}")
+                    with Image.open(png) as img:
+                        img.verify()
+            self.assertTrue((output / "copy-in-maintenance.png").is_file())
+            self.assertTrue((output / "workloads-write-tls.png").is_file())
+            self.assertTrue((output / "timeseries-net-read.png").is_file())
+            with Image.open(output / "timeseries-net-read.png") as img:
+                img.verify()
+            for absent in ("throughput-tls.png", "throughput-tls-connect.png", "allocations-tls.png", "allocations-tls-connect.png"):
+                self.assertFalse((output / absent).exists())
 
 
 if __name__ == "__main__":

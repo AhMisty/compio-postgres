@@ -37,7 +37,7 @@ r=pathlib.Path(sys.argv[1])
 with (r/'lease').open('ab') as h:
     fcntl.flock(h,fcntl.LOCK_EX)
     c.run([sys.executable,'-B','-c',sys.argv[2],str(r)],os.environ.copy(),(h.fileno(),),
-          lambda pid:(r/'supervisor').write_text(str(pid)),(r/'exit.json','test-ticket'))
+          lambda pid:(r/'supervisor').write_text(str(pid), encoding='utf-8'),(r/'exit.json','test-ticket'))
 """
             parent = subprocess.Popen([sys.executable, "-B", "-c", controller, str(root), workload],
                                       cwd=Path(__file__).parent)
@@ -53,10 +53,10 @@ with (r/'lease').open('ab') as h:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     (root/"go").touch()
-                    supervisor = int((root/"supervisor").read_text())
+                    supervisor = int((root/"supervisor").read_text(encoding="utf-8"))
                     self.assertEqual(os.waitpid(supervisor,0)[0],supervisor)
                     fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                saved = json.loads((root/"exit.json").read_text())
+                saved = json.loads((root/"exit.json").read_text(encoding="utf-8"))
                 self.assertEqual((saved["code"],saved["termination"],saved["ticket"]),(0,"exited","test-ticket"))
             finally:
                 (root/"go").touch(exist_ok=True)
@@ -68,12 +68,12 @@ with (r/'lease').open('ab') as h:
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp) / "child"
             code = ("import os,sys,time; from pathlib import Path; "
-                    "p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid())); t.replace(p); time.sleep(30)")
+                    "p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid()), encoding='utf-8'); t.replace(p); time.sleep(30)")
             status, cause = campaign_process.run([sys.executable, "-B", "-c", code, str(marker)],
                                                   os.environ.copy(), (), deadline_ms=time.time_ns() // 10**6 + 1500)
             self.assertNotEqual(status, 0)
             self.assertEqual(cause, "budget_expired")
-            self.assertFalse(Path("/proc", marker.read_text()).exists())
+            self.assertFalse(Path("/proc", marker.read_text(encoding="utf-8")).exists())
 
     def test_preserves_normal_exit(self):
         with tempfile.TemporaryFile() as lease:
@@ -84,16 +84,16 @@ with (r/'lease').open('ab') as h:
     def test_root_finishes_first_with_detached_child(self):
         with tempfile.TemporaryDirectory() as temp:
             flag = Path(temp) / "child"
-            inner = "import os,sys,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM,signal.SIG_IGN); p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid())); t.replace(p); time.sleep(20)"
+            inner = "import os,sys,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM,signal.SIG_IGN); p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid()), encoding='utf-8'); t.replace(p); time.sleep(20)"
             command = [sys.executable, "-B", "-c",
                      "import subprocess,sys,time;from pathlib import Path;"
                      "subprocess.Popen([sys.executable,'-B','-c',sys.argv[1],sys.argv[2]],start_new_session=True);"
                      "exec('while not Path(sys.argv[2]).exists(): time.sleep(.01)')", inner, str(flag)]
             driver = "import campaign_process as c,sys,json;print(json.dumps(c._supervise(sys.argv[1:],(),grace=.15)))"
             result = subprocess.run([sys.executable, "-B", "-c", driver, *command], cwd=Path(__file__).parent,
-                                  capture_output=True, text=True, timeout=8, check=True)
+                                  capture_output=True, text=True, encoding="utf-8", timeout=8, check=True)
             self.assertIn("descendant_cleanup_forced", result.stdout)
-            self.assertFalse(Path("/proc", flag.read_text()).exists())
+            self.assertFalse(Path("/proc", flag.read_text(encoding="utf-8")).exists())
 
     def test_sigterm_to_controller_delivers_stop_to_actual_command(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -105,12 +105,13 @@ def stop(*args):
     Path(sys.argv[2]).touch()
     sys.exit(9)
 signal.signal(signal.SIGTERM,stop)
-p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid())); t.replace(p)
+p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid()), encoding='utf-8'); t.replace(p)
 while True: time.sleep(.1)
 """
             driver = "import campaign_process as c,os,sys,json;print(json.dumps(c.run(sys.argv[1:],os.environ.copy(),())))"
             proc = subprocess.Popen([sys.executable, "-B", "-c", driver, sys.executable, "-B", "-c", workload, str(mark), str(finished)],
-                                  cwd=Path(__file__).parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                  cwd=Path(__file__).parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, encoding="utf-8")
             try:
                 deadline = time.monotonic() + 4
                 while not mark.exists() and time.monotonic() < deadline:
@@ -121,7 +122,7 @@ while True: time.sleep(.1)
                 self.assertEqual(proc.returncode, 0, stderr)
                 self.assertIn('[9, "SIGTERM"]', stdout)
                 self.assertTrue(finished.exists())
-                self.assertFalse(Path("/proc", mark.read_text()).exists())
+                self.assertFalse(Path("/proc", mark.read_text(encoding="utf-8")).exists())
             finally:
                 if proc.poll() is None:
                     proc.terminate()

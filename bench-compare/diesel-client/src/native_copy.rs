@@ -14,9 +14,9 @@ use std::{
 use diesel::prelude::ExecuteCopyFromDsl;
 use diesel::{Connection, PgConnection, pg::CopyFormat};
 
-use crate::latency::{
+use bench_common::latency::{
     LaneQuota, Latency, MeasurementClock, RunConfig, RunResult, SharedQuota, Workload,
-    build_copy_in_payload, copy_in_rows, copy_out_rows, diff_process, elapsed_nanos, env_string,
+    build_copy_in_payload, copy_in_rows, copy_out_rows, diff_process, duration_nanos, env_string,
     expected_copy_out_bytes, sample_process, unix_endpoint_from_env, usize_to_u64,
 };
 
@@ -36,18 +36,29 @@ diesel::table! {
 }
 
 fn conninfo() -> Result<String, String> {
-    let mut fields =
-        String::from("sslmode=disable min_protocol_version=3.2 max_protocol_version=3.2");
-    let (host, port) = if let Some(unix) = unix_endpoint_from_env(false)? {
-        (unix.socket_dir, unix.port.to_string())
+    let mut fields = String::from(
+        "sslmode=disable connect_timeout='0' options='' min_protocol_version=3.2 max_protocol_version=3.2",
+    );
+    let (host, hostaddr, port) = if let Some(unix) = unix_endpoint_from_env(false)? {
+        (unix.socket_dir, String::new(), unix.port.to_string())
     } else {
-        (
-            env_string("CPG_HOST", "127.0.0.1"),
-            env_string("CPG_PORT", "5432"),
-        )
+        let host = env_string("CPG_HOST", "127.0.0.1");
+        let port = env_string("CPG_PORT", "5432")
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| "CPG_PORT 无效".to_owned())?;
+        use std::net::ToSocketAddrs as _;
+        let resolved = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|_| "无法解析数据库端点".to_owned())?
+            .next()
+            .ok_or_else(|| "数据库端点为空".to_owned())?;
+        (host, resolved.ip().to_string(), port.to_string())
     };
     for (key, value) in [
         ("host", host),
+        ("hostaddr", hostaddr),
         ("port", port),
         ("user", env_string("CPG_USER", "postgres")),
         ("dbname", env_string("CPG_DATABASE", "postgres")),
@@ -79,8 +90,8 @@ impl Work {
         conn: &mut PgConnection,
         latency: &mut Latency,
         measure: bool,
-    ) -> Result<u64, String> {
-        let start = Instant::now();
+        start: Instant,
+    ) -> Result<(u64, Instant), String> {
         if self.kind == Workload::CopyIn {
             let count = diesel::copy_from(cpg_bench_copy::table)
                 .from_raw_data(cpg_bench_copy::table, |writer| {
@@ -94,10 +105,11 @@ impl Work {
             if count != self.rows {
                 return Err("COPY IN 确认行数不符".into());
             }
+            let finished = Instant::now();
             if measure {
-                latency.record(elapsed_nanos(start));
+                latency.record(duration_nanos(start, finished));
             }
-            return Ok(1);
+            return Ok((usize_to_u64(self.rows), finished));
         }
         let mut stream = diesel::copy_to(cpg_bench_copy_out::table)
             .with_format(CopyFormat::Text)
@@ -118,20 +130,20 @@ impl Work {
             let length = row.len();
             if measure {
                 let now = Instant::now();
-                latency.record(
-                    u64::try_from(now.saturating_duration_since(last).as_nanos())
-                        .unwrap_or(u64::MAX),
-                );
+                latency.record(duration_nanos(last, now));
                 last = now;
             }
             bytes += usize_to_u64(length);
             rows += 1;
             stream.consume(length);
         }
+        if !measure {
+            last = Instant::now();
+        }
         if rows != usize_to_u64(self.rows) || bytes != self.bytes {
             return Err("COPY OUT 行数或字节数不符".into());
         }
-        Ok(rows)
+        Ok((rows, last))
     }
 }
 
@@ -206,13 +218,17 @@ pub(super) fn run(config: &RunConfig) -> Result<RunResult, String> {
                     drop(ready);
                     for (phase, mut latency, mut quota) in phases {
                         let mut done = 0;
+                        let mut now = Instant::now();
                         let result = (|| {
                             while !failed.load(Ordering::Relaxed)
-                                && quota.should_continue(phase.deadline, phase.hard, done)
+                                && quota.should_continue_at(now, phase.deadline, phase.hard, done)
                             {
-                                done += work.cycle(&mut conn, &mut latency, phase.measure)?;
+                                let (batch_done, finished) =
+                                    work.cycle(&mut conn, &mut latency, phase.measure, now)?;
+                                done += batch_done;
+                                now = finished;
                             }
-                            Ok::<_, String>(latency)
+                            Ok::<_, String>((done, latency))
                         })()
                         .inspect_err(|_| failed.store(true, Ordering::Relaxed));
                         if report.send(result).is_err() {
@@ -230,7 +246,7 @@ pub(super) fn run(config: &RunConfig) -> Result<RunResult, String> {
         let drive = |phase,
                      buffers: Vec<Latency>,
                      quota: Option<&Arc<SharedQuota>>|
-         -> Result<Vec<Latency>, String> {
+         -> Result<Vec<(u64, Latency)>, String> {
             for ((send, _), latency) in lanes.iter().zip(buffers) {
                 let lane_quota = quota.map_or_else(LaneQuota::warmup, SharedQuota::lane);
                 send.send((phase, latency, lane_quota))
@@ -247,7 +263,10 @@ pub(super) fn run(config: &RunConfig) -> Result<RunResult, String> {
                 Phase::new(config.warmup_seconds, config.warmup_seconds, false)?,
                 buffers,
                 None,
-            )?;
+            )?
+            .into_iter()
+            .map(|(_, lat)| lat)
+            .collect();
         }
         let quota = SharedQuota::from_config(config);
         let before = sample_process(&config.interface);
@@ -264,19 +283,16 @@ pub(super) fn run(config: &RunConfig) -> Result<RunResult, String> {
             diff_process(before, sample_process(&config.interface)),
         ))
     })?;
+    let mut completed = 0_u64;
     let mut latency = Latency::new();
-    for lane in histograms {
+    for (done, lane) in histograms {
+        completed += done;
         latency.merge(lane);
     }
-    let completed = latency.total();
     if completed == 0 || completed < config.min_samples {
         return Err("有效 COPY 样本不足".into());
     }
-    let batches = if input {
-        completed
-    } else {
-        completed / usize_to_u64(rows)
-    };
+    let batches = completed / usize_to_u64(rows);
     let payload_bytes = batches.checked_mul(bytes).ok_or("COPY 载荷字节计数溢出")?;
     Ok(RunResult {
         latency,

@@ -17,25 +17,27 @@ mod scalar;
 mod temporal;
 
 pub use container::{
-    ArrayDimension, ArrayLayout, ArrayValues, ArrayView, CompositeFields, CompositeLayout,
-    CompositeView, MultiRangeLayout, MultiRangeValues, MultiRangeView, RangeLayout, RangeValue,
-    RangeView, RecordFields, RecordView, encode_array, encode_composite, encode_multirange,
-    encode_range,
+    ArrayDimension, ArrayDimensions, ArrayLayout, ArrayValues, ArrayView, CompositeFields,
+    CompositeLayout, CompositeView, MultiRangeLayout, MultiRangeValues, MultiRangeView,
+    RangeLayout, RangeValue, RangeView, RecordFields, RecordView, encode_array, encode_composite,
+    encode_multirange, encode_range,
 };
 #[cfg(feature = "serde_json")]
 pub use json::{Json, Jsonb, encode_json, encode_jsonb};
 pub use json::{JsonPath, JsonText};
 pub use numeric::{
-    NumericSign, NumericView, ScaledNumeric, encode_numeric, encode_numeric_str,
+    NumericDigits, NumericSign, NumericView, ScaledNumeric, encode_numeric, encode_numeric_str,
     encode_scaled_numeric,
 };
 #[cfg(feature = "postgres-types")]
 pub use postgres_types::{decode_postgres, encode_postgres};
+#[cfg(feature = "uuid")]
+pub use scalar::encode_uuid_array;
 pub use scalar::{
-    BinaryTsQuery, BitString, MacAddress, MacAddress8, Network, Oid8, PgLsn, PgMoney, RegClass,
-    RegCollation, RegConfig, RegDatabase, RegDictionary, RegNamespace, RegOper, RegOperator,
-    RegProc, RegProcedure, RegRole, RegType, Tid, TsLexeme, TsQuery, TsVector, TsVectorIter, Uuid,
-    Xid8, encode_bits,
+    BinaryTsQuery, BinaryTsVector, BitString, MacAddress, MacAddress8, Network, Oid8, PgLsn,
+    PgMoney, RegClass, RegCollation, RegConfig, RegDatabase, RegDictionary, RegNamespace, RegOper,
+    RegOperator, RegProc, RegProcedure, RegRole, RegType, Tid, TsLexeme, TsPositions, TsQuery,
+    TsVector, TsVectorIter, Uuid, Xid8, encode_bits,
 };
 pub use temporal::{PgDate, PgInterval, PgTime, PgTimeTz, PgTimestamp, PgTimestampTz};
 
@@ -175,8 +177,50 @@ builtin_ranges! {
 }
 
 impl Oid {
+    /// 若该内置 OID 对应固定长度的内联二进制标量类型，返回其线协议字节宽度（`1..=16`）。
+    #[inline]
+    pub(crate) const fn fixed_inline_wire_len(self) -> Option<u8> {
+        match self {
+            Self::BOOL | Self::CHAR => Some(1),
+            Self::INT2 => Some(2),
+            Self::INT4
+            | Self::FLOAT4
+            | Self::OID
+            | Self::REGPROC
+            | Self::REGPROCEDURE
+            | Self::REGOPER
+            | Self::REGOPERATOR
+            | Self::REGCLASS
+            | Self::REGTYPE
+            | Self::REGCONFIG
+            | Self::REGDICTIONARY
+            | Self::REGNAMESPACE
+            | Self::REGROLE
+            | Self::REGCOLLATION
+            | Self::REGDATABASE
+            | Self::XID
+            | Self::CID
+            | Self::DATE => Some(4),
+            Self::TID | Self::MACADDR => Some(6),
+            Self::INT8
+            | Self::FLOAT8
+            | Self::MONEY
+            | Self::TIME
+            | Self::TIMESTAMP
+            | Self::TIMESTAMPTZ
+            | Self::PG_LSN
+            | Self::MACADDR8
+            | Self::XID8
+            | Self::OID8 => Some(8),
+            Self::TIMETZ => Some(12),
+            Self::UUID | Self::INTERVAL => Some(16),
+            _ => None,
+        }
+    }
+
     /// 离线查找内置 `postgres_types::Type` 元数据（含 PG 19 新增的 `oid8` 与 `regdatabase`）。
     #[cfg(feature = "postgres-types")]
+    #[must_use]
     pub fn builtin_postgres_type(self) -> Option<::postgres_types::Type> {
         use std::sync::LazyLock;
 
@@ -288,7 +332,7 @@ impl From<!> for CodecError {
 }
 
 /// 携带类型 OID 与传输格式的零拷贝借用原始值（`bytes == None` 表示 SQL NULL）。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RawValue<'a> {
     /// 类型 OID。
     pub oid: Oid,
@@ -316,19 +360,19 @@ const fn err_wrong_type(oid: Oid, format: Format) -> CodecError {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn err_unexpected_null() -> CodecError {
+const fn err_unexpected_null() -> CodecError {
     CodecError::UnexpectedNull
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn err_invalid_utf8() -> CodecError {
+const fn err_invalid_utf8() -> CodecError {
     CodecError::InvalidUtf8
 }
 
 #[cold]
 #[inline(never)]
-pub(crate) fn err_invalid(msg: &'static str) -> CodecError {
+pub(crate) const fn err_invalid(msg: &'static str) -> CodecError {
     CodecError::Invalid(msg)
 }
 
@@ -345,10 +389,18 @@ impl<'a> RawValue<'a> {
         accepted: &[Oid],
         binary_only: bool,
     ) -> Result<&'a [u8], CodecError> {
-        if !accepted.contains(&self.oid) || (binary_only && self.format != Format::Binary) {
+        let oid_ok = match accepted.split_first() {
+            Some((&first, rest)) => self.oid == first || rest.contains(&self.oid),
+            None => false,
+        };
+        if !oid_ok {
             return Err(err_wrong_type(self.oid, self.format));
         }
-        self.bytes.ok_or_else(err_unexpected_null)
+        let bytes = self.bytes.ok_or_else(err_unexpected_null)?;
+        if binary_only && self.format != Format::Binary {
+            return Err(err_wrong_type(self.oid, self.format));
+        }
+        Ok(bytes)
     }
 
     #[inline]
@@ -398,59 +450,150 @@ impl<'a> Decode<'a> for RawValue<'a> {
     }
 }
 
-#[derive(Clone)]
-enum EncodedBytes {
-    Null,
-    Vec(Vec<u8>),
+pub(crate) const INLINE_ENCODED_CAP: usize = 25;
+
+enum EncodedRepr {
+    Null {
+        oid: Oid,
+        format: Format,
+    },
+    Inline {
+        oid: Oid,
+        format: Format,
+        len: u8,
+        buf: [u8; INLINE_ENCODED_CAP],
+    },
+    Vec {
+        oid: Oid,
+        format: Format,
+        buf: Vec<u8>,
+    },
     #[cfg(feature = "postgres-types")]
-    Bytes(bytes::Bytes),
+    Bytes {
+        oid: Oid,
+        format: Format,
+        buf: bytes::Bytes,
+    },
 }
 
-impl EncodedBytes {
+/// 零堆分配小对象缓冲（`<= 25` 字节直接内联于栈槽，超长时按精确容量分配 `Vec<u8>`）。
+pub(crate) enum EncodedBuf {
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_ENCODED_CAP],
+    },
+    Vec(Vec<u8>),
+}
+
+impl EncodedBuf {
     #[inline]
-    fn as_slice(&self) -> Option<&[u8]> {
-        match self {
-            Self::Null => None,
-            Self::Vec(v) => Some(v.as_slice()),
-            #[cfg(feature = "postgres-types")]
-            Self::Bytes(b) => Some(b.as_ref()),
+    pub(crate) fn with_capacity(len: usize, max_bytes: usize) -> Result<Self, CodecError> {
+        check_storage_length(len, max_bytes)?;
+        if len <= INLINE_ENCODED_CAP {
+            Ok(Self::Inline {
+                len: 0,
+                buf: [0_u8; INLINE_ENCODED_CAP],
+            })
+        } else {
+            value_storage(len, max_bytes).map(Self::Vec)
         }
     }
 
     #[inline]
-    fn into_vec(self) -> Option<Vec<u8>> {
+    pub(crate) fn push(&mut self, byte: u8) {
         match self {
-            Self::Null => None,
+            Self::Inline { len, buf } => {
+                let pos = usize::from(*len);
+                if let Some(slot) = buf.get_mut(pos) {
+                    *slot = byte;
+                    *len += 1;
+                }
+            }
+            Self::Vec(v) => v.push(byte),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, data: &[u8]) {
+        match self {
+            Self::Inline { len, buf } => {
+                let start = usize::from(*len);
+                let end = start.saturating_add(data.len());
+                if let Some(dst) = buf.get_mut(start..end) {
+                    dst.copy_from_slice(data);
+                    *len = u8::try_from(end).unwrap_or(*len);
+                }
+            }
+            Self::Vec(v) => v.extend_from_slice(data),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_vec(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Inline { .. } => None,
             Self::Vec(v) => Some(v),
-            #[cfg(feature = "postgres-types")]
-            // 唯一持有时由 bytes vtable 直接复原底层 Vec，实现零拷贝转移。
-            Self::Bytes(b) => Some(Vec::from(b)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_encoded(
+        self,
+        oid: Oid,
+        format: Format,
+        max_bytes: usize,
+    ) -> Result<EncodedValue, CodecError> {
+        match self {
+            Self::Inline { len, buf } => {
+                check_storage_length(usize::from(len), max_bytes)?;
+                Ok(EncodedValue(EncodedRepr::Inline {
+                    oid,
+                    format,
+                    len,
+                    buf,
+                }))
+            }
+            Self::Vec(v) => EncodedValue::from_raw(oid, format, Some(v), max_bytes),
         }
     }
 }
 
 /// 有界自有编码值，用于 `numeric`、位串、容器、JSON 序列化及 `postgres-types` 桥接结果。
-#[derive(Clone)]
-pub struct EncodedValue {
-    oid: Oid,
-    format: Format,
-    bytes: EncodedBytes,
-}
+///
+/// 25 字节及以内的常见编码结果（如 32 位十进制以内的 `numeric`、`int8range`/`tstzrange`、短 `jsonb`）
+/// 直接在 32 字节值栈内联保存，零堆分配。
+pub struct EncodedValue(EncodedRepr);
+
+#[cfg(all(target_pointer_width = "64", not(feature = "postgres-types")))]
+const _: () = assert!(size_of::<EncodedValue>() == 32);
+#[cfg(all(target_pointer_width = "64", feature = "postgres-types"))]
+const _: () = assert!(size_of::<EncodedValue>() <= 40);
 
 impl PartialEq for EncodedValue {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.oid == other.oid && self.format == other.format && self.as_bytes() == other.as_bytes()
+        self.oid() == other.oid()
+            && self.format() == other.format()
+            && self.as_bytes() == other.as_bytes()
     }
 }
 
 impl Eq for EncodedValue {}
 
+impl std::hash::Hash for EncodedValue {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.oid().hash(state);
+        self.format().hash(state);
+        self.as_bytes().hash(state);
+    }
+}
+
 impl fmt::Debug for EncodedValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EncodedValue")
-            .field("oid", &self.oid)
-            .field("format", &self.format)
+            .field("oid", &self.oid())
+            .field("format", &self.format())
             .field("length", &self.as_bytes().map(<[u8]>::len))
             .finish()
     }
@@ -464,18 +607,30 @@ impl EncodedValue {
         bytes: Option<Vec<u8>>,
         max_bytes: usize,
     ) -> Result<Self, CodecError> {
-        let storage = match bytes {
+        let repr = match bytes {
             Some(buf) => {
                 check_storage_length(buf.len(), max_bytes)?;
                 check_storage_length(buf.capacity(), max_bytes)?;
-                EncodedBytes::Vec(buf)
+                EncodedRepr::Vec { oid, format, buf }
             }
-            None => EncodedBytes::Null,
+            None => EncodedRepr::Null { oid, format },
         };
-        Ok(Self {
+        Ok(Self(repr))
+    }
+
+    #[cfg(feature = "serde_json")]
+    #[inline]
+    pub(crate) const fn from_inline(
+        oid: Oid,
+        format: Format,
+        len: u8,
+        buf: [u8; INLINE_ENCODED_CAP],
+    ) -> Self {
+        Self(EncodedRepr::Inline {
             oid,
             format,
-            bytes: storage,
+            len,
+            buf,
         })
     }
 
@@ -488,49 +643,149 @@ impl EncodedValue {
         max_bytes: usize,
     ) -> Result<Self, CodecError> {
         check_storage_length(bytes.len(), max_bytes)?;
-        Ok(Self {
+        Ok(Self(EncodedRepr::Bytes {
             oid,
             format,
-            bytes: EncodedBytes::Bytes(bytes),
-        })
+            buf: bytes,
+        }))
     }
 
     /// 构造指定 OID 的有界 NULL 编码值。
     #[must_use]
+    #[inline]
     pub const fn null(oid: Oid, format: Format) -> Self {
-        Self {
-            oid,
-            format,
-            bytes: EncodedBytes::Null,
-        }
+        Self(EncodedRepr::Null { oid, format })
     }
 
     /// 类型 OID。
     #[must_use]
     #[inline]
     pub const fn oid(&self) -> Oid {
-        self.oid
+        match &self.0 {
+            EncodedRepr::Null { oid, .. }
+            | EncodedRepr::Inline { oid, .. }
+            | EncodedRepr::Vec { oid, .. } => *oid,
+            #[cfg(feature = "postgres-types")]
+            EncodedRepr::Bytes { oid, .. } => *oid,
+        }
     }
 
     /// 传输格式。
     #[must_use]
     #[inline]
     pub const fn format(&self) -> Format {
-        self.format
+        match &self.0 {
+            EncodedRepr::Null { format, .. }
+            | EncodedRepr::Inline { format, .. }
+            | EncodedRepr::Vec { format, .. } => *format,
+            #[cfg(feature = "postgres-types")]
+            EncodedRepr::Bytes { format, .. } => *format,
+        }
     }
 
     /// 借用编码字节切片（`None` 表示 SQL NULL）。
     #[must_use]
     #[inline]
     pub fn as_bytes(&self) -> Option<&[u8]> {
-        self.bytes.as_slice()
+        match &self.0 {
+            EncodedRepr::Null { .. } => None,
+            EncodedRepr::Inline { len, buf, .. } => buf.get(..usize::from(*len)),
+            EncodedRepr::Vec { buf, .. } => Some(buf.as_slice()),
+            #[cfg(feature = "postgres-types")]
+            EncodedRepr::Bytes { buf, .. } => Some(buf.as_ref()),
+        }
+    }
+
+    /// 按精确容量可失败地克隆本编码值。
+    pub fn try_clone(&self) -> Result<Self, CodecError> {
+        match &self.0 {
+            EncodedRepr::Null { oid, format } => Ok(Self::null(*oid, *format)),
+            EncodedRepr::Inline {
+                oid,
+                format,
+                len,
+                buf,
+            } => Ok(Self(EncodedRepr::Inline {
+                oid: *oid,
+                format: *format,
+                len: *len,
+                buf: *buf,
+            })),
+            EncodedRepr::Vec { oid, format, buf } => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(buf.len())
+                    .map_err(|_| CodecError::Allocation)?;
+                out.extend_from_slice(buf);
+                Ok(Self(EncodedRepr::Vec {
+                    oid: *oid,
+                    format: *format,
+                    buf: out,
+                }))
+            }
+            #[cfg(feature = "postgres-types")]
+            EncodedRepr::Bytes { oid, format, buf } => {
+                if let Some(len) = u8::try_from(buf.len())
+                    .ok()
+                    .filter(|_| buf.len() <= INLINE_ENCODED_CAP)
+                {
+                    let mut inline = [0_u8; INLINE_ENCODED_CAP];
+                    if let Some(dst) = inline.get_mut(..buf.len()) {
+                        dst.copy_from_slice(buf);
+                    }
+                    return Ok(Self(EncodedRepr::Inline {
+                        oid: *oid,
+                        format: *format,
+                        len,
+                        buf: inline,
+                    }));
+                }
+                let mut out = Vec::new();
+                out.try_reserve_exact(buf.len())
+                    .map_err(|_| CodecError::Allocation)?;
+                out.extend_from_slice(buf);
+                Ok(Self(EncodedRepr::Vec {
+                    oid: *oid,
+                    format: *format,
+                    buf: out,
+                }))
+            }
+        }
     }
 
     /// 取出内部所有权字节向量。
     #[must_use]
     #[inline]
     pub fn into_bytes(self) -> Option<Vec<u8>> {
-        self.bytes.into_vec()
+        match self.0 {
+            EncodedRepr::Null { .. } => None,
+            EncodedRepr::Inline { len, buf, .. } => buf.get(..usize::from(len)).map(<[u8]>::to_vec),
+            EncodedRepr::Vec { buf, .. } => Some(buf),
+            #[cfg(feature = "postgres-types")]
+            // 唯一持有时由 bytes 直接复原底层 Vec，零二次拷贝。
+            EncodedRepr::Bytes { buf, .. } => Some(Vec::from(buf)),
+        }
+    }
+
+    /// 可失败地取出内部所有权字节向量（唯一持有时零拷贝转移，内联或共享时按精确容量可失败复制）。
+    #[inline]
+    pub fn try_into_bytes(self) -> Result<Option<Vec<u8>>, CodecError> {
+        match self.0 {
+            EncodedRepr::Null { .. } => Ok(None),
+            EncodedRepr::Inline { len, buf, .. } => {
+                let slice = buf.get(..usize::from(len)).unwrap_or_default();
+                let mut out = Vec::new();
+                out.try_reserve_exact(slice.len())
+                    .map_err(|_| CodecError::Allocation)?;
+                out.extend_from_slice(slice);
+                Ok(Some(out))
+            }
+            EncodedRepr::Vec { buf, .. } => Ok(Some(buf)),
+            #[cfg(feature = "postgres-types")]
+            EncodedRepr::Bytes { buf, .. } => match b_into_vec(buf) {
+                Ok(v) => Ok(Some(v)),
+                Err(e) => Err(e),
+            },
+        }
     }
 
     /// 借用为 [`RawValue`]。
@@ -538,24 +793,43 @@ impl EncodedValue {
     #[inline]
     pub fn raw_value(&self) -> RawValue<'_> {
         RawValue {
-            oid: self.oid,
-            format: self.format,
+            oid: self.oid(),
+            format: self.format(),
             bytes: self.as_bytes(),
         }
     }
 
-    /// 借用为 `Bind` 绑定 [`Parameter`]。
+    /// 借用为 `Bind` 绑定 [`Parameter`]（16 字节以内的二进制值直接提升为寄存器内联标量）。
     #[must_use]
     #[inline]
     pub fn parameter(&self) -> Parameter<'_> {
+        let oid = self.oid();
+        let format = self.format();
         match self.as_bytes() {
-            Some(bytes) => Parameter::from_raw_parts(self.oid, self.format, Some(bytes)),
-            None => Parameter::null_with_format(self.oid, self.format),
+            Some(bytes) if format == Format::Binary => Parameter::inline_slice_binary(oid, bytes),
+            Some(bytes) => Parameter::from_raw_parts(oid, format, Some(bytes)),
+            None => Parameter::null_with_format(oid, format),
+        }
+    }
+}
+
+#[cfg(feature = "postgres-types")]
+#[inline]
+fn b_into_vec(buf: bytes::Bytes) -> Result<Vec<u8>, CodecError> {
+    match buf.try_into_mut() {
+        Ok(bm) => Ok(Vec::from(bm)),
+        Err(shared) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(shared.len())
+                .map_err(|_| CodecError::Allocation)?;
+            out.extend_from_slice(&shared);
+            Ok(out)
         }
     }
 }
 
 impl<'a> From<&'a EncodedValue> for Parameter<'a> {
+    #[inline]
     fn from(value: &'a EncodedValue) -> Self {
         value.parameter()
     }
@@ -629,6 +903,29 @@ impl InlineLen {
     }
 
     #[inline]
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::L0 => 0,
+            Self::L1 => 1,
+            Self::L2 => 2,
+            Self::L3 => 3,
+            Self::L4 => 4,
+            Self::L5 => 5,
+            Self::L6 => 6,
+            Self::L7 => 7,
+            Self::L8 => 8,
+            Self::L9 => 9,
+            Self::L10 => 10,
+            Self::L11 => 11,
+            Self::L12 => 12,
+            Self::L13 => 13,
+            Self::L14 => 14,
+            Self::L15 => 15,
+            Self::L16 => 16,
+        }
+    }
+
+    #[inline]
     const fn as_usize(self) -> usize {
         match self {
             Self::L0 => 0,
@@ -652,7 +949,19 @@ impl InlineLen {
     }
 }
 
-/// `Bind` 绑定参数（24 字节紧凑布局）：小标量内联保存，字节串与 1D 基础切片零拷贝直写线协议缓冲。
+#[cfg(feature = "serde_json")]
+pub(crate) trait JsonStreamPayload {
+    fn stream_to_vec(
+        &self,
+        out: &mut Vec<u8>,
+        max_payload_bytes: usize,
+        is_jsonb: bool,
+    ) -> Result<(), Error>;
+
+    fn count_bytes(&self, max_payload_bytes: usize, is_jsonb: bool) -> Result<usize, Error>;
+}
+
+/// `Bind` 绑定参数（24 字节紧凑布局）：小标量内联保存，字节串、JSON 流与 1D 基础切片零拷贝直写线协议缓冲。
 #[derive(Clone, Copy)]
 pub struct Parameter<'a>(ParameterInner<'a>);
 
@@ -683,6 +992,14 @@ enum ParameterInner<'a> {
     },
     /// JSONB 零拷贝编码：写 1 字节版本号 `0x01` + UTF-8 JSON 切片。
     JsonbSlice(&'a [u8]),
+    /// JSONPATH 零拷贝二进制编码：写 1 字节版本号 `0x01` + UTF-8 `JSONPath` 切片。
+    JsonpathSlice(&'a [u8]),
+    /// `serde_json` 零中间分配流式 `json` 编码直写 `TxRing`。
+    #[cfg(feature = "serde_json")]
+    JsonStream(&'a dyn JsonStreamPayload),
+    /// `serde_json` 零中间分配流式 `jsonb` 编码（前置 `0x01`）直写 `TxRing`。
+    #[cfg(feature = "serde_json")]
+    JsonbStream(&'a dyn JsonStreamPayload),
     /// 零中间分配 1D 数组直写切片。
     Int2Array(&'a [i16]),
     Int4Array(&'a [i32]),
@@ -692,6 +1009,9 @@ enum ParameterInner<'a> {
     BoolArray(&'a [bool]),
     TextArray(&'a [&'a str]),
     UuidArray(&'a [[u8; 16]]),
+    PgUuidArray(&'a [Uuid]),
+    #[cfg(feature = "uuid")]
+    ExternalUuidArray(&'a [::uuid::Uuid]),
 }
 
 impl fmt::Debug for Parameter<'_> {
@@ -771,6 +1091,35 @@ impl<'a> Parameter<'a> {
     }
 
     #[inline]
+    pub(crate) fn inline_slice_binary(oid: Oid, src: &'a [u8]) -> Self {
+        if src.len() <= 16 {
+            let mut bytes = [0_u8; 16];
+            if let Some(dst) = bytes.get_mut(..src.len()) {
+                dst.copy_from_slice(src);
+            }
+            Self(ParameterInner::Inline {
+                oid,
+                len: InlineLen::from_len(src.len()),
+                bytes,
+            })
+        } else {
+            Self::binary(oid, src)
+        }
+    }
+
+    #[cfg(feature = "serde_json")]
+    #[inline]
+    pub(crate) const fn json_stream(payload: &'a dyn JsonStreamPayload) -> Self {
+        Self(ParameterInner::JsonStream(payload))
+    }
+
+    #[cfg(feature = "serde_json")]
+    #[inline]
+    pub(crate) const fn jsonb_stream(payload: &'a dyn JsonStreamPayload) -> Self {
+        Self(ParameterInner::JsonbStream(payload))
+    }
+
+    #[inline]
     pub(crate) const fn inline_net_v6(is_cidr: bool, bytes: [u8; 20]) -> Self {
         if is_cidr {
             Self(ParameterInner::InlineCidrV6(bytes))
@@ -835,11 +1184,11 @@ impl<'a> Parameter<'a> {
         Self(ParameterInner::JsonbSlice(value.as_bytes()))
     }
 
-    /// 构造 `jsonpath` 文本参数（`Oid::JSONPATH`）。
+    /// 构造零拷贝 `jsonpath` 参数（`Oid::JSONPATH`，写出时自动前置 `0x01` 版本字节）。
     #[must_use]
     #[inline]
     pub const fn jsonpath(value: &'a str) -> Self {
-        Self::text_raw(Oid::JSONPATH, value)
+        Self(ParameterInner::JsonpathSlice(value.as_bytes()))
     }
 
     /// 构造 `tsvector` 文本参数（`Oid::TSVECTOR`）。
@@ -912,6 +1261,19 @@ impl<'a> Parameter<'a> {
         Self(ParameterInner::UuidArray(values))
     }
 
+    /// 从 [`Uuid`] 切片构造零中间分配的 1D `uuid[]` 数组参数。
+    #[must_use]
+    #[inline]
+    pub const fn from_uuid_slice(values: &'a [Uuid]) -> Self {
+        Self(ParameterInner::PgUuidArray(values))
+    }
+
+    #[cfg(feature = "uuid")]
+    #[inline]
+    pub(crate) const fn external_uuid_array(values: &'a [::uuid::Uuid]) -> Self {
+        Self(ParameterInner::ExternalUuidArray(values))
+    }
+
     /// 参数声明的类型 OID。
     #[must_use]
     #[inline]
@@ -923,6 +1285,11 @@ impl<'a> Parameter<'a> {
             ParameterInner::InlineInetV6(_) => Oid::INET,
             ParameterInner::InlineCidrV6(_) => Oid::CIDR,
             ParameterInner::JsonbSlice(_) => Oid::JSONB,
+            ParameterInner::JsonpathSlice(_) => Oid::JSONPATH,
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonStream(_) => Oid::JSON,
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonbStream(_) => Oid::JSONB,
             ParameterInner::Int2Array(_) => Oid::INT2_ARRAY,
             ParameterInner::Int4Array(_) => Oid::INT4_ARRAY,
             ParameterInner::Int8Array(_) => Oid::INT8_ARRAY,
@@ -930,7 +1297,9 @@ impl<'a> Parameter<'a> {
             ParameterInner::Float8Array(_) => Oid::FLOAT8_ARRAY,
             ParameterInner::BoolArray(_) => Oid::BOOL_ARRAY,
             ParameterInner::TextArray(_) => Oid::TEXT_ARRAY,
-            ParameterInner::UuidArray(_) => Oid::UUID_ARRAY,
+            ParameterInner::UuidArray(_) | ParameterInner::PgUuidArray(_) => Oid::UUID_ARRAY,
+            #[cfg(feature = "uuid")]
+            ParameterInner::ExternalUuidArray(_) => Oid::UUID_ARRAY,
         }
     }
 
@@ -944,6 +1313,7 @@ impl<'a> Parameter<'a> {
             | ParameterInner::InlineInetV6(_)
             | ParameterInner::InlineCidrV6(_)
             | ParameterInner::JsonbSlice(_)
+            | ParameterInner::JsonpathSlice(_)
             | ParameterInner::Int2Array(_)
             | ParameterInner::Int4Array(_)
             | ParameterInner::Int8Array(_)
@@ -951,7 +1321,12 @@ impl<'a> Parameter<'a> {
             | ParameterInner::Float8Array(_)
             | ParameterInner::BoolArray(_)
             | ParameterInner::TextArray(_)
-            | ParameterInner::UuidArray(_) => Format::Binary,
+            | ParameterInner::UuidArray(_)
+            | ParameterInner::PgUuidArray(_) => Format::Binary,
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonStream(_) | ParameterInner::JsonbStream(_) => Format::Binary,
+            #[cfg(feature = "uuid")]
+            ParameterInner::ExternalUuidArray(_) => Format::Binary,
         }
     }
 
@@ -993,6 +1368,7 @@ impl<'a> Parameter<'a> {
                 bytes: Some(*bytes),
             }),
             ParameterInner::JsonbSlice(_)
+            | ParameterInner::JsonpathSlice(_)
             | ParameterInner::Int2Array(_)
             | ParameterInner::Int4Array(_)
             | ParameterInner::Int8Array(_)
@@ -1000,7 +1376,12 @@ impl<'a> Parameter<'a> {
             | ParameterInner::Float8Array(_)
             | ParameterInner::BoolArray(_)
             | ParameterInner::TextArray(_)
-            | ParameterInner::UuidArray(_) => None,
+            | ParameterInner::UuidArray(_)
+            | ParameterInner::PgUuidArray(_) => None,
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonStream(_) | ParameterInner::JsonbStream(_) => None,
+            #[cfg(feature = "uuid")]
+            ParameterInner::ExternalUuidArray(_) => None,
         }
     }
 
@@ -1028,11 +1409,19 @@ impl<'a> Parameter<'a> {
             ParameterInner::Inline { len, .. } => Ok(Some(len.as_usize())),
             ParameterInner::InlineInetV6(_) | ParameterInner::InlineCidrV6(_) => Ok(Some(20)),
             ParameterInner::Borrowed { bytes, .. } => Ok(Some(bytes.len())),
-            ParameterInner::JsonbSlice(slice) => slice
+            ParameterInner::JsonbSlice(slice) | ParameterInner::JsonpathSlice(slice) => slice
                 .len()
                 .checked_add(1)
                 .map(Some)
-                .ok_or_else(|| Error::Limit("jsonb parameter length overflow")),
+                .ok_or_else(|| Error::Limit("jsonb/jsonpath parameter length overflow")),
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonStream(s) => s
+                .count_bytes(usize::try_from(i32::MAX).unwrap_or(usize::MAX), false)
+                .map(Some),
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonbStream(s) => s
+                .count_bytes(usize::try_from(i32::MAX).unwrap_or(usize::MAX), true)
+                .map(Some),
             ParameterInner::Int2Array(s) => fixed_array_len(s.len(), 2),
             ParameterInner::Int4Array(s) => fixed_array_len(s.len(), 4),
             ParameterInner::Int8Array(s) => fixed_array_len(s.len(), 8),
@@ -1040,6 +1429,9 @@ impl<'a> Parameter<'a> {
             ParameterInner::Float8Array(s) => fixed_array_len(s.len(), 8),
             ParameterInner::BoolArray(s) => fixed_array_len(s.len(), 1),
             ParameterInner::UuidArray(s) => fixed_array_len(s.len(), 16),
+            ParameterInner::PgUuidArray(s) => fixed_array_len(s.len(), 16),
+            #[cfg(feature = "uuid")]
+            ParameterInner::ExternalUuidArray(s) => fixed_array_len(s.len(), 16),
             ParameterInner::TextArray(s) => {
                 if s.is_empty() {
                     return Ok(Some(12));
@@ -1057,6 +1449,24 @@ impl<'a> Parameter<'a> {
                 }
                 Ok(Some(total))
             }
+        }
+    }
+
+    /// 单步同时完成内联二进制判别子校验、期望 OID 校验与定长载荷宽度校验，
+    /// 供预备语句 96 字节双层预烘焙线模板快路径免除独立 `validate_parameters` 与二次枚举分派。
+    #[inline(always)]
+    pub(crate) const fn fast_fixed_inline(
+        &self,
+        expected_oid: Oid,
+        expected_len: u8,
+    ) -> Option<&[u8; 16]> {
+        match &self.0 {
+            ParameterInner::Inline { oid, len, bytes }
+                if oid.0 == expected_oid.0 && len.as_u8() == expected_len =>
+            {
+                Some(bytes)
+            }
+            _ => None,
         }
     }
 
@@ -1085,65 +1495,149 @@ impl<'a> Parameter<'a> {
         }
     }
 
-    /// 若为借用 `jsonb` 切片参数则返回原始 UTF-8 JSON 字节（写出时前置版本号 `0x01`）。
+    /// 若为前置单字节版本号 `0x01` 的二进制切片参数（`jsonb` / `jsonpath`），返回原始 UTF-8 字节。
     #[inline]
-    pub(crate) fn fast_jsonb_slice(&self) -> Option<&[u8]> {
+    pub(crate) fn fast_version1_slice(&self) -> Option<&[u8]> {
         match &self.0 {
-            ParameterInner::JsonbSlice(bytes) => Some(*bytes),
+            ParameterInner::JsonbSlice(bytes) | ParameterInner::JsonpathSlice(bytes) => {
+                Some(*bytes)
+            }
             _ => None,
         }
     }
 
-    /// 直接把 4 字节长度前缀与载荷写入 `Bind` 目标缓冲（单遍回填长度，零中间堆分配）。
+    /// 直接把 4 字节长度前缀与载荷写入 `Bind` 目标缓冲（单遍回填长度，零中间堆分配，并返回参数载荷字节数）。
     #[inline]
     pub(crate) fn write_wire_value(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        let _ =
+            self.write_wire_value_bounded(out, usize::try_from(i32::MAX).unwrap_or(usize::MAX))?;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn write_wire_value_bounded(
+        &self,
+        out: &mut Vec<u8>,
+        max_payload_bytes: usize,
+    ) -> Result<usize, Error> {
+        if let Some((len, bytes16)) = self.fast_inline_binary() {
+            if len > max_payload_bytes {
+                return Err(Error::Limit("frontend request exceeds max_request_len"));
+            }
+            let len_u32 = u32::try_from(len).unwrap_or(0);
+            let [l0, l1, l2, l3] = len_u32.to_be_bytes();
+            let [
+                b0,
+                b1,
+                b2,
+                b3,
+                b4,
+                b5,
+                b6,
+                b7,
+                b8,
+                b9,
+                b10,
+                b11,
+                b12,
+                b13,
+                b14,
+                b15,
+            ] = *bytes16;
+            let pkt = [
+                l0, l1, l2, l3, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14,
+                b15,
+            ];
+            let wire_len = 4 + len;
+            let base = out.len();
+            if out.capacity().saturating_sub(base) >= 20 {
+                out.extend_from_slice(&pkt);
+                out.truncate(base + wire_len);
+            } else if let Some(slice) = pkt.get(..wire_len) {
+                out.try_reserve(wire_len).map_err(Error::Allocation)?;
+                out.extend_from_slice(slice);
+            }
+            return Ok(len);
+        }
         if let Some((_, maybe_bytes)) = self.fast_wire_slice() {
             let Some(bytes) = maybe_bytes else {
+                out.try_reserve(4).map_err(Error::Allocation)?;
                 out.extend_from_slice(&(-1_i32).to_be_bytes());
-                return Ok(());
+                return Ok(0);
             };
             let len_i32 = i32::try_from(bytes.len())
                 .map_err(|_| Error::Limit("parameter value exceeds i32::MAX"))?;
+            if bytes.len() > max_payload_bytes {
+                return Err(Error::Limit("frontend request exceeds max_request_len"));
+            }
+            let wire_len = 4_usize
+                .checked_add(bytes.len())
+                .ok_or_else(|| Error::Limit("frontend message length overflow"))?;
             if bytes.len() <= 20 {
-                // 内联标量与短切片在 24 字节栈槽合并 4 字节长度与载荷，单次落盘消除二次容量检查。
+                // 内联标量与短切片在 24 字节栈槽合并 4 字节长度与载荷，容量充裕时整块定长拷贝免除 memcpy@PLT。
                 let mut pkt = [0_u8; 24];
-                if let Some((full, _)) = pkt.split_at_mut_checked(4 + bytes.len())
+                if let Some((full, _)) = pkt.split_at_mut_checked(wire_len)
                     && let Some((hdr, body)) = full.split_at_mut_checked(4)
                 {
                     hdr.copy_from_slice(&len_i32.to_be_bytes());
                     body.copy_from_slice(bytes);
-                    out.extend_from_slice(full);
-                    return Ok(());
+                    let base = out.len();
+                    if out.capacity().saturating_sub(base) >= 24 {
+                        out.extend_from_slice(&pkt);
+                        out.truncate(base + wire_len);
+                    } else {
+                        out.try_reserve(wire_len).map_err(Error::Allocation)?;
+                        out.extend_from_slice(full);
+                    }
+                    return Ok(bytes.len());
                 }
             }
+            out.try_reserve(wire_len).map_err(Error::Allocation)?;
             out.extend_from_slice(&len_i32.to_be_bytes());
             out.extend_from_slice(bytes);
-            return Ok(());
+            return Ok(bytes.len());
         }
-        if let Some(jsonb_bytes) = self.fast_jsonb_slice() {
-            let wire_len = jsonb_bytes
+        if let Some(v1_bytes) = self.fast_version1_slice() {
+            let payload_len = v1_bytes
                 .len()
                 .checked_add(1)
-                .and_then(|n| i32::try_from(n).ok())
                 .ok_or_else(|| Error::Limit("parameter value exceeds i32::MAX"))?;
-            let [l0, l1, l2, l3] = wire_len.to_be_bytes();
+            let wire_len_i32 = i32::try_from(payload_len)
+                .map_err(|_| Error::Limit("parameter value exceeds i32::MAX"))?;
+            if payload_len > max_payload_bytes {
+                return Err(Error::Limit("frontend request exceeds max_request_len"));
+            }
+            let wire_total = payload_len
+                .checked_add(4)
+                .ok_or_else(|| Error::Limit("frontend message length overflow"))?;
+            out.try_reserve(wire_total).map_err(Error::Allocation)?;
+            let [l0, l1, l2, l3] = wire_len_i32.to_be_bytes();
             out.extend_from_slice(&[l0, l1, l2, l3, 1]);
-            out.extend_from_slice(jsonb_bytes);
-            return Ok(());
+            out.extend_from_slice(v1_bytes);
+            return Ok(payload_len);
         }
-        self.write_wire_value_dynamic(out)
+        self.write_wire_value_dynamic(out, max_payload_bytes)
     }
 
     #[inline(never)]
-    fn write_wire_value_dynamic(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+    fn write_wire_value_dynamic(
+        &self,
+        out: &mut Vec<u8>,
+        max_payload_bytes: usize,
+    ) -> Result<usize, Error> {
+        out.try_reserve(4).map_err(Error::Allocation)?;
         let len_pos = out.len();
         out.extend_from_slice(&[0_u8; 4]);
         let payload_start = out.len();
-        if let Err(err) = self.write_payload_bytes(out) {
+        if let Err(err) = self.write_payload_bytes_bounded(out, max_payload_bytes) {
             out.truncate(len_pos);
             return Err(err);
         }
         let payload_len = out.len().saturating_sub(payload_start);
+        if payload_len > max_payload_bytes {
+            out.truncate(len_pos);
+            return Err(Error::Limit("frontend request exceeds max_request_len"));
+        }
         let Ok(len_i32) = i32::try_from(payload_len) else {
             out.truncate(len_pos);
             return Err(Error::Limit("parameter value exceeds i32::MAX"));
@@ -1151,34 +1645,60 @@ impl<'a> Parameter<'a> {
         if let Some(dst) = out.get_mut(len_pos..payload_start) {
             dst.copy_from_slice(&len_i32.to_be_bytes());
         }
-        Ok(())
+        Ok(payload_len)
     }
 
     /// 仅写入参数载荷字节（不含外层 4 字节长度），供容器编码复用。
     #[inline]
     pub(crate) fn write_payload_bytes(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.write_payload_bytes_bounded(out, usize::try_from(i32::MAX).unwrap_or(usize::MAX))
+    }
+
+    #[inline]
+    pub(crate) fn write_payload_bytes_bounded(
+        &self,
+        out: &mut Vec<u8>,
+        max_payload_bytes: usize,
+    ) -> Result<(), Error> {
         match &self.0 {
             ParameterInner::Null { .. } => Ok(()),
             ParameterInner::Inline { len, bytes, .. } => {
                 if let Some(slice) = bytes.get(..len.as_usize()) {
+                    out.try_reserve(slice.len()).map_err(Error::Allocation)?;
                     out.extend_from_slice(slice);
                 }
                 Ok(())
             }
             ParameterInner::InlineInetV6(bytes) | ParameterInner::InlineCidrV6(bytes) => {
+                out.try_reserve(bytes.len()).map_err(Error::Allocation)?;
                 out.extend_from_slice(bytes);
                 Ok(())
             }
             ParameterInner::Borrowed { bytes, .. } => {
+                out.try_reserve(bytes.len()).map_err(Error::Allocation)?;
                 out.extend_from_slice(bytes);
                 Ok(())
             }
-            ParameterInner::JsonbSlice(slice) => {
+            ParameterInner::JsonbSlice(slice) | ParameterInner::JsonpathSlice(slice) => {
+                out.try_reserve(slice.len().saturating_add(1))
+                    .map_err(Error::Allocation)?;
                 out.push(1);
                 out.extend_from_slice(slice);
                 Ok(())
             }
-            _ => self.write_1d_array_payload(out),
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonStream(s) => s.stream_to_vec(out, max_payload_bytes, false),
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonbStream(s) => s.stream_to_vec(out, max_payload_bytes, true),
+            _ => {
+                if let Ok(Some(need)) = self.encoded_len() {
+                    if need > max_payload_bytes {
+                        return Err(Error::Limit("frontend request exceeds max_request_len"));
+                    }
+                    out.try_reserve(need).map_err(Error::Allocation)?;
+                }
+                self.write_1d_array_payload(out)
+            }
         }
     }
 
@@ -1282,40 +1802,14 @@ impl<'a> Parameter<'a> {
                 }
             }
             ParameterInner::UuidArray(slice) => {
-                write_1d_array_header(out, slice.len(), Oid::UUID)?;
-                if slice.is_empty() {
-                    return Ok(());
-                }
-                let mut buf = [0_u8; 240];
-                for chunk in slice.chunks(12) {
-                    if let Some(dst) = buf.get_mut(..chunk.len().saturating_mul(20)) {
-                        for (slot, v) in dst.as_chunks_mut::<20>().0.iter_mut().zip(chunk) {
-                            let [
-                                v0,
-                                v1,
-                                v2,
-                                v3,
-                                v4,
-                                v5,
-                                v6,
-                                v7,
-                                v8,
-                                v9,
-                                v10,
-                                v11,
-                                v12,
-                                v13,
-                                v14,
-                                v15,
-                            ] = *v;
-                            *slot = [
-                                0, 0, 0, 16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12,
-                                v13, v14, v15,
-                            ];
-                        }
-                        out.extend_from_slice(dst);
-                    }
-                }
+                write_uuid_1d_array(out, slice, |v| *v)?;
+            }
+            ParameterInner::PgUuidArray(slice) => {
+                write_uuid_1d_array(out, slice, |v| v.0)?;
+            }
+            #[cfg(feature = "uuid")]
+            ParameterInner::ExternalUuidArray(slice) => {
+                write_uuid_1d_array(out, slice, |v| *v.as_bytes())?;
             }
             ParameterInner::TextArray(slice) => {
                 write_1d_array_header(out, slice.len(), Oid::TEXT)?;
@@ -1366,10 +1860,56 @@ impl<'a> Parameter<'a> {
             | ParameterInner::InlineInetV6(_)
             | ParameterInner::InlineCidrV6(_)
             | ParameterInner::Borrowed { .. }
-            | ParameterInner::JsonbSlice(_) => {}
+            | ParameterInner::JsonbSlice(_)
+            | ParameterInner::JsonpathSlice(_) => {}
+            #[cfg(feature = "serde_json")]
+            ParameterInner::JsonStream(_) | ParameterInner::JsonbStream(_) => {}
         }
         Ok(())
     }
+}
+
+#[inline]
+fn write_uuid_1d_array<T>(
+    out: &mut Vec<u8>,
+    slice: &[T],
+    to_bytes: impl Fn(&T) -> [u8; 16],
+) -> Result<(), Error> {
+    write_1d_array_header(out, slice.len(), Oid::UUID)?;
+    if slice.is_empty() {
+        return Ok(());
+    }
+    let mut buf = [0_u8; 240];
+    for chunk in slice.chunks(12) {
+        if let Some(dst) = buf.get_mut(..chunk.len().saturating_mul(20)) {
+            for (slot, item) in dst.as_chunks_mut::<20>().0.iter_mut().zip(chunk) {
+                let [
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    v4,
+                    v5,
+                    v6,
+                    v7,
+                    v8,
+                    v9,
+                    v10,
+                    v11,
+                    v12,
+                    v13,
+                    v14,
+                    v15,
+                ] = to_bytes(item);
+                *slot = [
+                    0, 0, 0, 16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14,
+                    v15,
+                ];
+            }
+            out.extend_from_slice(dst);
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1388,11 +1928,13 @@ fn write_1d_array_header(out: &mut Vec<u8>, count: usize, elem_oid: Oid) -> Resu
     Ok(())
 }
 
+#[inline]
 pub(crate) fn add_length(a: usize, b: usize) -> Result<usize, CodecError> {
     a.checked_add(b)
         .ok_or_else(|| CodecError::Limit("encoded value length overflow"))
 }
 
+#[inline]
 pub(crate) fn check_storage_length(len: usize, max_bytes: usize) -> Result<(), CodecError> {
     if len > max_bytes || i32::try_from(len).is_err() {
         return Err(CodecError::Limit("encoded value exceeds max_bytes"));
@@ -1530,7 +2072,7 @@ mod tests {
 
         let uuid_vals: Vec<[u8; 16]> = (0_u8..25).map(|i| [i; 16]).collect();
         buf.clear();
-        Parameter::uuid_array(&uuid_vals)
+        Parameter::from(uuid_vals.as_slice())
             .write_payload_bytes(&mut buf)
             .unwrap();
         let av = ArrayView::parse(
@@ -1544,6 +2086,26 @@ mod tests {
         .unwrap();
         let dec_uuid: Vec<[u8; 16]> = av.values().map(|r| Uuid::decode(r).unwrap().0).collect();
         assert_eq!(dec_uuid, uuid_vals);
+
+        let pg_uuid_vals: Vec<Uuid> = (0_u8..25).map(|i| Uuid([i ^ 0x5a; 16])).collect();
+        buf.clear();
+        Parameter::from(pg_uuid_vals.as_slice())
+            .write_payload_bytes(&mut buf)
+            .unwrap();
+        let av = ArrayView::parse(
+            ArrayLayout::UUID,
+            RawValue {
+                oid: Oid::UUID_ARRAY,
+                format: Format::Binary,
+                bytes: Some(&buf),
+            },
+        )
+        .unwrap();
+        let dec_pg_uuid: Vec<Uuid> = av.values().map(|r| Uuid::decode(r).unwrap()).collect();
+        assert_eq!(dec_pg_uuid, pg_uuid_vals);
+        assert_eq!(Parameter::from(None::<&[Uuid]>).oid(), Oid::UUID_ARRAY);
+        assert_eq!(Parameter::from(None::<&[i32]>).oid(), Oid::INT4_ARRAY);
+        assert_eq!(Parameter::from(None::<&[&str]>).oid(), Oid::TEXT_ARRAY);
 
         // 2. IPv6 Network 内联 20 字节编码往返。
         let net6 = Network::new(
@@ -1563,5 +2125,168 @@ mod tests {
         })
         .unwrap();
         assert_eq!(dec_net6, net6);
+    }
+
+    #[test]
+    fn codec_validation_symmetry_and_fast_paths() {
+        use std::collections::HashSet;
+        use std::ops::Bound;
+
+        // 1. 6 个日期时间类型编译期常量校验与三分支 PgTimestampTz 对称转换。
+        const VALID_DATE: Result<PgDate, CodecError> = PgDate::finite(0).validate();
+        const VALID_TIME: Result<PgTime, CodecError> = PgTime(3_600_000_000).validate();
+        const VALID_TIMETZ: Result<PgTimeTz, CodecError> = PgTimeTz {
+            micros: 0,
+            zone_offset_secs: 0,
+        }
+        .validate();
+        const VALID_TS: Result<PgTimestamp, CodecError> = PgTimestamp::finite(0).validate();
+        const VALID_TSTZ: Result<PgTimestampTz, CodecError> = PgTimestampTz::finite(0).validate();
+        const VALID_INTERVAL: Result<PgInterval, CodecError> =
+            PgInterval::finite(1, 2, 3).validate();
+        assert!(VALID_DATE.is_ok());
+        assert!(VALID_TIME.is_ok());
+        assert!(VALID_TIMETZ.is_ok());
+        assert!(VALID_TS.is_ok());
+        assert!(VALID_TSTZ.is_ok());
+        assert!(VALID_INTERVAL.is_ok());
+        assert_eq!(
+            PgTimestamp::from(PgTimestampTz::NegativeInfinity),
+            PgTimestamp::NegativeInfinity
+        );
+        assert_eq!(
+            PgTimestampTz::from(PgTimestamp::PositiveInfinity),
+            PgTimestampTz::PositiveInfinity
+        );
+
+        // 2. Numeric 特殊值严格校验 weight == 0 且 dscale == 0，以及 ScaledNumeric::view() O(1) 无错。
+        for sign in [
+            NumericSign::NaN,
+            NumericSign::PositiveInfinity,
+            NumericSign::NegativeInfinity,
+        ] {
+            assert!(encode_numeric(sign, 1, 0, &[], 64).is_err());
+            assert!(encode_numeric(sign, 0, 2, &[], 64).is_err());
+            let ok = encode_numeric(sign, 0, 0, &[], 64).unwrap();
+            assert_eq!(NumericView::decode(ok.raw_value()).unwrap().sign(), sign);
+        }
+        let bad_nan = [0, 0, 0, 1, 0xc0, 0x00, 0, 0];
+        assert!(
+            NumericView::decode(RawValue {
+                oid: Oid::NUMERIC,
+                format: Format::Binary,
+                bytes: Some(&bad_nan),
+            })
+            .is_err()
+        );
+        let scaled = encode_scaled_numeric(-123_450, 3, 64).unwrap();
+        assert_eq!(size_of::<ScaledNumeric>(), 32);
+        assert!(format!("{scaled:?}").starts_with("ScaledNumeric"));
+        let view = scaled.view();
+        assert_eq!(view.to_scaled_i128(3).unwrap(), -123_450);
+        assert_eq!(scaled.to_string(), "-123.450");
+        let reencoded = view.to_encoded(64).unwrap();
+        assert_eq!(NumericView::decode(reencoded.raw_value()).unwrap(), view);
+        let mut set = HashSet::new();
+        assert!(set.insert(view));
+        assert!(!set.insert(scaled.view()));
+
+        // 3. EncodedValue 可失败克隆、字节提取与 Hash。
+        let enc = encode_numeric_str("42.5", 64).unwrap();
+        let cloned = enc.try_clone().unwrap();
+        assert_eq!(enc, cloned);
+        assert_eq!(cloned.try_into_bytes().unwrap(), enc.into_bytes());
+
+        // 4. u32 支持 OID / XID / CID，而 Oid 仅接受 OID。
+        for oid in [Oid::OID, Oid::XID, Oid::CID] {
+            assert!(u32::accepts(oid, Format::Binary));
+            let val = u32::decode(RawValue {
+                oid,
+                format: Format::Binary,
+                bytes: Some(&7_u32.to_be_bytes()),
+            })
+            .unwrap();
+            assert_eq!(val, 7);
+        }
+        assert!(
+            Oid::decode(RawValue {
+                oid: Oid::XID,
+                format: Format::Binary,
+                bytes: Some(&7_u32.to_be_bytes()),
+            })
+            .is_err()
+        );
+
+        // 5. bytea 文本解码单遍 UTF-8 核验（含 \x 非法 UTF-8 优先返回 InvalidUtf8）。
+        assert!(matches!(
+            Vec::<u8>::decode(RawValue {
+                oid: Oid::BYTEA,
+                format: Format::Text,
+                bytes: Some(b"\\x\xff\xff"),
+            }),
+            Err(CodecError::InvalidUtf8)
+        ));
+        assert_eq!(
+            Vec::<u8>::decode(RawValue {
+                oid: Oid::BYTEA,
+                format: Format::Text,
+                bytes: Some("a\\\\\\102中".as_bytes()),
+            })
+            .unwrap(),
+            b"a\\B\xe4\xb8\xad".to_vec()
+        );
+
+        // 6. 容器编码快路径、&View IntoIterator 与迭代器 nth。
+        let comp_layout = CompositeLayout {
+            oid: Oid(90_001),
+            field_oids: &[Oid::INT4, Oid::JSONB, Oid::TEXT],
+        };
+        let comp_enc = encode_composite(
+            comp_layout,
+            &[
+                Parameter::from(11_i32),
+                JsonText("{\"k\":1}").as_jsonb_parameter(),
+                Parameter::text("ok"),
+            ],
+            128,
+        )
+        .unwrap();
+        let comp_view = CompositeView::parse(comp_layout, comp_enc.raw_value()).unwrap();
+        assert_eq!(
+            IntoIterator::into_iter(&comp_view)
+                .nth(2)
+                .unwrap()
+                .decode::<&str>()
+                .unwrap(),
+            "ok"
+        );
+
+        let mr_enc = encode_multirange(
+            MultiRangeLayout::INT4MULTIRANGE,
+            &[
+                RangeValue::Bounded {
+                    lower: Bound::Included(Parameter::from(1_i32)),
+                    upper: Bound::Excluded(Parameter::from(5_i32)),
+                },
+                RangeValue::Bounded {
+                    lower: Bound::Included(Parameter::from(10_i32)),
+                    upper: Bound::Included(Parameter::from(20_i32)),
+                },
+            ],
+            128,
+        )
+        .unwrap();
+        let mr_view =
+            MultiRangeView::parse(MultiRangeLayout::INT4MULTIRANGE, mr_enc.raw_value()).unwrap();
+        assert!(IntoIterator::into_iter(&mr_view).nth(1).is_some());
+
+        #[cfg(feature = "serde_json")]
+        {
+            assert!(matches!(encode_jsonb(&1_i32, 1), Err(CodecError::Limit(_))));
+            let jb = Jsonb(42_i32).encode(16).unwrap();
+            assert_eq!(Jsonb::<i32>::decode(jb.raw_value()).unwrap().0, 42);
+            let j = Json(42_i32).encode(16).unwrap();
+            assert_eq!(Json::<i32>::decode(j.raw_value()).unwrap().0, 42);
+        }
     }
 }

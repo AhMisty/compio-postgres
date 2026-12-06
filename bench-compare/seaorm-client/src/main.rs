@@ -1,28 +1,33 @@
 //! sea-orm 2.0（PostgreSQL 异步 ORM，经由参数化预处理 SQL 路径）对照基准客户端。
-#![cfg_attr(not(any(test, feature = "alloc-stats")), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     forbid(
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason,
         clippy::unwrap_used,
+        clippy::unwrap_in_result,
         clippy::expect_used,
         clippy::panic,
+        clippy::panic_in_result_fn,
+        clippy::unreachable,
         clippy::indexing_slicing,
+        clippy::missing_asserts_for_indexing,
         clippy::todo,
         clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_in_result,
         clippy::dbg_macro,
         clippy::exit,
-        clippy::mem_forget
+        clippy::mem_forget,
+        clippy::empty_drop,
+        clippy::infinite_loop,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block
     )
 )]
 
-#[path = "../../common/latency.rs"]
-mod latency;
-#[path = "../../common/tokio_login.rs"]
-mod tokio_login;
-#[path = "../../common/tokio_snapshot.rs"]
-mod tokio_snapshot;
+use bench_common::{latency, tokio_login, tokio_snapshot};
 
 #[cfg(feature = "alloc-stats")]
 #[global_allocator]
@@ -42,8 +47,8 @@ use std::{
 use latency::{
     CSV_HEADER, MeasurementClock, RunConfig, RunWindow, SQL_COPY_IN, SQL_COPY_OUT, SharedQuota,
     ThreadLocalLatencyCollector, Workload, build_copy_in_payload, copy_in_rows, copy_out_rows,
-    diff_process, elapsed_nanos, env_string, expected_copy_out_bytes, record_thread_local,
-    sample_process, tls_settings, write_key, write_rows,
+    diff_process, duration_nanos, elapsed_nanos, env_string, expected_copy_out_bytes,
+    record_thread_local, sample_process, tls_settings, write_key, write_rows,
 };
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
@@ -56,7 +61,8 @@ use latency::SQL_WRITE;
 const VALUE: i32 = 42;
 
 fn main() -> ExitCode {
-    // 统一启用 aws-lc-rs + prefer-post-quantum 默认提供方，确保与其余对照客户端协商一致的 TLS 1.3 密钥交换组。
+    // 安装进程级 aws-lc-rs 默认提供方；SeaORM 底层的 sqlx（tls-rustls-aws-lc-rs）独立构造 aws-lc-rs TLS 1.3 配置（首选混合后量子组 X25519MLKEM768），
+    // 并由服务端 ssl_groups 与 ssl_tls13_ciphers 统一强制后量子密钥交换与 256 位 TLS_AES_256_GCM_SHA384 对称套件。
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     let args: Vec<String> = std::env::args().collect();
     let config = match latency::parse_arguments("compare-seaorm", &args) {
@@ -91,7 +97,9 @@ fn pg_connect_options(tls: bool) -> Result<sqlx::postgres::PgConnectOptions, Str
     let host = env_string("CPG_HOST", "127.0.0.1");
     let port = env_string("CPG_PORT", "5432")
         .parse::<u16>()
-        .map_err(|_| "无效的数据库端口")?;
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or("无效的数据库端口")?;
     let endpoint = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|_| "无法解析数据库端点")?
@@ -235,12 +243,53 @@ fn run(config: &RunConfig) -> Result<(), String> {
     Ok(())
 }
 
+async fn prewarm_seaorm_pool(db: &DatabaseConnection, config: &RunConfig) -> Result<(), String> {
+    let raw_pool = db.get_postgres_connection_pool();
+    let mut prewarm = Vec::with_capacity(config.connections);
+    for _ in 0..config.connections {
+        let mut conn = raw_pool
+            .acquire()
+            .await
+            .map_err(|_| "sea-orm 预热获取连接失败".to_owned())?;
+        match config.workload {
+            Workload::Read | Workload::Tls | Workload::Concurrency => {
+                let got = sqlx::query_scalar::<_, i32>(SQL_READ)
+                    .bind(VALUE)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|_| "sea-orm 预热读语句缓存失败".to_owned())?;
+                if got != VALUE {
+                    return Err("sea-orm 预热查询返回值不符".to_owned());
+                }
+            }
+            Workload::Write => {
+                // 使用不存在的主键 id=0 预热每条底层连接的写语句缓存，不产生数据修改或提交计数。
+                let _ = sqlx::query_as::<_, (i64, i32)>(SQL_WRITE)
+                    .bind(0_i64)
+                    .bind(0_i32)
+                    .bind(0_i32)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(|_| "sea-orm 预热写语句缓存失败".to_owned())?;
+            }
+            Workload::CopyIn | Workload::CopyOut | Workload::TlsConnect => {}
+        }
+        prewarm.push(conn);
+    }
+    drop(prewarm);
+    Ok(())
+}
+
 async fn async_main(config: &RunConfig) -> Result<RunWindow, String> {
     let opts = connection_options(config.workload == Workload::Tls, config.connections)?;
     let copy = CopyFixture::new(config)?.map(Arc::new);
     let db = Database::connect(opts)
         .await
         .map_err(|_| "sea-orm 建连失败".to_owned())?;
+    if let Err(err) = prewarm_seaorm_pool(&db, config).await {
+        drop(db.close().await);
+        return Err(err);
+    }
 
     let total_tasks = config.concurrency;
     let total_write_rows = write_rows();
@@ -318,15 +367,16 @@ async fn async_main(config: &RunConfig) -> Result<RunWindow, String> {
             let hard = Instant::now() + Duration::from_secs(max_seconds);
             let mut count = 0_u64;
             let mut bytes = 0_u64;
+            let mut start = Instant::now();
             loop {
-                let start = Instant::now();
                 if !lane_quota.should_continue_at(start, dl, hard, count) {
                     break;
                 }
                 match exec_once(&db, copy_conn.as_deref_mut(), &lane, count, Some(start)).await {
-                    Ok((items, payload)) => {
+                    Ok((items, payload, next_ts)) => {
                         count += items;
                         bytes += payload;
+                        start = next_ts;
                     }
                     Err(err) => {
                         drop(copy_conn);
@@ -394,7 +444,7 @@ async fn exec_once(
     lane: &Lane,
     iter: u64,
     start: Option<Instant>,
-) -> Result<(u64, u64), String> {
+) -> Result<(u64, u64, Instant), String> {
     let workload = lane.workload;
     match workload {
         Workload::Read | Workload::Tls | Workload::Concurrency => {
@@ -469,10 +519,11 @@ async fn exec_once(
                 if rows != latency::usize_to_u64(fixture.rows) {
                     return Err("COPY IN 确认行数不符".into());
                 }
+                let finished = Instant::now();
                 if let Some(t0) = start {
-                    record_thread_local(elapsed_nanos(t0));
+                    record_thread_local(duration_nanos(t0, finished));
                 }
-                return Ok((1, fixture.bytes));
+                return Ok((latency::usize_to_u64(fixture.rows), fixture.bytes, finished));
             }
             let mut last = start;
             let mut stream = conn
@@ -488,10 +539,7 @@ async fn exec_once(
                 }
                 if let Some(prev) = last {
                     let now = Instant::now();
-                    record_thread_local(
-                        u64::try_from(now.saturating_duration_since(prev).as_nanos())
-                            .unwrap_or(u64::MAX),
-                    );
+                    record_thread_local(duration_nanos(prev, now));
                     last = Some(now);
                 }
                 frames += 1;
@@ -500,12 +548,17 @@ async fn exec_once(
             if frames != latency::usize_to_u64(fixture.rows) || bytes != fixture.bytes {
                 return Err("COPY OUT 行数或字节数不符".into());
             }
-            return Ok((frames, bytes));
+            return Ok((frames, bytes, last.unwrap_or_else(Instant::now)));
         }
         _ => return Err("不支持此 SeaORM 工作负载".into()),
     }
+    let finished = Instant::now();
     if let Some(t0) = start {
-        record_thread_local(elapsed_nanos(t0));
+        record_thread_local(duration_nanos(t0, finished));
     }
-    Ok((1, if workload == Workload::Write { 12 } else { 4 }))
+    Ok((
+        1,
+        if workload == Workload::Write { 12 } else { 4 },
+        finished,
+    ))
 }

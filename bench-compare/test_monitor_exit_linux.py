@@ -21,7 +21,7 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).with_name("client_monitor.py")
 CHILD = """import os, sys
 from pathlib import Path
-Path('/proc/self/comm').write_text('compare-exit')
+Path('/proc/self/comm').write_text('compare-exit', encoding='utf-8')
 print('ready', flush=True)
 sys.stdin.buffer.read(1)
 os._exit(0)
@@ -69,15 +69,15 @@ class MonitorExitLinuxTests(unittest.TestCase):
             try:
                 stop = time.monotonic() + 5
                 while time.monotonic() < stop and monitor.poll() is None:
-                    if output.is_file() and len(output.read_text().splitlines()) >= 3:
+                    if output.is_file() and len(output.read_text(encoding="utf-8").splitlines()) >= 3:
                         break
                     time.sleep(.01)
                 else:
                     self.fail("监视器未取得两个完整的活动样本")
                 unreaped_exit(child)
-                self.assertEqual(monitor.wait(timeout=5), 0, monitor.stderr.read().decode())
-                self.assertNotIn("\nVmRSS:", Path(f"/proc/{child.pid}/status").read_text())
-                with output.open(newline="") as handle:
+                self.assertEqual(monitor.wait(timeout=5), 0, monitor.stderr.read().decode("utf-8"))
+                self.assertNotIn("\nVmRSS:", Path(f"/proc/{child.pid}/status").read_text(encoding="utf-8"))
+                with output.open(encoding="utf-8", newline="") as handle:
                     rows = list(csv.DictReader(handle))
                 self.assertGreaterEqual(len(rows), 2)
                 self.assertTrue(all(int(r["hwm_kib"]) >= int(r["rss_kib"]) > 0 for r in rows))
@@ -126,7 +126,7 @@ class MonitorExitLinuxTests(unittest.TestCase):
             def check_identity(pid, identity, freq, interval):
                 nonlocal active_stat
                 confirmations.append((pid, identity))
-                # 新一周期的身份复核必须重新访问内核，不能延用尚未消费的早期 stat 快照。
+                # 新一周期的身份复核必须重新访问内核，不能沿用尚未消费的早期 stat 快照。
                 active_stat = None
                 return confirm(pid, identity, freq, interval)
 
@@ -143,7 +143,7 @@ class MonitorExitLinuxTests(unittest.TestCase):
                     signal.signal(sig, previous)
             self.assertEqual(confirmations, [(child.pid, start)])
             self.assertEqual(reads, 2)
-            with output.open(newline="") as handle:
+            with output.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual(len(rows), 1)
             self.assertGreater(int(rows[0]["rss_kib"]), 0)

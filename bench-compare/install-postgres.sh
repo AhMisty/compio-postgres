@@ -2,8 +2,15 @@
 # 在专用 Ubuntu 测试机或一次性 Linux CI 环境中安装对应角色的 PostgreSQL 19 软件包。
 set -euo pipefail
 
-case ${1-} in
-    -h|--help) echo '用法：bash bench-compare/install-postgres.sh client|server'; exit 0 ;;
+if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
+    echo '用法：bash bench-compare/install-postgres.sh client|server'
+    exit 0
+fi
+if (($# != 1)); then
+    echo '用法：bash bench-compare/install-postgres.sh client|server' >&2
+    exit 2
+fi
+case $1 in
     client) packages=(postgresql-client-19) ;;
     server) packages=(postgresql-19) ;;
     *) echo '用法：bash bench-compare/install-postgres.sh client|server' >&2; exit 2 ;;

@@ -128,19 +128,27 @@ class Database:
 
 
 def modes():
-    login = ["compio", "compio-sync", "tokio", "tokio-tpc", "sqlx", "pgx", "diesel", "seaorm"]
+    login = [
+        "compio", "compio-sync", "compio-bridge", "zero-compio",
+        "tokio", "tokio-tpc", "sqlx", "pgx", "diesel", "seaorm",
+    ]
     streams = ["compio", "compio-sync", "tokio", "tokio-tpc", "sqlx", "pgx",
                "diesel-sync-copy", "seaorm-sqlx-copy"]
-    if os.name == "posix":
-        login.append("compio-tls-readiness")
-        streams.append("compio-readiness")
     if sys.platform == "linux":
         streams.append("compio-multishot")
     return login, streams
 
 
-def executable(directory, mode):
-    client = {"compio-sync": "compio-sync", "pgxpool": "pgx", "deadpool": "tokio"}.get(mode, mode.split("-", 1)[0])
+def executable(directory, mode, workload):
+    if mode.startswith("zero-compio"):
+        client = "zero-compio-tls" if workload in ("tls", "tls_connect") else "zero-compio"
+    else:
+        client = {
+            "compio-sync": "compio-sync",
+            "compio-bridge": "compio-bridge",
+            "pgxpool": "pgx",
+            "deadpool": "tokio",
+        }.get(mode, mode.split("-", 1)[0])
     suffix = ".exe" if os.name == "nt" else ""
     path = directory / f"compare-{client}{suffix}"
     require(path.is_file(), f"缺少 {mode} 的比较程序")
@@ -173,7 +181,7 @@ class Checks:
         if self.traced and not reject and workload != "copy_in":
             trace = self.work / f"heap-{self.count}.csv"
             env["CPG_HEAP_TRACE_PATH"] = str(trace)
-        command = [executable(self.directory, mode), "2", str(depth), str(seconds), "1" if check_baseline else "0"]
+        command = [executable(self.directory, mode, workload), "2", str(depth), str(seconds), "1" if check_baseline else "0"]
         if check_baseline:
             with warmup_listener(True) as listener:
                 env["CPG_WRITE_WARMUP_SOCKET"] = listener.getsockname()
@@ -236,35 +244,46 @@ class Checks:
             CREATE TABLE cpg_bench_tx (id int4 PRIMARY KEY, bal int8 NOT NULL, ver int4 NOT NULL, note text NOT NULL);
             INSERT INTO cpg_bench_tx SELECT id, 0, 0, repeat('w',32) FROM generate_series(1,128) id;
         """)
-        pools = ("compio-pool", "compio-sync", "deadpool", "sqlx-pool", "diesel", "seaorm", "pgxpool")
+        pools = [
+            "compio-pool", "zero-compio-pool", "compio-bridge", "compio-sync",
+            "deadpool", "sqlx-pool", "diesel", "seaorm", "pgxpool",
+        ]
+        if sys.platform == "linux":
+            pools.insert(1, "compio-pool-crate")
         for mode in pools:
             self.invoke(mode, "concurrency", tasks=16)
             self.count += 1
-        for mode in ("compio-service", "tokio-mux", "tokio-tpc-mux", "pgx-mux", "pgx-mux-drain"):
+        for mode in ("compio-service", "compio-bridge", "tokio-mux", "tokio-tpc-mux", "pgx-mux", "pgx-mux-drain"):
             self.invoke(mode, "concurrency", depth=4, tasks=16)
             self.count += 1
-        plain = [m for m in streams if m in ("compio-readiness", "compio-multishot")]
+        plain = [m for m in streams if m == "compio-multishot"]
         def mode_extra(mode):
             return {"CPG_RECEIVE_MULTI": "1"} if mode == "compio-multishot" else {}
         for mode in ("compio", "compio-ring", "compio-group", "compio-service", *plain,
+                     "zero-compio", "zero-compio-group", "compio-bridge",
                      "tokio", "tokio-tpc", "diesel", "pgx", "pgx-group", "pgx-batch"):
             self.invoke(mode, "read", extra=mode_extra(mode), depth=4, tasks=8)
             self.count += 1
         if self.unix_path and os.name == "posix":
             unix_extra = {"CPG_UNIX_PATH": self.unix_path}
-            for mode in ("compio", "compio-sync", "tokio", "sqlx", "diesel", "seaorm", "pgx"):
+            unix_modes = ["compio", "zero-compio", "zero-compio-pool",
+                          "compio-bridge", "compio-sync", "tokio", "sqlx", "diesel", "seaorm", "pgx"]
+            if sys.platform == "linux":
+                unix_modes.insert(1, "compio-pool-crate")
+            for mode in unix_modes:
                 self.invoke(mode, "read", extra=unix_extra)
                 self.count += 1
             self.invoke("compio", "tls_connect", extra=unix_extra, reject=True)
             self.count += 1
-        writes = [*pools, "compio", "compio-service", "tokio", "tokio-tpc", "sqlx", "pgx"]
+        writes = [*pools, "compio", "compio-service", "zero-compio", "tokio", "tokio-tpc", "sqlx", "pgx"]
+        tx_pipelines = ("compio-tx-pipeline", "zero-compio-tx-pipeline", "pgx-tx-pipeline")
         def committed():
             values = self.db.sql("SELECT count(*),sum(bal),sum(ver),count(*) FILTER (WHERE bal<>ver OR ver<0) "
                                  "FROM cpg_bench_tx").split("|")
             require(len(values) == 4 and values[0] == "128" and values[1] == values[2] and values[3] == "0",
                     "写入夹具的行数、余额或版本不符")
             return int(values[1])
-        for mode in [*writes, *plain]:
+        for mode in [*writes, *plain, *tx_pipelines]:
             before = committed()
             baseline = before
             def check(count):
@@ -278,13 +297,9 @@ class Checks:
             if mode in writes:
                 self.invoke(mode, "tls")
                 self.count += 1
-        for mode in ("compio", "compio-ring", "compio-service", "tokio", "tokio-tpc", "diesel", "pgx"):
+        for mode in ("compio", "compio-ring", "compio-service", "zero-compio", "compio-bridge",
+                     "tokio", "tokio-tpc", "diesel", "pgx"):
             self.invoke(mode, "tls", depth=4, tasks=8)
-            self.count += 1
-        if "compio-tls-readiness" in logins:
-            self.invoke("compio-tls-readiness", "tls")
-            self.count += 1
-            self.invoke("compio-tls-readiness", "tls", depth=4, tasks=8)
             self.count += 1
         if "compio-multishot" in streams:
             self.invoke("compio-multishot", "tls", extra={"CPG_RECEIVE_MULTI": "1"})
@@ -304,20 +319,22 @@ class Checks:
         for mode in streams:
             self.db.sql("TRUNCATE cpg_bench_copy")
             count = 0
-            for quota in (4, 6):
-                path = self.work / f"hist-{mode}-{quota}.json"
+            for batches in (4, 6):
+                quota = batches * 3
+                path = self.work / f"hist-{mode}-{batches}.json"
                 extra = mode_extra(mode) | {"CPG_COPY_IN_SEGMENT": "1", "CPG_HISTOGRAM_PATH": str(path),
                          "CPG_MIN_SAMPLES": str(quota)}
                 row = self.invoke(mode, "copy_in", extra=extra, seconds=30)
-                require(int(row["completed"]) == quota and int(row["payload_bytes"]) == quota * 219,
-                        "分段实际提交数或输入载荷不符")
+                require(int(row["completed"]) == quota and int(row["latency_samples"]) == batches
+                        and int(row["payload_bytes"]) == batches * 219,
+                        "分段实际提交行数、批数或输入载荷不符")
                 hist = json.loads(path.read_bytes())
                 tail = hist["tail"]
-                require(hist["total"] == len(tail) == sum(hist["buckets"]) == quota
+                require(hist["total"] == len(tail) == sum(hist["buckets"]) == batches
                         and len(hist["buckets"]) == 10240 and tail == sorted(tail)
                         and int(hist["sum"]) == sum(tail) and hist["max"] == int(row["max_ns"]) == max(tail),
                         "分段原始直方图与实际完成计数不符")
-                count += quota
+                count += batches
             stored = self.db.sql("SELECT count(*), count(*) FILTER (WHERE id BETWEEN 1 AND 3 "
                                  "AND tag='bench' AND payload=repeat('x',64)), sum(id) FROM cpg_bench_copy")
             require(stored == f"{count * 3}|{count * 3}|{count * 6}", "分段导入的持久数据不符")
@@ -328,6 +345,15 @@ class Checks:
             require(frames % 101 == 0 and int(row["payload_bytes"]) == (frames // 101) * expected,
                     "物理表导出的行数或载荷字节不符")
             self.count += 1
+        if self.unix_path and os.name == "posix":
+            unix_extra = {"CPG_UNIX_PATH": self.unix_path}
+            expected = 72 * 101 + sum(len(str(i)) for i in range(1, 102))
+            for mode in ("diesel-sync-copy", "seaorm-sqlx-copy"):
+                row = self.invoke(mode, "copy_out", extra=unix_extra)
+                frames = int(row["completed"])
+                require(frames % 101 == 0 and int(row["payload_bytes"]) == (frames // 101) * expected,
+                        "Unix 域套接字物理表导出的行数或载荷字节不符")
+                self.count += 1
 
 
 def main():

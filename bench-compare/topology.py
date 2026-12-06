@@ -90,6 +90,27 @@ def same_host_plan(requested_client, db_cpus_spec, allowed=None, siblings_fn=_th
     return client_pair_text, min(monitor_pool)
 
 
+def select_monitor_cpu(*excluded_specs, allowed=None, siblings_fn=_thread_siblings):
+    """选择严格避开排除 CPU 及其 SMT 兄弟核（sysfs 拓扑可读时）的独立监控逻辑核。"""
+    if allowed is None:
+        allowed = os.sched_getaffinity(0)
+    excluded = set()
+    for spec in excluded_specs:
+        if spec:
+            excluded |= cpu_list(spec)
+    expanded = set(excluded)
+    for cpu in excluded:
+        if siblings_fn is _thread_siblings:
+            if Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").is_file():
+                expanded |= _thread_siblings(cpu)
+        else:
+            expanded |= siblings_fn(cpu)
+    outside = allowed - expanded
+    if not outside:
+        raise ValueError("缺少独立物理核心供监控进程使用")
+    return min(outside)
+
+
 def private_interface():
     try:
         address = ipaddress.IPv4Address(os.environ["CPG_HOST"])
@@ -133,11 +154,8 @@ if __name__ == "__main__":
             client_cpus, monitor_cpu = same_host_plan(sys.argv[2], sys.argv[3])
             print(client_cpus, monitor_cpu)
         elif sys.argv[1] == "--monitor":
-            excluded = cpu_list(sys.argv[2])
-            if len(sys.argv) > 3 and sys.argv[3]:
-                excluded |= cpu_list(sys.argv[3])
-            outside = os.sched_getaffinity(0) - excluded
-            print("taskset -c", min(outside))
+            extra = sys.argv[3] if len(sys.argv) > 3 else ""
+            print("taskset -c", select_monitor_cpu(sys.argv[2], extra))
         else:
             print(sibling_pair(sys.argv[1]))
     except (OSError, ValueError, KeyError, IndexError) as error:

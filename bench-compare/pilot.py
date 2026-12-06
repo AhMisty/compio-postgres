@@ -31,9 +31,11 @@ import topology
 HERE = Path(__file__).resolve().parent
 MENU = {
     "read": (4, 16, 32), "group_batch": (4, 16, 32), "tls": (4, 16, 32),
-    "write": (16, 32, 64), "tls_connect": (2, 4, 8), "copy_in": (2, 4, 8),
+    "write": (16, 32, 64), "tx_pipeline": (16, 32, 64), "tls_connect": (2, 4, 8), "copy_in": (2, 4, 8),
     "copy_out": (2, 4, 8), "concurrency": (4, 8, 16),
 }
+READ_ONLY_PHASES = frozenset({"read", "group_batch", "tls", "copy_out", "concurrency"})
+READ_ONLY_WORKLOADS = frozenset({"read", "tls", "copy_out", "concurrency"})
 require = campaign.require
 TAIL_COUNTS = {"p50_ns": 2, "p99_ns": 100, "p999_ns": 1000}
 
@@ -91,6 +93,18 @@ def init(args):
     cs = integers(args.connections) if args.connections else MENU[phase]
     ws = integers(args.workers)
     require(re.fullmatch(r"\d+,\d+", args.cpus) and len(topology.cpu_list(args.cpus)) == 2, "需要明确指定两个 SMT 兄弟核")
+    unix_path = os.environ.get("CPG_UNIX_PATH", "").strip()
+    expected_transport = "unix" if unix_path else "tcp"
+    db_cpu_set = None
+    if unix_path:
+        require(phase not in ("tls", "tls_connect"), "同机 Unix 域套接字不支持 TLS 阶段")
+        topology.parse_unix_socket_path(unix_path)
+        db_cpus_raw = os.environ.get("CPG_DB_CPUS", "").strip()
+        require(bool(db_cpus_raw), "同机 Unix 域套接字短测须显式设置 CPG_DB_CPUS")
+        db_cpu_set = topology.cpu_list(db_cpus_raw)
+        client_cpu_set = topology.cpu_list(args.cpus)
+        require(bool(db_cpu_set) and client_cpu_set.isdisjoint(db_cpu_set) and len(db_cpu_set) >= len(client_cpu_set) * 2,
+                "同机 Unix 域套接字的客户端与数据库 CPU 重叠或数据库核数不足客户端的 2 倍")
     require(args.seconds >= 1 and (args.warmup >= 0 if phase == "copy_in" else args.warmup >= 1),
             "测量时长须为正整数；非 copy_in 阶段预热时长须为正整数")
     require(args.seed.isascii() and args.seed.isdecimal(), "种子必须是非负整数")
@@ -103,7 +117,23 @@ def init(args):
         choice = campaign.read_json(args.follow_native)
         require(choice.get("mode") == "native" and choice.get("format") == 2 and choice["phase"] == phase
                 and choice["cpus"] == args.cpus and choice["source_sha256"] == build_info.source_id()
-                and choice["method_sha256"] == build_info.method_id(), "诊断短测需要相同环境和源码的 native 选择")
+                and choice["method_sha256"] == build_info.method_id()
+                and choice.get("pilot_method_sha256") == method(),
+                "诊断短测需要相同环境、源码和短测方法的 native 选择")
+        if "transport" in choice:
+            require(choice["transport"] in ("tcp", "unix") and choice["transport"] == expected_transport,
+                    "诊断短测传输赛道与 native 选择不一致")
+            raw_choice_db = choice.get("db_cpus")
+            if expected_transport == "unix":
+                require(isinstance(raw_choice_db, str) and bool(raw_choice_db.strip()),
+                        "同机 Unix 域套接字 native 选择缺少 db_cpus")
+                try:
+                    choice_db_set = topology.cpu_list(raw_choice_db.strip())
+                except ValueError as error:
+                    raise ValueError("native 选择的 db_cpus 格式无效") from error
+                require(choice_db_set == db_cpu_set, "诊断短测与 native 选择的同机 CPG_DB_CPUS 集合不一致")
+            else:
+                require(raw_choice_db in (None, ""), "TCP 赛道的 native 选择不应包含 db_cpus")
         shapes = {entry["spec"]: (entry["connections"], entry["workers"]) for entry in choice["choices"]}
         require(shapes.keys() == {s["spec"] for s in specs} and len(shapes) == len(choice["choices"]),
                 "native 选择未完整覆盖诊断配置")
@@ -178,7 +208,7 @@ def sql(statement):
         env["PGDATABASE"] = os.environ.get("CPG_DATABASE") or "postgres"
         env["PGHOSTADDR"] = os.environ["CPG_HOST"]
     proc = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"], input=statement, env=env,
-                          capture_output=True, text=True, timeout=180)
+                          capture_output=True, text=True, encoding="utf-8", timeout=180)
     require(proc.returncode == 0, "数据库准备、核验或清理失败，须检查专用实例")
     return proc.stdout.strip()
 
@@ -189,15 +219,31 @@ def database_baseline():
     return result.groups()
 
 
-def reset(workload, plan):
-    if workload == "tls_connect":
-        return
-    if workload not in ("write", "copy_in", "copy_out"):
-        sql("""DROP TABLE IF EXISTS cpg_bench_read;
+def reset_read_table():
+    sql("""DROP TABLE IF EXISTS cpg_bench_read;
 CREATE TABLE cpg_bench_read (id integer PRIMARY KEY, val integer NOT NULL);
 INSERT INTO cpg_bench_read SELECT g,g FROM generate_series(1,200000) g;
 VACUUM FREEZE ANALYZE cpg_bench_read;
 CHECKPOINT;""")
+
+
+def reset_copy_out_table(rows):
+    sql(db_postgres.reset_copy_out_table(rows))
+
+
+def cleanup_tables():
+    sql("DROP TABLE IF EXISTS cpg_bench_read,cpg_bench_tx,cpg_bench_copy,cpg_bench_copy_out;\nCHECKPOINT;")
+
+
+def reset(workload, plan):
+    if workload == "tls_connect":
+        return
+    if workload == "copy_out":
+        reset_copy_out_table(plan["copy_out_rows"])
+        return
+    if workload in READ_ONLY_WORKLOADS:
+        reset_read_table()
+        return
     if workload == "write":
         sql(f"""DROP TABLE IF EXISTS cpg_bench_tx;
 CREATE TABLE cpg_bench_tx (id int4 PRIMARY KEY, bal int8 NOT NULL, ver int4 NOT NULL, note text NOT NULL)
@@ -205,12 +251,8 @@ WITH (fillfactor=70, autovacuum_enabled=true, autovacuum_vacuum_scale_factor=0.0
 INSERT INTO cpg_bench_tx SELECT g,0,0,repeat('w',32) FROM generate_series(1,{plan['write_rows']}) g;
 VACUUM FREEZE ANALYZE cpg_bench_tx;
 CHECKPOINT;""")
-    if workload in ("copy_in", "copy_out"):
-        table = "cpg_bench_copy" if workload == "copy_in" else "cpg_bench_copy_out"
-        fill = "" if workload == "copy_in" else f"""INSERT INTO {table} SELECT g,'bench',repeat('x',64)
-FROM generate_series(1,{plan['copy_out_rows']}) g;
-VACUUM FREEZE ANALYZE {table};"""
-        sql(f"DROP TABLE IF EXISTS {table};\nCREATE TABLE {table} (id int4 NOT NULL, tag text NOT NULL, payload text NOT NULL);\n{fill}\nCHECKPOINT;")
+    if workload == "copy_in":
+        sql("DROP TABLE IF EXISTS cpg_bench_copy;\nCREATE TABLE cpg_bench_copy (id int4 NOT NULL, tag text NOT NULL, payload text NOT NULL);\nCHECKPOINT;")
 
 
 def verify_copy(batches, rows):
@@ -226,24 +268,19 @@ def extract(step, plan, row):
     summarize.validate_observations(row, 1)
     summarize.check_payload(row, plan["copy_in_rows"], plan["copy_out_rows"])
     n = int(row["completed"])
+    obs = int(row["latency_samples"])
     result = {k: int(row[k]) for k in ("completed", "payload_bytes", "elapsed_ns", "started_unix_ms", "finished_unix_ms")}
     result["active_rate"] = n * 1e9 / result["elapsed_ns"]
     result["quantiles"] = {k: int(row[k]) for k, denominator in TAIL_COUNTS.items()
-                           if n >= plan["min_tail_observations"] * denominator}
+                           if obs >= plan["min_tail_observations"] * denominator}
     return result
 
 
 def observe(step, plan, binary, tmp, quota=0):
     hist = tmp / "trial.hist.json"
-    # 与 run-matrix.sh 保持完全一致：清除会话继承的 libpq/PG* 变量，防止干扰 diesel-sync-copy 或 pgx。
-    base_env = {
-        k: v for k, v in os.environ.items()
-        if k not in {
-            "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD",
-            "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE", "PGSSLMODE", "PGSSLROOTCERT",
-            "PGCHANNELBINDING", "PGCONNECT_TIMEOUT",
-        }
-    }
+    quota_rows = quota * plan["copy_in_rows"] if quota else 0
+    # 与 run-matrix.sh 及 sql() 保持完全一致：清除会话继承的全部 libpq/PG* 变量，防止干扰 diesel-sync-copy 或 pgx。
+    base_env = {k: v for k, v in os.environ.items() if k not in PG_STRIP_VARS}
     max_sec = max(1800 if quota else 120, plan["seconds"] + 60)
     # 每段都从同一组显式参数启动。连接与 TLS 环境来自操作者已建立的私网测试环境。
     env = dict(base_env, CPG_WORKLOAD=step["workload"], CPG_CLIENT_MODE=step["mode"],
@@ -251,7 +288,7 @@ def observe(step, plan, binary, tmp, quota=0):
                CPG_RECEIVE_MULTI=str(int(step["mode"] == "compio-multishot")),
                CPG_HEAP_TRACE_PATH=str(tmp / "heap.csv") if plan.get("mode") == "allocations" else "",
                CPG_WRITE_ROWS=str(plan["write_rows"]), CPG_COPY_IN_ROWS=str(plan["copy_in_rows"]),
-               CPG_COPY_OUT_ROWS=str(plan["copy_out_rows"]), CPG_MIN_SAMPLES=str(quota),
+               CPG_COPY_OUT_ROWS=str(plan["copy_out_rows"]), CPG_MIN_SAMPLES=str(quota_rows),
                CPG_MAX_SECONDS=str(max_sec), CPG_COPY_IN_SEGMENT=str(int(bool(quota))),
                CPG_HISTOGRAM_PATH=str(hist) if quota else "")
     actual = binary / step["binary"]
@@ -280,7 +317,7 @@ def observe(step, plan, binary, tmp, quota=0):
         for _ in summarize.heap_samples(tmp / "heap.csv", row):
             pass
     if quota:
-        require(sample["completed"] == quota, "COPY 完成批数与预登记不符")
+        require(sample["completed"] == quota_rows, "COPY 完成行数与预登记不符")
         copy_segments.Histogram().add(hist, row, quota, summarize.PERCENTILES)
     else:
         require(plan["seconds"] * 10**9 <= sample["elapsed_ns"] <= int(env["CPG_MAX_SECONDS"]) * 10**9,
@@ -302,18 +339,20 @@ def trial(directory, index, binary, target, conditions):
         stage = Path(tmp)
         clock = stage / f"clock-offset-{plan['phase']}.csv"
         copy = step["workload"] == "copy_in"
+        read_only = plan["phase"] in READ_ONLY_PHASES and step["workload"] in READ_ONLY_WORKLOADS
         trial_start = time.monotonic_ns()
         try:
-            reset(step["workload"], plan)
+            if not read_only:
+                reset(step["workload"], plan)
             if copy:
                 (stage / "warm").mkdir()
-                warm = observe(step, plan, binary, stage / "warm", plan["copy_warmup_batches"])
-                warm_visible = verify_copy(warm["completed"], plan["copy_in_rows"])
+                observe(step, plan, binary, stage / "warm", plan["copy_warmup_batches"])
+                warm_visible = verify_copy(plan["copy_warmup_batches"], plan["copy_in_rows"])
             clock_probe.append_group(clock)
             wall_start = time.monotonic_ns()
             sample = observe(step, plan, binary, stage, plan["copy_batches"] if copy else 0)
             if copy:
-                sample["visible_rows"] = verify_copy(sample["completed"], plan["copy_in_rows"])
+                sample["visible_rows"] = verify_copy(plan["copy_batches"], plan["copy_in_rows"])
                 sample["warmup_visible_rows"] = warm_visible
                 sample["inclusive_elapsed_ns"] = time.monotonic_ns() - wall_start
             clock_probe.append_group(clock)
@@ -321,8 +360,8 @@ def trial(directory, index, binary, target, conditions):
             lower, upper = summarize.diagnostic_window(sample, alignment)
             require(lower < upper, "时钟不确定性过大，短测没有可归属的业务窗口")
         finally:
-            if step["workload"] != "tls_connect":
-                sql("DROP TABLE IF EXISTS cpg_bench_read,cpg_bench_tx,cpg_bench_copy,cpg_bench_copy_out;\nCHECKPOINT;")
+            if not read_only and step["workload"] != "tls_connect":
+                cleanup_tables()
         require(database_baseline() == (target, conditions) and build_info.digest(binary / step["binary"]) == binary_digest,
                 "测量期间数据库目标或可执行文件改变")
         sample["trial_elapsed_ns"] = time.monotonic_ns() - trial_start
@@ -378,24 +417,52 @@ def run(args):
             require("native_conditions" not in plan or list((target, conditions)) == plan["native_conditions"],
                     "诊断短测环境与 native 选型不同")
             host = directory / "environment.json"
-            environment = dict(target=target, conditions=conditions, observer_cpu=outside, client_cpus=plan["cpus"],
-                               client_boot_sha256=build_info.digest(Path("/proc/sys/kernel/random/boot_id")))
+            environment = dict(
+                target=target,
+                conditions=conditions,
+                observer_cpu=outside,
+                client_cpus=plan["cpus"],
+                transport="unix" if unix_path else "tcp",
+                unix_path=unix_path or None,
+                db_cpus=os.environ["CPG_DB_CPUS"].strip() if unix_path else None,
+                client_boot_sha256=build_info.digest(Path("/proc/sys/kernel/random/boot_id")),
+            )
             if host.exists():
-                require(campaign.read_json(host) == environment, "续跑时客户端或数据库实例、绑核发生改变")
+                saved_env = campaign.read_json(host)
+                require({k: v for k, v in saved_env.items() if k != "stage_reset_seconds"} == environment,
+                        "续跑时客户端或数据库实例、绑核发生改变")
+                stage_reset_seconds = float(saved_env.get("stage_reset_seconds") or 0.0)
             else:
+                stage_reset_seconds = 0.0
                 campaign.atomic_json(host, environment)
-            for step in plan["steps"]:
-                index = step["index"]
-                path = directory / "observations" / f"{index:05d}.json"
-                if path.is_file():
-                    require(receipt(path, step, digest)["target"] == target, "回执的数据库目标改变")
-                    continue
-                print(f"{args.phase} {index}/{len(plan['steps'])} {step['spec']} C={step['connections']} W={step['workers']}",
-                      file=sys.stderr, flush=True)
-                cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_trial", str(directory), str(index),
-                       str(binary.resolve()), target, conditions]
-                code, cause = campaign_process.run(cmd, dict(os.environ), (shared.fileno(), local.fileno()))
-                require(code == 0 and cause == "exited" and path.is_file(), f"短测单元 {index} 未正常完成，可原计划续跑")
+            read_only = args.phase in READ_ONLY_PHASES
+            read_table_ready = False
+            try:
+                for step in plan["steps"]:
+                    index = step["index"]
+                    path = directory / "observations" / f"{index:05d}.json"
+                    if path.is_file():
+                        require(receipt(path, step, digest)["target"] == target, "回执的数据库目标改变")
+                        continue
+                    if read_only and not read_table_ready:
+                        reset_started = time.monotonic_ns()
+                        if args.phase == "copy_out":
+                            reset_copy_out_table(plan["copy_out_rows"])
+                        else:
+                            reset_read_table()
+                        measured_reset = max(0.0, (time.monotonic_ns() - reset_started) / 1e9)
+                        stage_reset_seconds = max(stage_reset_seconds, measured_reset)
+                        campaign.atomic_json(host, environment | {"stage_reset_seconds": stage_reset_seconds}, True)
+                        read_table_ready = True
+                    print(f"{args.phase} {index}/{len(plan['steps'])} {step['spec']} C={step['connections']} W={step['workers']}",
+                          file=sys.stderr, flush=True)
+                    cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "_trial", str(directory), str(index),
+                           str(binary.resolve()), target, conditions]
+                    code, cause = campaign_process.run(cmd, dict(os.environ), (shared.fileno(), local.fileno()))
+                    require(code == 0 and cause == "exited" and path.is_file(), f"短测单元 {index} 未正常完成，可原计划续跑")
+            finally:
+                if read_table_ready:
+                    cleanup_tables()
         finally:
             os.sched_setaffinity(0, original)
     return dict(phase=args.phase, units=len(plan["steps"]))
@@ -415,14 +482,23 @@ def db_observation(db, budget, window, limit, *, workload=None, connections=0, s
         gap = max(gap, dt)
         if (cpu[i] - cpu[i - 1]) * 1000 >= limit * budget * dt:
             above += dt
-    pressure = summarize.point_backend_fraction(db, lo, hi, workload, connections, budget,
-                                               seconds if seconds is not None else (window[1] - window[0]) / 1000)
+    # 扣除 db_monitor.py 默认 200 ms 采样周期在短窗口两端的离散边界量化余量。
+    window_seconds = (window[1] - window[0]) / 1000.0
+    effective_seconds = max(0.2, (window_seconds if seconds is None else min(seconds, window_seconds)) - 0.25)
+    pressure = summarize.point_backend_fraction(db, lo, hi, workload, connections, budget, effective_seconds)
     return dict(point_near_connections_fraction=pressure, cpu_budget_cores=budget, mean_cores=used / span, mean_cpu_budget_fraction=used / span / budget,
                 observed_s=span, largest_gap_ms=gap / 1e6, intervals=hi-lo, cpu_near_budget_fraction=above / (span * 1e9))
 
 
-def database_evidence(rows, plan, source, tmp):
+def database_evidence(rows, plan, source, tmp, *, db_cpus=None):
     db = summarize.load_db(source)
+    effective_db_cpus = (db_cpus or "").strip()
+    if not effective_db_cpus and os.environ.get("CPG_UNIX_PATH", "").strip():
+        effective_db_cpus = os.environ.get("CPG_DB_CPUS", "").strip()
+    if effective_db_cpus:
+        summarize.verify_db_cpu_affinity(
+            {"CPG_DB_CPUS": effective_db_cpus, "CLIENT_CPUS": plan["cpus"]}, db
+        )
     budget = summarize.measured_cpu_budget(db)
     windows = []
     clock = tmp / f"clock-offset-{plan['phase']}.csv"
@@ -474,7 +550,7 @@ def io_signal(items):
     return False if observed_all else None
 
 
-def select_shapes(plan, rows):
+def select_shapes(plan, rows, stage_reset_seconds=0.0):
     grouped = defaultdict(lambda: defaultdict(dict))
     for item in rows:
         s = item["step"]
@@ -484,6 +560,7 @@ def select_shapes(plan, rows):
     expected = {(c, w) for c in plan["connections"] for w in plan["workers"]}
     numbers = set(range(1, plan["rounds"] + 1))
     require(set(grouped) == {s["spec"] for s in plan["steps"]}, "配置覆盖不完整")
+    extra_setup = max(0.0, float(stage_reset_seconds)) if plan.get("phase") in READ_ONLY_PHASES else 0.0
     choices = []
     for spec, shapes in sorted(grouped.items()):
         if "native_choice_sha256" in plan:
@@ -512,12 +589,26 @@ def select_shapes(plan, rows):
             near = [cw for cw in near if worst[cw] <= min(worst.values()) * (1 + plan["latency_tolerance"])]
         c, w = min(near)
         selected = [item for items in trials[c, w].values() for item in items]
-        choices.append(dict(spec=spec, connections=c, workers=w, latency_rank=rank,
-                            worst_relative_rate=relative[c, w], cpu_near_budget_in_any_round=any(
-                                item["database"]["cpu_near_budget_fraction"] >= 0.5 for item in selected),
-                            point_backend_limit_hint=summarize.any_backend_hint(
-                                [item["database"].get("point_near_connections_fraction") for item in selected]),
-                            io_signals_in_any_round=io_signal(selected)))
+        entry = dict(spec=spec, connections=c, workers=w, latency_rank=rank,
+                     worst_relative_rate=relative[c, w], cpu_near_budget_in_any_round=any(
+                         item["database"]["cpu_near_budget_fraction"] >= 0.5 for item in selected),
+                     point_backend_limit_hint=summarize.any_backend_hint(
+                         [item["database"].get("point_near_connections_fraction") for item in selected]),
+                     io_signals_in_any_round=io_signal(selected))
+        samples = [item["sample"] for item in selected]
+        if all("trial_elapsed_ns" in s and "active_rate" in s for s in samples):
+            entry["timing"] = {
+                "active_rate": min(s["active_rate"] for s in samples),
+                "unit_rate": min(s["selection_rate"] for s in samples),
+                "setup_seconds": max(
+                    (s["trial_elapsed_ns"] - s.get("inclusive_elapsed_ns", s["elapsed_ns"])) / 1e9
+                    for s in samples
+                ) + extra_setup,
+                "warmup": plan["warmup"],
+                "segment_batches": plan["copy_batches"],
+                "warmup_batches": plan["copy_warmup_batches"],
+            }
+        choices.append(entry)
     return choices
 
 
@@ -541,25 +632,12 @@ def select(args):
         environment = campaign.read_json(directory / "environment.json")
         target = environment["target"]
         require(all(item["target"] == target for item in receipts), "数据库目标发生变化")
-        resources, db = database_evidence(receipts, plan, args.db_csv, Path(tmp))
+        require(environment.get("transport", "tcp") != "unix" or bool((environment.get("db_cpus") or "").strip()),
+                "Unix 短测环境记录缺少 db_cpus")
+        resources, db = database_evidence(receipts, plan, args.db_csv, Path(tmp), db_cpus=environment.get("db_cpus"))
         observations = [r | {"database": d} for r, d in zip(receipts, resources, strict=True)]
-        choices = select_shapes(plan, observations)
-        for shape in choices:
-            equivalent = shape["spec"].split(":")[0] == "diesel-sync-copy" and "native_choice_sha256" not in plan
-            selected = [
-                o["sample"] for o in observations
-                if o["step"]["spec"] == shape["spec"]
-                and o["step"]["connections"] == shape["connections"]
-                and (equivalent or o["step"]["workers"] == shape["workers"])
-            ]
-            shape["timing"] = {
-                "active_rate": min(s["active_rate"] for s in selected),
-                "unit_rate": min(s["selection_rate"] for s in selected),
-                "setup_seconds": max((s["trial_elapsed_ns"] - s.get("inclusive_elapsed_ns", s["elapsed_ns"])) / 1e9
-                                     for s in selected),
-                "warmup": plan["warmup"], "segment_batches": plan["copy_batches"],
-                "warmup_batches": plan["copy_warmup_batches"],
-            }
+        stage_reset_seconds = float(environment.get("stage_reset_seconds") or 0.0)
+        choices = select_shapes(plan, observations, stage_reset_seconds=stage_reset_seconds)
         evidence = dict(phase=args.phase, pilot_plan_sha256=digest, database=db, observations=observations)
         report_path = directory / "pilot-evidence.json"
         publish(report_path, evidence)
@@ -567,7 +645,10 @@ def select(args):
         row_setting = campaign.FIXTURE_ROWS.get(args.phase)
         workload_settings = {row_setting: plan[row_setting.lower()]} if row_setting else {}
         publish(out, dict(format=2, phase=args.phase, source_sha256=plan["source"], method_sha256=plan["method"],
-                          cpus=plan["cpus"], mode=plan["mode"], build_sha256=plan["build"], pilot_plan_sha256=digest,
+                          pilot_method_sha256=method(),
+                          cpus=plan["cpus"], transport=environment.get("transport", "tcp"),
+                          db_cpus=environment.get("db_cpus"), mode=plan["mode"], build_sha256=plan["build"],
+                          pilot_plan_sha256=digest,
                           db_observation_target=target, db_conditions_sha256=environment["conditions"],
                           workload_settings=workload_settings, pilot_evidence_sha256=build_info.digest(report_path),
                           native_choice_sha256=plan.get("native_choice_sha256"), choices=choices))
@@ -588,8 +669,8 @@ def main(argv=None):
             sub.add_argument("--cpus", required=True, help="客户端绑定的两个 SMT 兄弟核（如 0,1）")
             sub.add_argument("--connections", help="阶段共用的三种连接数，以逗号分隔")
             sub.add_argument("--workers", default="1,2", help="候选 worker 线程数列表（默认 1,2）")
-            sub.add_argument("--seconds", type=int, default=5, help="每个短测单元时长（秒，默认 5）")
-            sub.add_argument("--warmup", type=int, default=2, help="每个短测单元预热时长（秒，默认 2）")
+            sub.add_argument("--seconds", type=int, default=1, help="每个短测单元时长（秒，默认 1）")
+            sub.add_argument("--warmup", type=int, default=1, help="每个短测单元预热时长（秒，默认 1）")
             sub.add_argument("--rounds", type=int, default=2, help="镜像调优轮数（偶数，默认 2）")
             sub.add_argument("--seed", default="0", help="轮次随机种子（默认 0）")
             sub.add_argument("--copy-batches", type=int, default=10000, help="copy_in 每段测量批数（与正式分段一致）")

@@ -6,13 +6,18 @@
 # 不中断整体采集。由 run-all.sh 在每个阶段开始时调用。
 #
 # 环境变量：
-#   CPG_HOST  数据库机地址；设置且本机有 ping 时附加延迟基线（默认不 ping）。
+#   CPG_HOST          数据库机地址；设置且本机有 ping 时附加延迟基线（默认不 ping）。
+#   CPG_CAPTURE_PING  设为 0 时跳过逐单元 20 包 ping（默认 1）。
 
 set -uo pipefail
 export PYTHONDONTWRITEBYTECODE=1
-if [[ ${1-} == -h || ${1-} == --help ]]; then
+if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
     printf '%s\n' '用法：[CPG_HOST=<数据库机地址>] bash bench-compare/capture-info.sh > machine.txt'
     exit 0
+fi
+if (($# > 0)); then
+    printf '%s\n' '用法：[CPG_HOST=<数据库机地址>] bash bench-compare/capture-info.sh > machine.txt' >&2
+    exit 2
 fi
 export LC_ALL=C
 
@@ -152,6 +157,9 @@ if ((unix_endpoint_verified)); then
 elif [[ -n ${CPG_UNIX_PATH:-} ]]; then
     note ""
     note "Unix 域套接字未通过核验，跳过网络探测"
+elif ((database_route_verified)) && [[ ${CPG_CAPTURE_PING:-1} == "0" ]]; then
+    note ""
+    note "已按 CPG_CAPTURE_PING=0 跳过逐单元 ping（往返时延由 clock_probe.py 逐单元采集）"
 elif have ping && ((database_route_verified)); then
     note ""
     note "到数据库机的内网 ping 延迟基线（20 包，间隔 0.2 秒）："

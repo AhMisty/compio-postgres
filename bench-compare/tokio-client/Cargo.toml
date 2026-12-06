@@ -7,15 +7,15 @@ publish.workspace = true
 description = "tokio-postgres 与 deadpool-postgres 对照基准客户端，不随 crate 发布"
 
 [features]
-alloc-stats = []
+alloc-stats = ["bench-common/alloc-stats"]
 
 [dependencies]
+bench-common = { workspace = true, features = ["pqc-tls", "tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"] }
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
-rustls.workspace = true
-deadpool-postgres = { version = "0.15.0", default-features = false, features = ["rt_tokio_1", "runtime"] }
-bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+deadpool-postgres = { workspace = true, features = ["rt_tokio_1", "runtime"] }
+bytes = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["sink"] }
 
 [lints]

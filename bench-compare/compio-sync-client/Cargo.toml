@@ -7,13 +7,13 @@ publish.workspace = true
 description = "compio + 同步 postgres（spawn_blocking）对照基准客户端，不随 crate 发布"
 
 [features]
-alloc-stats = []
+alloc-stats = ["bench-common/alloc-stats"]
 
 [dependencies]
+bench-common = { workspace = true, features = ["pqc-tls"] }
 compio = { workspace = true, features = ["runtime"] }
-postgres = { version = "0.19.14", default-features = false }
+postgres = { workspace = true }
 tokio-postgres-rustls.workspace = true
-rustls.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 compio = { workspace = true, features = ["io-uring"] }

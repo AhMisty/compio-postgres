@@ -4,7 +4,7 @@ mod owned;
 mod row;
 
 pub use owned::{AllocationPolicy, OwnedBatch, OwnedRows};
-pub use row::{RowCursor, RowView};
+pub use row::{RowCursor, RowRawIter, RowView};
 
 use std::{ffi::CStr, sync::Arc};
 
@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// 期望从服务端请求的结果列传输格式。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ResultFormats {
     /// 所有列统一使用同一格式（推荐 `Format::Binary`）。
     All(Format),
@@ -41,7 +41,7 @@ impl ResultFormats {
 }
 
 /// 单列拥有型元数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Column {
     /// 列名。
     pub name: Box<str>,
@@ -60,19 +60,34 @@ pub struct Column {
 }
 
 impl Column {
-    pub(crate) fn metadata_bytes(&self) -> usize {
-        size_of::<Self>().saturating_add(self.name.len())
+    #[inline]
+    pub(crate) const fn metadata_bytes(&self) -> usize {
+        let name: &str = &self.name;
+        size_of::<Self>().saturating_add(name.len())
     }
 }
 
-/// 解码热路径紧凑列类型规格（8 字节/列，每条缓存行容纳 8 列，消除遍历 40 字节 `Column` 的跨行抖动）。
+/// 解码热路径紧凑列类型规格（8 字节/列，每条缓存行容纳 8 列）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WireColumnSpec {
     pub(crate) oid: Oid,
     pub(crate) format: Format,
 }
 
-const INLINE_WIRE_SPECS: usize = 8;
+const INLINE_WIRE_SPECS: usize = 16;
+
+#[inline(always)]
+fn make_name_tag(name: &str) -> u32 {
+    let b = name.as_bytes();
+    let len_tag = u8::try_from(b.len().min(255)).unwrap_or(255);
+    let (b0, b1, b2) = match b {
+        [x0, x1, x2, ..] => (*x0, *x1, *x2),
+        [x0, x1] => (*x0, *x1, 0),
+        [x0] => (*x0, 0, 0),
+        [] => (0, 0, 0),
+    };
+    u32::from_ne_bytes([len_tag, b0, b1, b2])
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum WireSpecs {
@@ -85,6 +100,28 @@ enum WireSpecs {
 
 impl WireSpecs {
     #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(boxed) => boxed.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> Option<WireColumnSpec> {
+        match self {
+            Self::Inline { len, specs } => {
+                if index < usize::from(*len) {
+                    specs.get(index).copied()
+                } else {
+                    None
+                }
+            }
+            Self::Heap(boxed) => boxed.get(index).copied(),
+        }
+    }
+
+    #[inline(always)]
     fn as_slice(&self) -> &[WireColumnSpec] {
         match self {
             Self::Inline { len, specs } => specs.get(..usize::from(*len)).unwrap_or_default(),
@@ -95,8 +132,10 @@ impl WireSpecs {
 
 #[derive(Debug, PartialEq, Eq)]
 struct RowLayoutInner {
-    /// 置于结构体首偏移处，8 列以内直接内联在 `Arc` 载荷内消除第三次指针追逐与一次堆分配。
+    /// 置于结构体首偏移处，16 列以内直接内联于 `Arc` 载荷中。
     wire_specs: WireSpecs,
+    /// 前 16 列的 4 字节紧凑名称指纹 `(len_u8, b0, b1, b2)`（单条缓存行），加速 `column_index` 过滤。
+    name_tags: [u32; INLINE_WIRE_SPECS],
     columns: Box<[Column]>,
     metadata_bytes: usize,
 }
@@ -121,6 +160,13 @@ impl PartialEq for RowLayout {
 }
 
 impl Eq for RowLayout {}
+
+impl std::hash::Hash for RowLayout {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.columns().hash(state);
+    }
+}
 
 impl RowLayout {
     /// 指针级快速比较两个布局是否共享同一底层列元数据切片。
@@ -149,6 +195,10 @@ impl RowLayout {
         let metadata_bytes = columns
             .iter()
             .fold(0_usize, |acc, c| acc.saturating_add(c.metadata_bytes()));
+        let mut name_tags = [0_u32; INLINE_WIRE_SPECS];
+        for (dst, col) in name_tags.iter_mut().zip(columns.iter()) {
+            *dst = make_name_tag(&col.name);
+        }
         let wire_specs = if columns.len() <= INLINE_WIRE_SPECS {
             let mut specs = [WireColumnSpec {
                 oid: Oid(0),
@@ -178,13 +228,14 @@ impl RowLayout {
         Self {
             inner: Some(Arc::new(RowLayoutInner {
                 wire_specs,
+                name_tags,
                 columns: columns.into_boxed_slice(),
                 metadata_bytes,
             })),
         }
     }
 
-    /// 直接从原始 `RowDescription` 帧载荷单遍校验并构造列布局，免去先整帧扫描再迭代二次扫 NUL 与 UTF-8。
+    /// 直接从原始 `RowDescription` 帧载荷单遍校验并构造列布局。
     pub(crate) fn from_wire_payload(
         payload: &[u8],
         format_override: Option<&ResultFormats>,
@@ -241,6 +292,7 @@ impl RowLayout {
             oid: Oid(0),
             format: Format::Text,
         }; INLINE_WIRE_SPECS];
+        let mut name_tags = [0_u32; INLINE_WIRE_SPECS];
         let mut heap_specs = Vec::new();
         if count > INLINE_WIRE_SPECS {
             heap_specs.try_reserve_exact(count)?;
@@ -269,6 +321,9 @@ impl RowLayout {
                     )));
                 }
             };
+            if let Some(tag_slot) = name_tags.get_mut(idx) {
+                *tag_slot = make_name_tag(name);
+            }
             let col_name = crate::error::try_clone_str(name)?.into_boxed_str();
             let type_oid = Oid(u32::from_be_bytes([meta[6], meta[7], meta[8], meta[9]]));
             let format = match format_override {
@@ -315,10 +370,17 @@ impl RowLayout {
         Ok(Self {
             inner: Some(Arc::new(RowLayoutInner {
                 wire_specs,
+                name_tags,
                 columns: columns.into_boxed_slice(),
                 metadata_bytes,
             })),
         })
+    }
+
+    /// 按下标直取热路径 8 字节紧凑列类型规格。
+    #[inline(always)]
+    pub(crate) fn wire_spec(&self, index: usize) -> Option<WireColumnSpec> {
+        self.inner.as_deref()?.wire_specs.get(index)
     }
 
     /// 借用热路径 8 字节/列紧凑类型规格切片。
@@ -331,15 +393,17 @@ impl RowLayout {
 
     /// 列数。
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.wire_specs().len()
+        self.inner
+            .as_deref()
+            .map_or(0, |inner| inner.wire_specs.len())
     }
 
     /// 是否零列。
     #[must_use]
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.inner.is_none()
     }
 
@@ -361,9 +425,23 @@ impl RowLayout {
     #[must_use]
     #[inline]
     pub fn column_index(&self, name: &str) -> Option<usize> {
-        self.columns()
-            .iter()
-            .position(|col| col.name.as_ref() == name)
+        let inner = self.inner.as_deref()?;
+        let cols = &inner.columns;
+        if cols.len() <= INLINE_WIRE_SPECS {
+            let target = make_name_tag(name);
+            let tags = inner.name_tags.get(..cols.len()).unwrap_or_default();
+            if name.len() <= 3 {
+                return tags.iter().position(|&tag| tag == target);
+            }
+            for (idx, &tag) in tags.iter().enumerate() {
+                if tag == target && cols.get(idx).is_some_and(|col| col.name.as_ref() == name) {
+                    return Some(idx);
+                }
+            }
+            None
+        } else {
+            cols.iter().position(|col| col.name.as_ref() == name)
+        }
     }
 
     /// 返回本布局估算占用的元数据字节数。
@@ -373,5 +451,21 @@ impl RowLayout {
         self.inner
             .as_deref()
             .map_or(0, |inner| inner.metadata_bytes)
+    }
+
+    /// 按列序迭代全部列元数据。
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, Column> {
+        self.columns().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a RowLayout {
+    type Item = &'a Column;
+    type IntoIter = std::slice::Iter<'a, Column>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }

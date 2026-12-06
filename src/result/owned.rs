@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// 拥有型批次存储的容量增长策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AllocationPolicy {
     /// 按需在 `max_bytes` 上限内倍增扩容（首次最小预留 256 字节，避免小阶梯抖动）。
     Grow,
@@ -62,6 +62,7 @@ impl OwnedBatch<Global> {
 
 impl<A: Allocator + Clone> OwnedBatch<A> {
     /// 使用自定义分配器构造有界结果批（零 `unsafe` 接入 worker 本地 bump/slab arena）。
+    #[must_use]
     pub fn new_in(max_bytes: usize, policy: AllocationPolicy, alloc: A) -> Self {
         Self {
             layout: RowLayout::empty(),
@@ -95,26 +96,19 @@ impl<A: Allocator + Clone> OwnedBatch<A> {
         data.try_reserve_exact(initial_data_bytes)?;
         let mut row_ends = Vec::new_in(alloc);
         row_ends.try_reserve_exact(initial_rows)?;
-        let actual_meta = row_ends
-            .capacity()
-            .checked_mul(size_of::<usize>())
-            .ok_or_else(|| Error::Limit("owned batch row capacity overflow"))?;
-        let actual_total = data
-            .capacity()
-            .checked_add(actual_meta)
-            .ok_or_else(|| Error::Limit("owned batch initial capacity overflow"))?;
-        if actual_total > max_bytes {
-            return Err(Error::Limit(
-                "owned batch allocator retained excess capacity",
-            ));
-        }
-        Ok(Self {
+        let batch = Self {
             layout: RowLayout::empty(),
             policy,
             max_bytes,
             data,
             row_ends,
-        })
+        };
+        if batch.checked_reserved_bytes().is_none_or(|b| b > max_bytes) {
+            return Err(Error::Limit(
+                "owned batch allocator retained excess capacity",
+            ));
+        }
+        Ok(batch)
     }
 }
 
@@ -132,6 +126,33 @@ impl<A: Allocator> OwnedBatch<A> {
     pub(crate) fn clear_rows_only(&mut self) {
         self.data.clear();
         self.row_ends.clear();
+    }
+
+    #[inline]
+    pub(crate) fn reconfigure_for_reuse(&mut self, max_bytes: usize) -> Result<(), Error> {
+        self.clear_rows_only();
+        if self.checked_reserved_bytes().is_none_or(|b| b > max_bytes) {
+            match self.policy {
+                AllocationPolicy::Fixed => {
+                    self.clear_layout();
+                    return Err(Error::Limit(
+                        "owned batch reserved capacity exceeds max_bytes",
+                    ));
+                }
+                AllocationPolicy::Grow => {
+                    self.data.shrink_to_fit();
+                    self.row_ends.shrink_to_fit();
+                    if self.checked_reserved_bytes().is_none_or(|b| b > max_bytes) {
+                        self.clear_layout();
+                        return Err(Error::Limit(
+                            "owned batch allocator retained excess capacity",
+                        ));
+                    }
+                }
+            }
+        }
+        self.max_bytes = max_bytes;
+        Ok(())
     }
 
     /// 将布局复位为空布局（用于发包前置校验失败时保持与 `clear_for_reuse` 一致的空批语义）。
@@ -164,31 +185,36 @@ impl<A: Allocator> OwnedBatch<A> {
         self.layout = layout;
     }
 
-    /// 设置当前批次的结果列布局。
-    #[inline]
-    pub(crate) fn set_layout(&mut self, layout: RowLayout) {
-        self.layout = layout;
-    }
-
     /// 返回当前批次的列布局。
+    #[must_use]
     #[inline]
     pub fn layout(&self) -> &RowLayout {
         &self.layout
     }
 
+    /// 返回底层分配器引用。
+    #[must_use]
+    #[inline]
+    pub fn allocator(&self) -> &A {
+        self.data.allocator()
+    }
+
     /// 已保存的行数。
+    #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
         self.row_ends.len()
     }
 
     /// 是否不含任何行。
+    #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.row_ends.is_empty()
     }
 
     /// 当前已用字节数（载荷字节 + 行索引槽位字节）。
+    #[must_use]
     #[inline]
     pub fn used_bytes(&self) -> usize {
         self.data
@@ -196,21 +222,88 @@ impl<A: Allocator> OwnedBatch<A> {
             .saturating_add(self.row_ends.len().saturating_mul(size_of::<usize>()))
     }
 
+    /// 计算当前底层已预留总字节数（载荷容量 + 行索引槽位容量），算术溢出时返回 `None`。
+    #[inline]
+    fn checked_reserved_bytes(&self) -> Option<usize> {
+        self.row_ends
+            .capacity()
+            .checked_mul(size_of::<usize>())
+            .and_then(|rows_bytes| self.data.capacity().checked_add(rows_bytes))
+    }
+
     /// 行载荷与行索引缓冲的总容量预算。分配器的对齐、元数据及扩缩容期间的临时内存另计。
+    #[must_use]
     #[inline]
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }
 
     /// 当前分配策略。
+    #[must_use]
     #[inline]
     pub fn policy(&self) -> AllocationPolicy {
         self.policy
     }
 
-    /// 追加一条已经过线协议校验且列数与当前 `layout` 一致的 `DataRow` 字段区（不含 2 字节列头，读取零二次扫描）。
+    /// 在首次写入空增长型批次前按已知行缓冲规模一步到位预留容量，消除几何倍增重分配；
+    /// 超预算或自定义分配器过度保留时静默回退至按需扩容，绝不改变错误语义。
     #[inline]
+    pub(crate) fn hint_initial_grow(&mut self, rows: usize, data_bytes: usize) {
+        if self.policy != AllocationPolicy::Grow
+            || self.data.capacity() != 0
+            || self.row_ends.capacity() != 0
+            || rows == 0
+        {
+            return;
+        }
+        let Some(rows_bytes) = rows.checked_mul(size_of::<usize>()) else {
+            return;
+        };
+        let Some(total) = data_bytes.checked_add(rows_bytes) else {
+            return;
+        };
+        if total > self.max_bytes {
+            return;
+        }
+        if self.data.try_reserve_exact(data_bytes).is_err() {
+            return;
+        }
+        if self.row_ends.try_reserve_exact(rows).is_err() {
+            self.data.shrink_to_fit();
+            return;
+        }
+        if self
+            .checked_reserved_bytes()
+            .is_none_or(|b| b > self.max_bytes)
+        {
+            self.data.shrink_to_fit();
+            self.row_ends.shrink_to_fit();
+        }
+    }
+
+    /// 追加一条已经过线协议校验且列数与当前 `layout` 一致的 `DataRow` 字段区（不含 2 字节列头，读取零二次扫描）。
+    ///
+    /// 依托底层预留容量不变量 `data.capacity() + row_ends.capacity() * size_of::<usize>() <= max_bytes`，
+    /// 稳态快路径仅需两次无溢出容量比较即可直写，将算术校验与扩容逻辑彻底下沉至冷分支。
+    #[inline(always)]
     pub(crate) fn push_validated_fields(&mut self, fields: &[u8]) -> Result<(), Error> {
+        if fields.len() <= self.data.capacity().saturating_sub(self.data.len())
+            && self.row_ends.len() < self.row_ends.capacity()
+        {
+            self.data.extend_from_slice(fields);
+            self.row_ends.push(self.data.len());
+
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::owned_copy(fields.len());
+
+            return Ok(());
+        }
+        self.push_validated_fields_slow(fields)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_validated_fields_slow(&mut self, fields: &[u8]) -> Result<(), Error> {
         let next_rows_bytes = self
             .row_ends
             .len()
@@ -291,12 +384,10 @@ impl<A: Allocator> OwnedBatch<A> {
         };
         self.row_ends
             .try_reserve_exact(target.saturating_sub(self.row_ends.len()))?;
-        let actual_reserved = self
-            .row_ends
-            .capacity()
-            .checked_mul(slot_sz)
-            .and_then(|rows_bytes| self.data.capacity().checked_add(rows_bytes));
-        if actual_reserved.is_none_or(|total| total > self.max_bytes) {
+        if self
+            .checked_reserved_bytes()
+            .is_none_or(|total| total > self.max_bytes)
+        {
             // 自定义分配器过度保留时立即缩回实际已用长度，防止后续写入继续复用超预算容量。
             self.row_ends.shrink_to_fit();
             return Err(Error::Limit(
@@ -356,12 +447,10 @@ impl<A: Allocator> OwnedBatch<A> {
         };
         self.data
             .try_reserve_exact(target.saturating_sub(self.data.len()))?;
-        let actual_reserved = self
-            .row_ends
-            .capacity()
-            .checked_mul(slot_sz)
-            .and_then(|rows_bytes| self.data.capacity().checked_add(rows_bytes));
-        if actual_reserved.is_none_or(|total| total > self.max_bytes) {
+        if self
+            .checked_reserved_bytes()
+            .is_none_or(|total| total > self.max_bytes)
+        {
             // 自定义分配器过度保留时立即缩回实际已用长度，防止后续写入继续复用超预算容量。
             self.data.shrink_to_fit();
             return Err(Error::Limit(
@@ -378,6 +467,7 @@ impl<A: Allocator> OwnedBatch<A> {
     }
 
     /// 按下标获取只读 [`RowView`]（零二次线协议扫描）。
+    #[must_use]
     #[inline]
     pub fn get(&self, index: usize) -> Option<RowView<'_>> {
         let &end = self.row_ends.get(index)?;
@@ -391,6 +481,7 @@ impl<A: Allocator> OwnedBatch<A> {
     }
 
     /// 不可失败地按行序迭代所有已存储的 [`RowView`]。
+    #[must_use]
     #[inline]
     pub fn rows(&self) -> OwnedRows<'_> {
         OwnedRows {
@@ -399,6 +490,16 @@ impl<A: Allocator> OwnedBatch<A> {
             ends: &self.row_ends,
             prev_end: 0,
         }
+    }
+}
+
+impl<'a, A: Allocator> IntoIterator for &'a OwnedBatch<A> {
+    type Item = RowView<'a>;
+    type IntoIter = OwnedRows<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows()
     }
 }
 
@@ -434,7 +535,7 @@ impl<'a> Iterator for OwnedRows<'a> {
     }
 
     #[inline]
-    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    fn fold<B, F>(self, mut accum: B, mut f: F) -> B
     where
         Self: Sized,
         F: FnMut(B, Self::Item) -> B,
@@ -450,9 +551,6 @@ impl<'a> Iterator for OwnedRows<'a> {
             prev_end = end;
             accum = f(accum, RowView::from_validated_fields(self.layout, fields));
         }
-        self.ends = &[];
-        self.data = &[];
-        self.prev_end = prev_end;
         accum
     }
 
@@ -475,6 +573,58 @@ impl<'a> Iterator for OwnedRows<'a> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.ends.len(), Some(self.ends.len()))
+    }
+}
+
+impl DoubleEndedIterator for OwnedRows<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (_, rest) = self.ends.split_last()?;
+        let row_start = rest.last().copied().unwrap_or(self.prev_end);
+        let rel_start = row_start.saturating_sub(self.prev_end);
+        let (before, fields) = self.data.split_at_checked(rel_start)?;
+        self.ends = rest;
+        self.data = before;
+        Some(RowView::from_validated_fields(self.layout, fields))
+    }
+
+    #[inline]
+    fn rfold<B, F>(self, mut accum: B, mut f: F) -> B
+    where
+        Self: Sized,
+        F: FnMut(B, Self::Item) -> B,
+    {
+        let mut rest_ends = self.ends;
+        let mut data = self.data;
+        while let Some((_, before_ends)) = rest_ends.split_last() {
+            let row_start = before_ends.last().copied().unwrap_or(self.prev_end);
+            let rel_start = row_start.saturating_sub(self.prev_end);
+            let Some((before_data, fields)) = data.split_at_checked(rel_start) else {
+                break;
+            };
+            rest_ends = before_ends;
+            data = before_data;
+            accum = f(accum, RowView::from_validated_fields(self.layout, fields));
+        }
+        accum
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let keep_len = match self.ends.len().checked_sub(n) {
+            Some(keep) if keep > 0 => keep,
+            _ => {
+                self.ends = &[];
+                self.data = &[];
+                return None;
+            }
+        };
+        let kept = self.ends.get(..keep_len)?;
+        let end = *kept.last()?;
+        let rel_end = end.saturating_sub(self.prev_end);
+        self.data = self.data.get(..rel_end)?;
+        self.ends = kept;
+        self.next_back()
     }
 }
 
@@ -555,7 +705,7 @@ mod tests {
             format: Format::Binary,
         }]);
         let mut batch = OwnedBatch::new(4096, AllocationPolicy::Grow);
-        batch.set_layout(layout);
+        batch.layout = layout;
         batch
             .push_validated_fields(&[0, 0, 0, 4, 0, 0, 0, 10])
             .unwrap();
@@ -598,6 +748,27 @@ mod tests {
         });
         assert_eq!(rest_folded, vec![None, Some(42)]);
 
+        let rfolded: Vec<Option<i32>> = batch.rows().rfold(Vec::new(), |mut acc, r| {
+            acc.push(r.get::<Option<i32>>(0).unwrap());
+            acc
+        });
+        assert_eq!(rfolded, vec![Some(42), None, Some(10)]);
+
+        let mut partial_rev = batch.rows();
+        assert_eq!(partial_rev.next(), batch.get(0));
+        let rest_rfolded: Vec<Option<i32>> = partial_rev.rfold(Vec::new(), |mut acc, r| {
+            acc.push(r.get::<Option<i32>>(0).unwrap());
+            acc
+        });
+        assert_eq!(rest_rfolded, vec![Some(42), None]);
+
+        let mut cursor = row.cursor();
+        assert!(!cursor.is_empty());
+        assert_eq!(cursor.decode_next::<i32>().unwrap(), 10);
+        assert!(cursor.is_empty());
+        assert_eq!(row.into_iter().count(), 1);
+        assert_eq!(IntoIterator::into_iter(&row).count(), 1);
+
         batch.clear_rows_only();
         batch
             .push_validated_fields(&[0, 0, 0, 4, 0, 0, 0, 99])
@@ -638,5 +809,63 @@ mod tests {
             cap_changes <= 24,
             "接近 max_bytes 时发生过多容量抖动：{cap_changes}"
         );
+    }
+
+    #[test]
+    fn reconfigure_for_reuse_and_checked_reserved_bytes_enforce_bounds() {
+        assert!(matches!(
+            OwnedBatch::with_capacity(usize::MAX, 0, usize::MAX, AllocationPolicy::Fixed),
+            Err(Error::Limit("owned batch row capacity overflow"))
+        ));
+        assert!(matches!(
+            OwnedBatch::with_capacity(usize::MAX, usize::MAX, 1, AllocationPolicy::Fixed),
+            Err(Error::Limit("owned batch initial capacity overflow"))
+        ));
+
+        let non_empty_layout = RowLayout::from_columns(vec![Column {
+            name: "id".into(),
+            table_oid: 0,
+            column_attr: 0,
+            type_oid: Oid::INT4,
+            type_size: 4,
+            type_modifier: -1,
+            format: Format::Binary,
+        }]);
+        let mut grow_batch =
+            OwnedBatch::with_capacity(512, 256, 8, AllocationPolicy::Grow).unwrap();
+        grow_batch.layout = non_empty_layout.clone();
+        grow_batch
+            .push_validated_fields(&[0, 0, 0, 4, 0, 0, 0, 1])
+            .unwrap();
+        assert!(grow_batch.checked_reserved_bytes().unwrap() >= 256 + size_of::<[usize; 8]>());
+        grow_batch.reconfigure_for_reuse(32).unwrap();
+        assert!(grow_batch.is_empty());
+        assert!(!grow_batch.layout().is_empty());
+        assert!(grow_batch.layout().ptr_eq(&non_empty_layout));
+        assert_eq!(grow_batch.max_bytes(), 32);
+        assert!(grow_batch.checked_reserved_bytes().unwrap() <= 32);
+        assert_eq!(
+            grow_batch.checked_reserved_bytes(),
+            Some(grow_batch.data.capacity() + grow_batch.row_ends.capacity() * size_of::<usize>())
+        );
+
+        let mut fixed_batch =
+            OwnedBatch::with_capacity(128, 32, 4, AllocationPolicy::Fixed).unwrap();
+        fixed_batch.layout = non_empty_layout;
+        fixed_batch
+            .push_validated_fields(&[0, 0, 0, 4, 0, 0, 0, 7])
+            .unwrap();
+        assert!(!fixed_batch.layout().is_empty());
+        assert!(matches!(
+            fixed_batch.reconfigure_for_reuse(16),
+            Err(Error::Limit(
+                "owned batch reserved capacity exceeds max_bytes"
+            ))
+        ));
+        assert!(fixed_batch.is_empty());
+        assert!(fixed_batch.layout().is_empty());
+        assert_eq!(fixed_batch.max_bytes(), 128);
+        fixed_batch.reconfigure_for_reuse(96).unwrap();
+        assert_eq!(fixed_batch.max_bytes(), 96);
     }
 }

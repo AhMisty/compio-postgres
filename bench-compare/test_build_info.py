@@ -31,23 +31,23 @@ class BuildInfoTests(unittest.TestCase):
         pkg = self.cwd / "bench" / ".cargo"
         for directory in (cfg, inherited, pkg):
             directory.mkdir(parents=True)
-        (self.home / "config.toml").write_text('[build]\nrustflags=["--cfg=global"]\n')
-        (inherited / "config").write_text('[profile.release]\nlto="thin"\n')
-        (inherited / "config.toml").write_text('[profile.release]\nlto="off"\n')
-        (cfg / "config.toml").write_text('include=["included.toml",{path="optional.toml", optional=true}]\n')
-        (cfg / "included.toml").write_text('include=["target.toml"]\n[env]\nCPG_RECEIPT_PROBE="test"\n')
+        (self.home / "config.toml").write_text('[build]\nrustflags=["--cfg=global"]\n', encoding="utf-8")
+        (inherited / "config").write_text('[profile.release]\nlto="thin"\n', encoding="utf-8")
+        (inherited / "config.toml").write_text('[profile.release]\nlto="off"\n', encoding="utf-8")
+        (cfg / "config.toml").write_text('include=["included.toml",{path="optional.toml", optional=true}]\n', encoding="utf-8")
+        (cfg / "included.toml").write_text('include=["target.toml"]\n[env]\nCPG_RECEIPT_PROBE="test"\n', encoding="utf-8")
         target = cfg / "target.toml"
-        target.write_text('[target.\'cfg(unix)\']\nrustflags=["--cfg=target_one"]\n')
+        target.write_text('[target.\'cfg(unix)\']\nrustflags=["--cfg=target_one"]\n', encoding="utf-8")
         env = {"CPG_RECEIPT_PROBE": "environment"}
         selected = lambda: build_info.digest_values(build_info.cargo_settings(self.cwd, env, self.home))
         before = selected()
-        (inherited / "config.toml").write_text('[profile.release]\nlto="fat"\n')
-        (pkg / "config.toml").write_text('[profile.release]\ncodegen-units=9\n')
+        (inherited / "config.toml").write_text('[profile.release]\nlto="fat"\n', encoding="utf-8")
+        (pkg / "config.toml").write_text('[profile.release]\ncodegen-units=9\n', encoding="utf-8")
         self.assertEqual(selected(), before)
         for mutate in (
-            lambda: target.write_text('[target.\'cfg(unix)\']\nrustflags=["--cfg=target_two"]\n'),
-            lambda: (inherited / "config").write_text('[profile.release]\nlto="fat"\n'),
-            lambda: (cfg / "optional.toml").write_text('[profile.release.build-override]\nopt-level=1\n'),
+            lambda: target.write_text('[target.\'cfg(unix)\']\nrustflags=["--cfg=target_two"]\n', encoding="utf-8"),
+            lambda: (inherited / "config").write_text('[profile.release]\nlto="fat"\n', encoding="utf-8"),
+            lambda: (cfg / "optional.toml").write_text('[profile.release.build-override]\nopt-level=1\n', encoding="utf-8"),
             lambda: env.update(CPG_RECEIPT_PROBE="changed"),
             lambda: env.update(CARGO_BUILD_RUSTFLAGS="-Copt-level=2"),
         ):
@@ -61,21 +61,23 @@ class BuildInfoTests(unittest.TestCase):
         config_dir.mkdir()
         crate = self.cwd / "bench" / "adapter"
         (crate / "src").mkdir(parents=True)
-        (crate / "Cargo.toml").write_text('[package]\nname="receipt-probe"\nversion="0.0.0"\nedition="2024"\n')
+        (crate / "Cargo.toml").write_text('[package]\nname="receipt-probe"\nversion="0.0.0"\nedition="2024"\n', encoding="utf-8")
         (crate / "src/main.rs").write_text(
-            'fn main() { println!("{} {}", env!("CPG_RECEIPT_PROBE"), cfg!(debug_assertions)); }\n'
+            'fn main() { println!("{} {}", env!("CPG_RECEIPT_PROBE"), cfg!(debug_assertions)); }\n',
+            encoding="utf-8",
         )
         env = dict(os.environ, CARGO_HOME=str(self.home), CARGO_TARGET_DIR=str(self.root / "artifacts"),
                    CARGO_NET_OFFLINE="true")
         for key in ("CPG_RECEIPT_PROBE", "CARGO_BUILD_TARGET", "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS"):
             env.pop(key, None)
-        compiler = subprocess.check_output(["rustc", "-vV"], cwd=self.cwd, env=env, text=True)
+        compiler = subprocess.check_output(["rustc", "-vV"], cwd=self.cwd, env=env, text=True, encoding="utf-8")
         host = next(line.split(": ", 1)[1] for line in compiler.splitlines() if line.startswith("host: "))
-        (config_dir / "config.toml").write_text(f'include=["settings.toml"]\n[build]\ntarget="{host}"\n')
+        (config_dir / "config.toml").write_text(f'include=["settings.toml"]\n[build]\ntarget="{host}"\n', encoding="utf-8")
         previous = None
         for label, assertions in (("initial", "false"), ("changed", "true")):
             (config_dir / "settings.toml").write_text(
-                f'[env]\nCPG_RECEIPT_PROBE="{label}"\n[profile.release]\ndebug-assertions={assertions}\n'
+                f'[env]\nCPG_RECEIPT_PROBE="{label}"\n[profile.release]\ndebug-assertions={assertions}\n',
+                encoding="utf-8",
             )
             digest = build_info.digest_values(build_info.cargo_settings(self.cwd, env, self.home))
             self.assertNotEqual(previous, digest)
@@ -83,15 +85,15 @@ class BuildInfoTests(unittest.TestCase):
             completed = subprocess.run(
                 ["cargo", "build", "--offline", "--release", "--bin", "receipt-probe",
                  "--manifest-path", str(crate / "Cargo.toml"), "--message-format=json-render-diagnostics"],
-                cwd=self.cwd, env=env, capture_output=True, text=True, check=True,
+                cwd=self.cwd, env=env, capture_output=True, text=True, encoding="utf-8", check=True,
             )
             binary = Path(build_info.cargo_executable(completed.stdout.splitlines(), "receipt-probe"))
             self.assertIn(host, binary.parts)
-            self.assertEqual(subprocess.check_output([binary], text=True).strip(), f"{label} {assertions}")
+            self.assertEqual(subprocess.check_output([binary], text=True, encoding="utf-8").strip(), f"{label} {assertions}")
 
     @unittest.skipUnless(shutil.which("go"), "需要 Go 工具链")
     def test_go_environment_file_is_observed_with_process_overrides(self):
-        (self.cwd / "go.mod").write_text("module fixture.invalid/receipt\n\ngo 1.23\n")
+        (self.cwd / "go.mod").write_text("module fixture.invalid/receipt\n\ngo 1.23\n", encoding="utf-8")
         with patch.dict(os.environ, {"GOENV": str(self.root / "goenv"), "GOWORK": "off",
                                      "GOTOOLCHAIN": "local"}):
             os.environ.pop("GOFLAGS", None)
@@ -106,7 +108,7 @@ class BuildInfoTests(unittest.TestCase):
 
     def test_stamp_compares_inputs_from_both_sides_of_build(self):
         for name in build_info.BINARIES:
-            (self.cwd / f"compare-{name}").write_text(f"test-only:{name}")
+            (self.cwd / f"compare-{name}").write_text(f"test-only:{name}", encoding="utf-8")
         inputs = dict(source_sha256="1" * 64, flags_sha256="2" * 64, rustc="test-rustc",
                       cargo="test-cargo", go="test-go", libpq="test-libpq")
         with patch.object(build_info, "build_inputs", return_value=inputs):
@@ -127,15 +129,15 @@ class BuildInfoTests(unittest.TestCase):
         bench = self.cwd / "bench-compare"
         go_dir = bench / "go-pgx-client"
         go_dir.mkdir(parents=True)
-        rust_version, go_version = "1.100.0", "1.27.4"
-        (go_dir / "go.mod").write_text(f"module local.test/probe\n\ngo {go_version}\n")
-        (self.cwd / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel="{rust_version}"\n')
+        rust_version, go_version = "1.100.1", "1.27.4"
+        (go_dir / "go.mod").write_text(f"module local.test/probe\n\ngo {go_version}\n", encoding="utf-8")
+        (self.cwd / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel="{rust_version}"\n', encoding="utf-8")
         (self.cwd / ".cargo").mkdir()
         config = self.cwd / ".cargo" / "config.toml"
         output = self.cwd / "bin"
         output.mkdir()
         for name in build_info.BINARIES:
-            (output / f"compare-{name}").write_text("fixture")
+            (output / f"compare-{name}").write_text("fixture", encoding="utf-8")
         # 工具版本固定，本项只改构建目录中由 Cargo 实际查找的 release 配置。
         def version(command, *arguments):
             return {"rustc": f"release: {rust_version}", "go": f"go{go_version}", "cargo": f"cargo {rust_version}",
@@ -146,18 +148,18 @@ class BuildInfoTests(unittest.TestCase):
               patch.object(build_info, "go_settings", return_value={"GOVERSION": f"go{go_version}"}),
               patch.object(build_info, "source_id", return_value="1" * 64),
               patch.dict(os.environ, {"CARGO_HOME": str(self.home), "RUSTC": "rustc"})):
-            config.write_text('[profile.release]\ncodegen-units=1\n')
+            config.write_text('[profile.release]\ncodegen-units=1\n', encoding="utf-8")
             result = io.StringIO()
             with contextlib.redirect_stdout(result):
                 build_info.main(["snapshot"])
             stamp = ["stamp", str(output), "native", result.getvalue().strip()]
-            config.write_text('[profile.release]\ncodegen-units=4\n')
+            config.write_text('[profile.release]\ncodegen-units=4\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "构建期间"):
                 build_info.main(stamp)
             self.assertFalse((output / "build-info.json").exists())
-            config.write_text('[profile.release]\ncodegen-units=1\n')
+            config.write_text('[profile.release]\ncodegen-units=1\n', encoding="utf-8")
             build_info.main(stamp)
-            receipt = json.loads((output / "build-info.json").read_text())
+            receipt = json.loads((output / "build-info.json").read_text(encoding="utf-8"))
             self.assertNotIn("codegen-units", str(receipt))
             self.assertEqual(receipt["flags_sha256"], build_info.build_inputs()["flags_sha256"])
 
@@ -167,6 +169,34 @@ class BuildInfoTests(unittest.TestCase):
                                "executable": executable})
         with self.assertRaises(ValueError):
             build_info.cargo_executable([artifact("/a/probe"), artifact("/b/probe")], "probe")
+
+    def test_fingerprints_normalize_crlf_on_text_inputs_only(self):
+        files = [
+            self.cwd / "Cargo.toml",
+            self.cwd / "Cargo.lock",
+            self.cwd / "src/lib.rs",
+            self.cwd / "bench-compare/go-pgx-client/go.mod",
+            self.cwd / "bench-compare/go-pgx-client/main.go",
+            self.cwd / "bench-compare/go-pgx-client/write.sql",
+            self.cwd / "bench-compare/run-all.sh",
+            self.cwd / "bench-compare/build_info.py",
+            self.cwd / "bench-compare/README.md",
+        ]
+        for item in files:
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_bytes(f"line1:{item.name}\nline2\n".encode("utf-8"))
+        with patch.object(build_info, "ROOT", self.cwd):
+            lf_fp = build_info.fingerprint(files)
+            for item in files:
+                item.write_bytes(item.read_bytes().replace(b"\n", b"\r\n"))
+            crlf_fp = build_info.fingerprint(files)
+        self.assertEqual(lf_fp, crlf_fp)
+
+        binary = self.cwd / "compare-compio"
+        binary.write_bytes(b"\x7fELF\r\npayload\n")
+        raw_digest = build_info.digest(binary)
+        binary.write_bytes(b"\x7fELF\npayload\n")
+        self.assertNotEqual(raw_digest, build_info.digest(binary))
 
     @unittest.skipUnless(os.environ.get("BASH") or (os.name == "posix" and shutil.which("bash")), "需要构建入口使用的 Bash")
     def test_build_script_isolates_archives_with_equal_timestamps(self):
@@ -199,7 +229,7 @@ class BuildInfoTests(unittest.TestCase):
             completed = subprocess.run([os.environ.get("BASH", "bash"), (bench / "build.sh").as_posix()],
                                        cwd=self.cwd, env=env, capture_output=True)
             self.assertEqual(completed.returncode, 83)
-            self.assertEqual((self.cwd / "cache-paths").read_text().splitlines(), [f"cache root/{source}"] * 2)
+            self.assertEqual((self.cwd / "cache-paths").read_text(encoding="utf-8").splitlines(), [f"cache root/{source}"] * 2)
             sources.append(source)
         self.assertNotEqual(sources[0], sources[1])
         self.assertEqual(sources[0], sources[2])

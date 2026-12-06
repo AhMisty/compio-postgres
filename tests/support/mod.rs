@@ -164,7 +164,7 @@ impl MockPeer {
 
     /// 使用自定义协议限额与 TCP 选项构造配置。
     pub(crate) fn config_with(&self, wire: WireLimits, tcp: TcpOptions) -> TcpConfig {
-        TcpConfig::plaintext(
+        TcpConfig::new(
             self.endpoint,
             "test_user",
             "test_db",
@@ -490,7 +490,7 @@ pub(crate) mod live {
     }
 
     pub(crate) fn tcp_config() -> TcpConfig {
-        TcpConfig::plaintext(
+        TcpConfig::new(
             endpoint(),
             required("CPG_USER"),
             required("CPG_DATABASE"),
@@ -507,7 +507,7 @@ pub(crate) mod live {
             required("CPG_USER"),
             required("CPG_DATABASE"),
             scram_auth(),
-            SendPolicy::BeforeBufferedRead,
+            compio_postgres::UnixOptions::low_latency(),
             ConnectionOptions::internet_service(),
         )
     }

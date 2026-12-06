@@ -11,7 +11,7 @@ import summarize
 
 
 def write(path, header, rows):
-    with path.open("w", newline="") as dest:
+    with path.open("w", encoding="utf-8", newline="") as dest:
         writer = csv.writer(dest)
         writer.writerow(header)
         writer.writerows(rows)
@@ -38,7 +38,7 @@ class PairedReportTests(unittest.TestCase):
         path = self.root / "syscalls.csv"
         write(path, report.PERF_FIELDS, samples)
         if broken_tail:
-            with path.open("a") as file:
+            with path.open("a", encoding="utf-8", newline="") as file:
                 file.write("123,")
         meta = metadata("client", {"syscalls": {"status": status}})
         probe = report.Probe(self.root, meta, "syscalls")
@@ -156,11 +156,13 @@ class PairedReportTests(unittest.TestCase):
         (run / "run-copy_in.txt").write_text(
             "PHASE=copy_in\nworkload=copy_in\nCONFIGS=compio:1\nCONNECTIONS=1\nWORKERS=1\nROUNDS=1\n"
             "MIN_SAMPLES=100000000\nSECONDS=1\nMAX_SECONDS=150\nCOPY_IN_ROWS=1\nCOPY_OUT_ROWS=1\n"
-            f"CLIENT_PROBE_SCOPE_SHA256={'c'*64}\nDB_OBSERVATION_TARGET={'a'*64}\n")
+            f"CLIENT_PROBE_SCOPE_SHA256={'c'*64}\nDB_OBSERVATION_TARGET={'a'*64}\n",
+            encoding="utf-8",
+        )
         d = run / "raw-copy_in" / "segments-round-1-compio-d1-c1"
         d.mkdir(parents=True)
         plan = {"count": 2, "quota": n//2, "wall_ns": 15*report.SECOND}
-        (d / "round.json").write_text(json.dumps(plan))
+        (d / "round.json").write_text(json.dumps(plan), encoding="utf-8")
         for i, start in enumerate((12200,22200), 1):
             part = base | dict(started_unix_ms=str(start), finished_unix_ms=str(start+5000),
                                completed=str(n//2), latency_samples=str(n//2), elapsed_ns=str(5*report.SECOND))
@@ -168,14 +170,17 @@ class PairedReportTests(unittest.TestCase):
         anchors = [[t,t+i,t+i+4000,t+i+2] for t in (10000,35000) for i in (0,3,6)]
         write(run / "clock-offset-copy_in.csv", ["anchor","client_send_ms","db_ms","client_receive_ms"], anchors)
         client_meta = {name: {"status":"missing_tool"} for name in report.PERF}
-        (client / "status.json").write_text(json.dumps(metadata("client", client_meta | {"libc": {"status":"not_requested"}})))
+        (client / "status.json").write_text(
+            json.dumps(metadata("client", client_meta | {"libc": {"status":"not_requested"}})),
+            encoding="utf-8",
+        )
         db_meta = client_meta | {"libc": {"status":"interrupted"}}
-        (db / "status.json").write_text(json.dumps(metadata("database", db_meta)))
+        (db / "status.json").write_text(json.dumps(metadata("database", db_meta)), encoding="utf-8")
         write(db / "libc.csv", report.LIBC_FIELDS,
               [[14000+s*1000, s*report.SECOND, 1000*min(s,10)+s, 12*s] for s in range(1,21)])
         out = self.root / "out.csv"
         report.report(all_rows, client, db, out)
-        with out.open(newline="") as source:
+        with out.open(encoding="utf-8", newline="") as source:
             rows = list(csv.DictReader(source))
         self.assertEqual(len(rows), 7)
         self.assertTrue(all(r["perf_reported_events"] == "" for r in rows))
@@ -185,12 +190,12 @@ class PairedReportTests(unittest.TestCase):
 
         # 同一运行可另采客户端动态 libc。两端统计各自保留，独立于 Rust/Go 的堆计数。
         client_meta["libc"] = {"status":"ok", "samples":20, "invalid_samples":0}
-        (client / "status.json").write_text(json.dumps(metadata("client", client_meta)))
+        (client / "status.json").write_text(json.dumps(metadata("client", client_meta)), encoding="utf-8")
         write(client / "libc.csv", report.LIBC_FIELDS,
               [[10000+s*1000, s*report.SECOND, 2*s, 20*s] for s in range(1,21)])
         extra = self.root / "with-client-libc.csv"
         report.report(all_rows, client, db, extra)
-        with extra.open(newline="") as source:
+        with extra.open(encoding="utf-8", newline="") as source:
             rows = list(csv.DictReader(source))
         self.assertEqual(len(rows), 8)
         by_role = {r["role"]: (r["libc_entry_calls"], r["libc_requested_bytes"])
@@ -200,15 +205,15 @@ class PairedReportTests(unittest.TestCase):
         # 时间、角色与计数全都匹配时，独立目标身份仍须一致。
         for directory, key in ((client, "scope_sha256"), (db, "db_observation_target")):
             status_file = directory / "status.json"
-            original = json.loads(status_file.read_text())
+            original = json.loads(status_file.read_text(encoding="utf-8"))
             try:
                 for change in ({key: "d" * 64}, {key: None}, {"scope_verified": False}):
-                    status_file.write_text(json.dumps(original | change))
+                    status_file.write_text(json.dumps(original | change), encoding="utf-8")
                     with self.subTest(role=directory.name, change=change), self.assertRaisesRegex(ValueError, "目标身份"):
                         report.report(all_rows, client, db, self.root / "wrong.csv")
                     self.assertFalse((self.root / "wrong.csv").exists())
             finally:
-                status_file.write_text(json.dumps(original))
+                status_file.write_text(json.dumps(original), encoding="utf-8")
 
     def test_interrupted_all_zero_libc_archive_has_no_matching_evidence(self):
         write(self.root / "libc.csv", report.LIBC_FIELDS,

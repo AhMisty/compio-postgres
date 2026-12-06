@@ -23,7 +23,7 @@ import topology
 
 
 HERE = Path(__file__).resolve().parent
-PHASES = ("read", "group_batch", "write", "tls", "tls_connect", "copy_in", "copy_out", "concurrency")
+PHASES = ("read", "group_batch", "write", "tx_pipeline", "tls", "tls_connect", "copy_in", "copy_out", "concurrency")
 PASSES = ("calibration", "confirmation")
 TAILS = {"p99": "p99", **{"p99." + "9" * i: "p99" + "9" * i for i in range(1, 7)}}
 
@@ -71,13 +71,14 @@ def save_new(path, value):
 
 
 def workload(plan):
-    return "read" if plan["phase"] == "group_batch" else plan["phase"]
+    return {"group_batch": "read", "tx_pipeline": "write"}.get(plan["phase"], plan["phase"])
 
 
 def selection_tails(plan):
     # 选型只使用两遍每轮均由计划配额保证的分位，确认测量不能倒过来影响校准决策。
+    observations = plan["min_samples"] // plan["copy_in_rows"] if plan["phase"] == "copy_in" else plan["min_samples"]
     available = {name for name, num, den in summarize.PERCENTILES
-                 if summarize.percentile_resolvable(plan["min_samples"], num, den)}
+                 if summarize.percentile_resolvable(observations, num, den)}
     labels = [q for q, name in TAILS.items() if name in available]
     if plan["tail"] != "all":
         ensure(plan["tail"] in labels, "指定尾延迟超出每轮样本下限能分辨的范围，请提高 --min-samples")
@@ -97,6 +98,25 @@ def checked_plan(plan):
     ensure(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", plan["seed"]), "种子须为 1 至 64 个字母、数字、下划线或连字符")
     pair = sorted(topology.cpu_list(plan["cpus"]))
     ensure(len(pair) == 2 and plan["cpus"] == ",".join(map(str, pair)), "须明确指定两个不同的逻辑 CPU")
+    transport = plan.get("transport", "tcp")
+    ensure(transport in ("tcp", "unix"), "未知传输模式")
+    if transport == "unix" or plan.get("unix_path") or plan.get("db_cpus"):
+        ensure(transport == "unix", "指定 unix_path 或 db_cpus 时传输模式须为 unix")
+        ensure(phase not in ("tls", "tls_connect"), "Unix 域套接字调优方案不支持 TLS 阶段")
+        unix_path = plan.get("unix_path")
+        db_cpus_raw = plan.get("db_cpus")
+        ensure(isinstance(unix_path, str) and bool(unix_path.strip()), "Unix 调优方案缺少 unix_path")
+        ensure(isinstance(db_cpus_raw, str) and bool(db_cpus_raw.strip()), "Unix 调优方案缺少 db_cpus")
+        try:
+            topology.parse_unix_socket_path(unix_path)
+        except ValueError as error:
+            raise Invalid(str(error)) from None
+        try:
+            db_cpu_set = topology.cpu_list(db_cpus_raw)
+        except ValueError as error:
+            raise Invalid(f"db_cpus 格式无效：{error}") from None
+        ensure(bool(db_cpu_set) and set(pair).isdisjoint(db_cpu_set) and len(db_cpu_set) >= len(pair) * 2,
+               "客户端与数据库 CPU 重叠或数据库核数不足客户端的 2 倍")
     for field in ("rounds", "seconds", "max_seconds", "min_samples", "copy_in_rows", "copy_out_rows",
                   "segment_batches", "write_rows"):
         ensure(type(plan[field]) is int and plan[field] > 0, f"{field} 必须为正整数")
@@ -112,7 +132,7 @@ def checked_plan(plan):
     ensure(plan["max_seconds"] >= plan["seconds"] and plan["min_samples"] >= summarize.MIN_SAMPLES,
            "时长上限或每轮观测门槛不足")
     selection_tails(plan)
-    if phase == "write":
+    if phase in ("write", "tx_pipeline"):
         ensure(plan["write_rows"] >= max(plan["connections"]), "写夹具须覆盖所有独立连接的键域")
     if phase == "copy_in":
         ensure(plan["warmup"] == 0 and all(plan["segment_batches"] % c == 0 and c % w == 0
@@ -126,14 +146,22 @@ def checked_plan(plan):
 def create_plan(args):
     cpus = ",".join(map(str, sorted(topology.cpu_list(args.cpus))))
     specs = args.configs.split(",")
-    plan = checked_plan(dict(
+    explicit_unix = getattr(args, "unix_path", None)
+    explicit_db_cpus = getattr(args, "db_cpus", None)
+    unix_path = (explicit_unix if explicit_unix is not None else os.environ.get("CPG_UNIX_PATH", "")).strip()
+    db_cpus = (explicit_db_cpus if explicit_db_cpus is not None else os.environ.get("CPG_DB_CPUS", "")).strip()
+    ensure(unix_path or not explicit_db_cpus, "--db-cpus 仅适用于同机 Unix 域套接字调优方案，请同时指定 --unix-path")
+    base_plan = dict(
         version=1, study_id=secrets.token_hex(16), phase=args.phase, configs=specs,
         connections=numbers(args.connections), workers=numbers(args.workers), cpus=cpus, seed=args.seed,
         rounds=args.rounds, min_samples=args.min_samples, seconds=args.seconds, max_seconds=args.max_seconds,
         warmup=args.warmup if args.warmup is not None else (0 if args.phase == "copy_in" else 3),
         copy_in_rows=args.copy_in_rows, copy_out_rows=args.copy_out_rows, segment_batches=args.segment_batches,
         write_rows=args.write_rows, tail=args.tail,
-    ))
+    )
+    if unix_path:
+        base_plan.update(transport="unix", unix_path=unix_path, db_cpus=db_cpus)
+    plan = checked_plan(base_plan)
     args.study.mkdir(parents=True, exist_ok=False)
     save_new(args.study / "plan.json", plan)
     return plan
@@ -315,6 +343,7 @@ def observations(study, plan, stage, db_path, *, db_machine=None, selection_id=N
         actual = summarize.phase_parameters(manifest)
         ensure(all(actual.get(k) == v for k, v in parameters(plan, stage, c, w).items()),
                f"{stage}/{cell.name} 运行条件偏离预声明参数")
+        summarize.verify_db_cpu_affinity(actual, db)
         fingerprint = [binary_signature(cell, actual),
                        machine_signature(cell / f"machine-{phase}.txt", plan["cpus"]), db_host, budget,
                        summarize.recorded_cpu_mask(db), actual.get("TRANSPORT", "tcp"), actual.get("CPG_DB_CPUS", "")]
@@ -482,8 +511,8 @@ def report(study, plan, db, calibration_db, db_machine=None, calibration_machine
                            **{f"confirmation_candidate_{q}_us": after["tails_us"][q] if q in measured else None for q in TAILS},
                            tail=plan["tail"], selection_tails=",".join(targets),
                            comparable_tails=",".join(q for q in TAILS if q in measured),
-                           rate_unit={"copy_in": "driver_reported_batches/s_including_verification_and_reset", "copy_out": "row_frames/s",
-                                      "write": "transactions/s", "tls_connect": "logins/s"}.get(plan["phase"], "queries/s"),
+                           rate_unit={"copy_in": "committed_rows/s_including_verification_and_reset", "copy_out": "row_frames/s",
+                                      "write": "transactions/s", "tx_pipeline": "transactions/s", "tls_connect": "logins/s"}.get(plan["phase"], "queries/s"),
                            calibration_active_rate=initial["active_rate"], confirmation_active_rate=confirmed["active_rate"],
                            calibration_payload_mib_s=initial["payload_mib_s"], confirmation_payload_mib_s=confirmed["payload_mib_s"],
                            calibration_rate=initial["throughput"], confirmation_rate=confirmed["throughput"],
@@ -533,6 +562,8 @@ def main(argv=None):
     plan.add_argument("--copy-out-rows", type=int, default=200000, help="每次 COPY OUT 总行数（默认 200000）")
     plan.add_argument("--segment-batches", type=int, default=10000, help="COPY IN 每计时段批数（默认 10000）")
     plan.add_argument("--write-rows", type=int, default=200000, help="写入负载热表行数（默认 200000）")
+    plan.add_argument("--unix-path", help="同机 PostgreSQL Unix 域套接字完整路径（默认读取 CPG_UNIX_PATH）")
+    plan.add_argument("--db-cpus", help="同机模式下数据库绑定的 CPU 列表（默认读取 CPG_DB_CPUS）")
     run = actions.add_parser("run", help="依次运行全部网格点")
     run.add_argument("study", type=Path, help="调优研究目录")
     run.add_argument("stage", choices=PASSES, help="运行阶段：calibration 或 confirmation")

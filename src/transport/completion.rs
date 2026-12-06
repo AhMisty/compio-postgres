@@ -1,5 +1,5 @@
 //! 跨平台 Compio 完成式套接字驱动（Linux `io_uring` / Windows IOCP / macOS polling）
-//! 与跨平台 TCP 套接字选项（`SO_RCVBUF`、`SO_SNDBUF`、Keepalive、`TCP_NODELAY`）。
+//! 与跨平台 TCP / Unix 域套接字选项（`SO_RCVBUF`、`SO_SNDBUF`、Keepalive、`TCP_NODELAY`）。
 
 #[cfg(windows)]
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -10,6 +10,8 @@ use std::{
     task::{Context, Poll},
 };
 
+#[cfg(unix)]
+use compio::buf::IoBufMut as _;
 #[cfg(target_os = "linux")]
 use compio::driver::{BufferRef, DriverType, Extra, PollFirst as _};
 use compio::{
@@ -24,7 +26,6 @@ use compio::{
 };
 #[cfg(target_os = "linux")]
 use compio::{
-    buf::IoBufMut as _,
     driver::op::RecvMulti,
     runtime::{Runtime, SubmitMultiManaged},
 };
@@ -37,12 +38,10 @@ use zeroize::Zeroizing;
 
 #[cfg(feature = "tls-custom")]
 use crate::transport::RawStreamDriver;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "tls-custom", test))]
 use crate::transport::{DrainAction, oversized_diagnostic};
-#[cfg(target_os = "linux")]
-use crate::wire::Frame;
-#[cfg(any(target_os = "linux", test))]
-use crate::wire::frame_header;
+#[cfg(any(target_os = "linux", feature = "tls-custom", test))]
+use crate::wire::{Frame, frame_header};
 use crate::{
     Error,
     config::{SocketBufferPolicy, SocketBufferSnapshot, TcpNoDelay, TcpOptions},
@@ -77,7 +76,7 @@ mod sealed {
     impl Sealed for compio::net::UnixStream {}
 }
 
-/// 完成式与就绪式驱动共用的原生 Compio 套接字抽象。
+/// 跨平台完成式驱动共用的原生 Compio 套接字抽象。
 #[doc(hidden)]
 pub trait NativeStream: sealed::Sealed + ToSharedFd<Socket> + Unpin + 'static {
     /// 异步关闭原生套接字并等待内核释放描述符引用。
@@ -198,6 +197,68 @@ pub(crate) async fn connect_tcp_socket(
     Ok((stream, snapshot))
 }
 
+/// 校验并解析 Unix 域套接字路径（非空、不含内部 NUL 字节且长度不超过平台 `sockaddr_un` 上限）。
+#[cfg(unix)]
+pub(crate) fn resolve_unix_sockaddr(path: &std::path::Path) -> Result<socket2::SockAddr, Error> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::InvalidInput("unix socket path must not be empty"));
+    }
+    if std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).contains(&0) {
+        return Err(Error::InvalidInput(
+            "unix socket path must not contain NUL bytes",
+        ));
+    }
+    socket2::SockAddr::unix(path)
+        .map_err(|_| Error::InvalidInput("unix socket path exceeds maximum length"))
+}
+
+/// 按配置建立 Unix 域套接字连接：建连握手前按需设置 `SO_RCVBUF`/`SO_SNDBUF`，仅在显式请求缓冲区大小时回读实际内核缓冲区快照。
+#[cfg(unix)]
+pub(crate) async fn connect_unix_socket(
+    path: &std::path::Path,
+    recv_buffer: SocketBufferPolicy,
+    send_buffer: SocketBufferPolicy,
+) -> Result<(compio::net::UnixStream, Option<SocketBufferSnapshot>), Error> {
+    let addr = resolve_unix_sockaddr(path)?;
+    recv_buffer.validate()?;
+    send_buffer.validate()?;
+
+    let system_managed = matches!(recv_buffer, SocketBufferPolicy::SystemManaged)
+        && matches!(send_buffer, SocketBufferPolicy::SystemManaged);
+    let socket = compio::net::UnixSocket::new_stream().await?;
+    let mut requested_recv_bytes = None;
+    let mut requested_send_bytes = None;
+    if !system_managed {
+        let sock_fd = socket.to_shared_fd();
+        if let SocketBufferPolicy::RequestBytes(bytes) = recv_buffer {
+            let size = usize::try_from(bytes.get()).map_err(|_| {
+                Error::InvalidInput("socket buffer size must be within 1..=i32::MAX bytes")
+            })?;
+            sock_fd.set_recv_buffer_size(size)?;
+            requested_recv_bytes = Some(size);
+        }
+        if let SocketBufferPolicy::RequestBytes(bytes) = send_buffer {
+            let size = usize::try_from(bytes.get()).map_err(|_| {
+                Error::InvalidInput("socket buffer size must be within 1..=i32::MAX bytes")
+            })?;
+            sock_fd.set_send_buffer_size(size)?;
+            requested_send_bytes = Some(size);
+        }
+    }
+    let stream = socket.connect_addr(&addr).await?;
+    if system_managed {
+        return Ok((stream, None));
+    }
+    let shared = stream.to_shared_fd();
+    let snapshot = SocketBufferSnapshot {
+        requested_recv_bytes,
+        actual_recv_bytes: shared.recv_buffer_size()?,
+        requested_send_bytes,
+        actual_send_bytes: shared.send_buffer_size()?,
+    };
+    Ok((stream, Some(snapshot)))
+}
+
 type PendingSend = Submit<Send<Slice<Vec<u8>>, SharedFd<Socket>>>;
 
 /// 完成式写操作在取消后仍可由内核持有缓冲，清零守卫随操作一起移交。
@@ -236,8 +297,8 @@ struct DirectMultiBuf {
 ///
 /// 返回 `Ok(Some((direct_pos, frame_tag, direct_frame_end)))` 表示可就地驻留零拷贝视图，
 /// 返回 `Ok(None)` 表示已将必要字节追加进 `rx` 并可立即归还内核缓冲。
-#[cfg(any(target_os = "linux", test))]
-fn partition_multi_chunk(
+#[cfg(any(target_os = "linux", feature = "tls-custom", test))]
+pub(super) fn partition_multi_chunk(
     rx: &mut RxBuffer,
     chunk: &[u8],
 ) -> Result<Option<(usize, u8, usize)>, Error> {
@@ -312,6 +373,7 @@ struct MultiRecvState {
     #[cfg(feature = "tls-custom")]
     raw_rx: Option<(BufferRef, usize)>,
     stream: Option<MultiRecvStream>,
+    pool: Option<compio::runtime::BufferPool>,
     enabled: bool,
     startup_zeroize: bool,
     /// TLS 直接路径遇到 `-ENOBUFS` 或早退但多发射仍启用时，单次绕过 `poll_multi_read_raw_vec` 以落入乐观/单次接收。
@@ -322,6 +384,22 @@ struct MultiRecvState {
 
 #[cfg(target_os = "linux")]
 impl MultiRecvState {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            direct_rx: None,
+            #[cfg(feature = "tls-custom")]
+            raw_rx: None,
+            stream: None,
+            pool: None,
+            enabled: true,
+            startup_zeroize: true,
+            #[cfg(feature = "tls-custom")]
+            bypass_multi_once: false,
+            terminated_streak: 0,
+        }
+    }
+
     #[inline]
     fn is_idle(&self) -> bool {
         #[cfg(feature = "tls-custom")]
@@ -360,6 +438,25 @@ impl MultiRecvState {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for MultiRecvState {
+    fn drop(&mut self) {
+        if self.startup_zeroize {
+            if let Some(d) = self.direct_rx.as_mut()
+                && let Some(slice) = d.buf.get_mut(d.pos..)
+            {
+                slice.zeroize();
+            }
+            #[cfg(feature = "tls-custom")]
+            if let Some((buf_ref, pos)) = self.raw_rx.as_mut()
+                && let Some(slice) = buf_ref.get_mut(*pos..)
+            {
+                slice.zeroize();
+            }
+        }
+    }
+}
+
 /// Compio 原生完成式字节驱动（支持 Linux `io_uring` `PollFirst` 与多发射缓冲池、Windows IOCP、macOS kqueue）。
 ///
 /// 字段声明严格按“零拷贝受管缓冲、在途操作与共享描述符在前，底层套接字在后”排列，
@@ -371,6 +468,8 @@ pub struct CompletionDriver<S: NativeStream = TcpStream> {
     pending_tx: Option<PendingSend>,
     #[cfg(target_os = "linux")]
     recv_sock_nonempty: Option<bool>,
+    #[cfg(unix)]
+    optimistic_rx: bool,
     #[cfg(unix)]
     shared_fd: Option<SharedFd<Socket>>,
     socket: S,
@@ -385,32 +484,96 @@ impl<S: NativeStream> fmt::Debug for CompletionDriver<S> {
     }
 }
 
+/// 根据本次流式读取字节数与目标窗口容量预测内核套接字接收队列是否仍有未读字节：
+/// - 若驱动已由 Linux `io_uring` CQE 精确携带 `IORING_CQE_F_SOCK_NONEMPTY`，单次完成式接收不叠加乐观标记；
+/// - 否则仅当本次读取填满整个目标窗口（`read > 0 && read >= window_len`）时才预测仍有可读字节，避免下轮必败 `-EAGAIN`。
+#[cfg(any(unix, test))]
+#[inline]
+const fn should_predict_more_rx(
+    read: usize,
+    window_len: usize,
+    has_cqe_sock_nonempty: bool,
+) -> bool {
+    if has_cqe_sock_nonempty {
+        return false;
+    }
+    read > 0 && read >= window_len
+}
+
 impl<S: NativeStream> CompletionDriver<S> {
     /// 包装已建立的原生 Compio 套接字。
     pub(crate) fn new(socket: S) -> Self {
         #[cfg(unix)]
-        let shared_fd = {
-            let fd = socket.to_shared_fd();
-            // Apple 平台缺少 MSG_NOSIGNAL，在套接字上启用 SO_NOSIGPIPE 以保持与 Linux/BSD 对称的 EPIPE 语义。
-            #[cfg(target_vendor = "apple")]
-            drop(fd.set_nosigpipe(true));
-            Some(fd)
-        };
+        let shared_fd = Some(socket.to_shared_fd());
         Self {
             #[cfg(target_os = "linux")]
             multi_rx: None,
             pending_rx: None,
             pending_tx: None,
             #[cfg(target_os = "linux")]
-            recv_sock_nonempty: Runtime::try_with_current(|rt| {
+            recv_sock_nonempty: (Runtime::try_with_current(|rt| {
                 rt.driver_type() == DriverType::IoUring
             })
             .unwrap_or(false)
-            .then_some(false),
+                && Self::linux_kernel_version() >= (5, 19))
+                .then_some(false),
+            #[cfg(unix)]
+            optimistic_rx: false,
             #[cfg(unix)]
             shared_fd,
             socket,
         }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn set_optimistic_rx(&mut self, active: bool) {
+        self.optimistic_rx = active;
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn should_try_nonblocking_recv(&mut self) -> bool {
+        let hot = std::mem::replace(&mut self.optimistic_rx, false);
+        #[cfg(target_os = "linux")]
+        {
+            hot || self.recv_sock_nonempty == Some(true)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            hot
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn clear_sock_nonempty(&mut self) {
+        self.optimistic_rx = false;
+        #[cfg(target_os = "linux")]
+        if self.recv_sock_nonempty.is_some() {
+            self.recv_sock_nonempty = Some(false);
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn record_nonblocking_recv(&mut self, read: usize, buf_len: usize) {
+        let full = should_predict_more_rx(read, buf_len, false);
+        self.optimistic_rx = full;
+        #[cfg(target_os = "linux")]
+        if self.recv_sock_nonempty.is_some() {
+            self.recv_sock_nonempty = Some(full);
+        }
+    }
+
+    #[cfg(unix)]
+    #[inline]
+    fn record_completion_recv(&mut self, read: usize, requested_len: usize) {
+        #[cfg(target_os = "linux")]
+        let has_cqe = self.recv_sock_nonempty.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let has_cqe = false;
+        self.optimistic_rx = should_predict_more_rx(read, requested_len, has_cqe);
     }
 
     #[inline]
@@ -422,44 +585,36 @@ impl<S: NativeStream> CompletionDriver<S> {
         self.socket.to_shared_fd()
     }
 
-    /// 检测当前 Linux 内核主版本是否达到 6.0+（`IORING_OP_RECV | IORING_RECV_MULTISHOT` 的最低内核要求）。
-    ///
-    /// Linux 5.19 虽支持 Provided Buffer Ring，但 `compio-driver` 的 `RecvMulti` 在 `< 6.0` 上会静默退化为
-    /// `sqe.len = 0` 的单次 `IORING_OP_RECV`，立即以 `res = 0` 完成并被误判为对端 EOF；
-    /// 因此低于 6.0 时固定回退单次 `Recv` + `poll_first()`。
+    /// 解析当前 Linux 内核 `(major, minor)` 版本号：
+    /// - `>= (5, 19)`：内核为 `IORING_OP_RECV` 提供权威 `IORING_CQE_F_SOCK_NONEMPTY` 信号（`< 5.19` 回退满窗预测启发式）；
+    /// - `>= (6, 0)`：支持 `IORING_OP_RECV | IORING_RECV_MULTISHOT`（`< 6.0` 下 `compio-driver` 会退化为 `sqe.len = 0` 单次 `Recv`）。
     #[cfg(target_os = "linux")]
-    fn linux_kernel_supports_recv_multi() -> bool {
-        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *SUPPORTED.get_or_init(|| {
+    fn linux_kernel_version() -> (u32, u32) {
+        static VERSION: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        *VERSION.get_or_init(|| {
             let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
-                return false;
+                return (0, 0);
             };
-            release
-                .trim()
-                .split(|c: char| !c.is_ascii_digit())
+            let mut parts = release.trim().split(|c: char| !c.is_ascii_digit());
+            let major = parts
                 .next()
                 .and_then(|s| s.parse::<u32>().ok())
-                .is_some_and(|major| major >= 6)
+                .unwrap_or(0);
+            let minor = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            (major, minor)
         })
     }
 
     /// 在 Linux `io_uring` 上显式开启 Provided Buffer Ring 多发射接收（明文与完成式 TLS 共用）。
     #[cfg(target_os = "linux")]
     pub(crate) fn prefer_receive_multi(&mut self) -> bool {
-        if self.recv_sock_nonempty.is_none() || !Self::linux_kernel_supports_recv_multi() {
+        if self.recv_sock_nonempty.is_none() || Self::linux_kernel_version() < (6, 0) {
             return false;
         }
-        self.multi_rx = Some(Box::new(MultiRecvState {
-            direct_rx: None,
-            #[cfg(feature = "tls-custom")]
-            raw_rx: None,
-            stream: None,
-            enabled: true,
-            startup_zeroize: true,
-            #[cfg(feature = "tls-custom")]
-            bypass_multi_once: false,
-            terminated_streak: 0,
-        }));
+        self.multi_rx = Some(Box::new(MultiRecvState::new()));
         true
     }
 
@@ -616,48 +771,61 @@ impl<S: NativeStream> CompletionDriver<S> {
             return outcome;
         }
 
-        // 内核明确标记套接字仍有未读数据时先乐观非阻塞排空，省去单次 Recv 堆分配与 io_uring_enter。
-        #[cfg(target_os = "linux")]
+        // 内核明确标记套接字非空或当前协议交换仍处于连续收帧态时，先执行一次乐观非阻塞接收，
+        // 省去全双工流水线与分片记录下的 `Recv` 堆分配、`io_uring_enter` 及中途唤醒。
+        #[cfg(unix)]
         if self.pending_rx.is_none()
-            && self.recv_sock_nonempty == Some(true)
-            && let Some(fd) = self.shared_fd.as_ref()
+            && self.shared_fd.is_some()
+            && self.should_try_nonblocking_recv()
         {
-            let Some(vec) = buf.as_deref_mut() else {
+            let Some(vec) = buf.as_mut() else {
                 return Poll::Ready(Err(Error::InvalidInput("missing read buffer")));
             };
+            if start > vec.len() || start > end || end > vec.capacity() {
+                return Poll::Ready(Err(Error::InvalidInput("invalid read slice bounds")));
+            }
+            if start == end {
+                return Poll::Ready(Ok(0));
+            }
+            if vec.len() < end {
+                vec.resize(end, 0);
+            }
             let Some(dst) = vec.get_mut(start..end) else {
                 return Poll::Ready(Err(Error::InvalidInput("invalid read slice bounds")));
             };
-            if <[u8]>::is_empty(dst) {
-                return Poll::Ready(Ok(0));
-            }
+            let dst_len = dst.len();
             let flags = RecvFlags::DONTWAIT.bits().cast_signed();
-            loop {
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::completion_receive_attempt();
-                match fd.recv_with_flags(dst.as_uninit(), flags) {
-                    Ok(0) => {
-                        self.recv_sock_nonempty = Some(false);
-                        return Poll::Ready(Ok(0));
-                    }
-                    Ok(n) => {
-                        if n < dst.len() {
-                            self.recv_sock_nonempty = Some(false);
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        crate::diagnostics::completion_received(n);
-                        return Poll::Ready(Ok(n));
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        self.recv_sock_nonempty = Some(false);
-                        break;
-                    }
-                    Err(err) => {
-                        self.recv_sock_nonempty = Some(false);
-                        return Poll::Ready(Err(Error::Io(err)));
+            let outcome = if let Some(fd) = self.shared_fd.as_ref() {
+                loop {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::completion_receive_attempt();
+                    match fd.recv_with_flags(dst.as_uninit(), flags) {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        other => break Some(other),
                     }
                 }
+            } else {
+                None
+            };
+            match outcome {
+                Some(Ok(0)) => {
+                    self.clear_sock_nonempty();
+                    return Poll::Ready(Ok(0));
+                }
+                Some(Ok(n)) => {
+                    self.record_nonblocking_recv(n, dst_len);
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::completion_received(n);
+                    return Poll::Ready(Ok(n));
+                }
+                Some(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.clear_sock_nonempty();
+                }
+                Some(Err(err)) => {
+                    self.clear_sock_nonempty();
+                    return Poll::Ready(Err(Error::Io(err)));
+                }
+                None => {}
             }
         }
 
@@ -685,12 +853,19 @@ impl<S: NativeStream> CompletionDriver<S> {
                     }
                 }
             } else {
-                let Some(vec) = buf.take() else {
+                let Some(mut vec) = buf.take() else {
                     return Poll::Ready(Err(Error::InvalidInput("missing read buffer")));
                 };
-                if cur_start > cur_end || cur_end > vec.len() {
+                if cur_start > vec.len() || cur_start > cur_end || cur_end > vec.capacity() {
                     *buf = Some(vec);
                     return Poll::Ready(Err(Error::InvalidInput("invalid read slice bounds")));
+                }
+                if cur_start == cur_end {
+                    *buf = Some(vec);
+                    return Poll::Ready(Ok(0));
+                }
+                if vec.len() < cur_end {
+                    vec.resize(cur_end, 0);
                 }
                 let sliced = vec.slice(cur_start..cur_end);
                 #[cfg(feature = "diagnostics")]
@@ -722,10 +897,14 @@ impl<S: NativeStream> CompletionDriver<S> {
             cur_start = slice.begin();
             let slice_end = slice.end();
             let vec = slice.into_inner();
-            cur_end = slice_end.unwrap_or(vec.len());
+            cur_end = slice_end.unwrap_or_else(|| vec.capacity());
+            #[cfg(unix)]
+            let requested_len = cur_end.saturating_sub(cur_start);
             *buf = Some(vec);
             match res {
                 Ok(n) => {
+                    #[cfg(unix)]
+                    self.record_completion_recv(n, requested_len);
                     #[cfg(feature = "diagnostics")]
                     if n > 0 {
                         crate::diagnostics::completion_received(n);
@@ -751,48 +930,37 @@ impl<S: NativeStream> CompletionDriver<S> {
     }
 
     #[cfg(target_os = "linux")]
-    #[cold]
-    #[inline(never)]
-    fn finish_direct_chunk(
-        &mut self,
-        rx: &mut RxBuffer,
-        malformed_header: bool,
-    ) -> Result<(), Error> {
-        if let Some(state) = self.multi_rx.as_deref_mut()
-            && let Some(mut d) = state.direct_rx.take()
-        {
-            let startup_zeroize = state.startup_zeroize;
-            let res = {
-                let remaining = d.buf.get(d.pos..).unwrap_or_default();
-                spill_direct_tail(rx, remaining, malformed_header)
-            };
-            if startup_zeroize && let Some(tail) = d.buf.get_mut(d.pos..) {
-                tail.zeroize();
-            }
-            res?;
-        }
-        self.cleanup_multi_rx_if_disabled();
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
     fn arm_multi_recv(&mut self) -> bool {
         let need_arm = self.multi_rx.as_ref().is_some_and(|m| m.stream.is_none());
         if !need_arm {
             return true;
         }
-        let Ok(Ok(pool)) = Runtime::try_with_current(Runtime::buffer_pool) else {
-            if let Some(state) = self.multi_rx.as_deref_mut() {
-                state.enabled = false;
+        let cached_pool = self
+            .multi_rx
+            .as_ref()
+            .and_then(|state| state.pool.as_ref().cloned());
+        let pool = match cached_pool {
+            Some(pool) => pool,
+            None => {
+                let Ok(Ok(pool)) = Runtime::try_with_current(Runtime::buffer_pool) else {
+                    if let Some(state) = self.multi_rx.as_deref_mut() {
+                        state.enabled = false;
+                    }
+                    self.cleanup_multi_rx_if_disabled();
+                    return false;
+                };
+                if let Some(state) = self.multi_rx.as_deref_mut() {
+                    state.pool = Some(pool.clone());
+                }
+                pool
             }
-            self.cleanup_multi_rx_if_disabled();
-            return false;
         };
         // Linux 6.0–6.9 内核对 IORING_OP_RECV | IORING_RECV_MULTISHOT 要求 sqe.len == 0（块长由 BufferPool 控制），
         // 传入非零长度会返回 -EINVAL 并触发永久退回单次接收。
         let Ok(op) = RecvMulti::new(self.shared_fd(), &pool, 0, RecvFlags::empty()) else {
             if let Some(state) = self.multi_rx.as_deref_mut() {
                 state.enabled = false;
+                state.pool = None;
             }
             self.cleanup_multi_rx_if_disabled();
             return false;
@@ -915,49 +1083,118 @@ impl<S: NativeStream> CompletionDriver<S> {
         start: usize,
         end: usize,
     ) -> Option<Poll<Result<usize, Error>>> {
-        let Some(vec) = buf.as_deref_mut() else {
+        #[inline]
+        fn copy_into_vec_spare(vec: &mut Vec<u8>, start: usize, src: &[u8]) {
+            let end_pos = start.saturating_add(src.len());
+            if end_pos <= vec.len() {
+                if let Some(dst) = vec.get_mut(start..end_pos) {
+                    dst.copy_from_slice(src);
+                }
+            } else {
+                vec.truncate(start);
+                vec.extend_from_slice(src);
+            }
+        }
+
+        let Some(vec) = buf.as_mut() else {
             return Some(Poll::Ready(Err(Error::InvalidInput("missing read buffer"))));
         };
-        let Some(dst) = vec.get_mut(start..end) else {
+        if start > vec.len() || start > end || end > vec.capacity() {
             return Some(Poll::Ready(Err(Error::InvalidInput(
                 "invalid read slice bounds",
             ))));
-        };
-        if <[u8]>::is_empty(dst) {
+        }
+        let max_take = end - start;
+        if max_take == 0 {
             return Some(Poll::Ready(Ok(0)));
         }
 
-        // 优先排空上一块内核受管缓冲未能一次性放入 dst 的剩余密文。
-        let drained = RawStreamDriver::take_direct_raw_rx_into(self, dst);
-        if drained > 0 {
-            return Some(Poll::Ready(Ok(drained)));
+        let mut cur_start = start;
+        // 优先排空上一块内核受管缓冲未能一次性取完的剩余密文，并在仍未填满目标区间时继续合并已就绪 CQE。
+        if let Some(state) = self.multi_rx.as_deref_mut()
+            && let Some((mut buf_ref, pos)) = state.raw_rx.take()
+        {
+            let avail = buf_ref.get(pos..).unwrap_or_default();
+            let n = avail.len().min(max_take);
+            if let Some(src) = avail.get(..n) {
+                copy_into_vec_spare(vec, cur_start, src);
+                cur_start = cur_start.saturating_add(n);
+            }
+            let next_pos = pos.saturating_add(n);
+            if state.startup_zeroize
+                && let Some(consumed) = buf_ref.get_mut(pos..next_pos)
+            {
+                consumed.zeroize();
+            }
+            if next_pos < buf_ref.len() {
+                state.raw_rx = Some((buf_ref, next_pos));
+                return Some(Poll::Ready(Ok(cur_start - start)));
+            }
+            self.cleanup_multi_rx_if_disabled();
+            if cur_start >= end {
+                return Some(Poll::Ready(Ok(cur_start - start)));
+            }
         }
         if let Some(state) = self.multi_rx.as_deref_mut()
             && state.bypass_multi_once
         {
             state.bypass_multi_once = false;
-            return None;
+            return if cur_start > start {
+                Some(Poll::Ready(Ok(cur_start - start)))
+            } else {
+                None
+            };
         }
 
-        match self.poll_multi_next_chunk(cx)? {
-            Poll::Pending => Some(Poll::Pending),
-            Poll::Ready(Err(err)) => Some(Poll::Ready(Err(err))),
-            Poll::Ready(Ok(None)) => Some(Poll::Ready(Ok(0))),
-            Poll::Ready(Ok(Some(buf_ref))) => {
-                let n = buf_ref.len().min(dst.len());
-                if let (Some(src), Some(out)) = (buf_ref.get(..n), dst.get_mut(..n)) {
-                    out.copy_from_slice(src);
-                }
-                if n < buf_ref.len() {
-                    if let Some(state) = self.multi_rx.as_deref_mut() {
-                        state.raw_rx = Some((buf_ref, n));
-                    }
+        while cur_start < end {
+            let Some(next_chunk) = self.poll_multi_next_chunk(cx) else {
+                return if cur_start > start {
+                    Some(Poll::Ready(Ok(cur_start - start)))
                 } else {
+                    None
+                };
+            };
+            match next_chunk {
+                Poll::Pending => {
+                    return if cur_start > start {
+                        Some(Poll::Ready(Ok(cur_start - start)))
+                    } else {
+                        Some(Poll::Pending)
+                    };
+                }
+                Poll::Ready(Err(err)) => {
+                    return if cur_start > start {
+                        Some(Poll::Ready(Ok(cur_start - start)))
+                    } else {
+                        Some(Poll::Ready(Err(err)))
+                    };
+                }
+                Poll::Ready(Ok(None)) => return Some(Poll::Ready(Ok(cur_start - start))),
+                Poll::Ready(Ok(Some(mut buf_ref))) => {
+                    let rem_take = end - cur_start;
+                    let n = buf_ref.len().min(rem_take);
+                    if let (Some(vec), Some(src)) = (buf.as_mut(), buf_ref.get(..n)) {
+                        copy_into_vec_spare(vec, cur_start, src);
+                        cur_start = cur_start.saturating_add(n);
+                    }
+                    let startup_zeroize = self
+                        .multi_rx
+                        .as_ref()
+                        .is_some_and(|state| state.startup_zeroize);
+                    if startup_zeroize && let Some(consumed) = buf_ref.get_mut(..n) {
+                        consumed.zeroize();
+                    }
+                    if n < buf_ref.len() {
+                        if let Some(state) = self.multi_rx.as_deref_mut() {
+                            state.raw_rx = Some((buf_ref, n));
+                        }
+                        break;
+                    }
                     self.cleanup_multi_rx_if_disabled();
                 }
-                Some(Poll::Ready(Ok(n)))
             }
         }
+        Some(Poll::Ready(Ok(cur_start - start)))
     }
 
     #[cfg(target_os = "linux")]
@@ -1039,6 +1276,14 @@ impl<S: NativeStream> RawStreamDriver for CompletionDriver<S> {
             .is_some_and(|m| m.enabled && !m.bypass_multi_once)
     }
 
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn enable_multishot_if_requested(&mut self, requested: bool) {
+        if requested {
+            let _ = self.prefer_receive_multi();
+        }
+    }
+
     #[inline]
     fn poll_read_raw_vec(
         &mut self,
@@ -1099,27 +1344,17 @@ impl<S: NativeStream> RawStreamDriver for CompletionDriver<S> {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[inline]
-    fn take_direct_raw_rx_into(&mut self, dst: &mut [u8]) -> usize {
-        let Some(state) = self.multi_rx.as_deref_mut() else {
-            return 0;
-        };
-        let Some((buf_ref, pos)) = state.raw_rx.take() else {
-            return 0;
-        };
-        let avail = buf_ref.get(pos..).unwrap_or_default();
-        let n = avail.len().min(dst.len());
-        if let (Some(src), Some(out)) = (avail.get(..n), dst.get_mut(..n)) {
-            out.copy_from_slice(src);
-        }
-        let next_pos = pos.saturating_add(n);
-        if next_pos < buf_ref.len() {
-            state.raw_rx = Some((buf_ref, next_pos));
-        } else {
-            self.cleanup_multi_rx_if_disabled();
-        }
-        n
+    fn set_optimistic_raw_rx(&mut self, active: bool) {
+        #[cfg(unix)]
+        self.set_optimistic_rx(active);
+        #[cfg(not(unix))]
+        let _ = active;
+    }
+
+    #[inline]
+    fn finish_startup(&mut self) {
+        ByteDriver::finish_startup(self);
     }
 
     #[inline]
@@ -1196,6 +1431,48 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
         self.pending_tx.is_some()
     }
 
+    #[inline]
+    fn try_send_vectored_direct(
+        &mut self,
+        slices: &[io::IoSlice<'_>],
+    ) -> Result<Option<usize>, Error> {
+        #[cfg(unix)]
+        {
+            if self.pending_tx.is_some() {
+                return Ok(None);
+            }
+            let Some(fd) = self.shared_fd.as_ref() else {
+                return Ok(None);
+            };
+            let flags = optimistic_send_flags();
+            loop {
+                #[cfg(feature = "diagnostics")]
+                crate::diagnostics::completion_send_attempt();
+                match fd.send_vectored_with_flags(slices, flags) {
+                    Ok(0) => {
+                        return Err(Error::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "socket closed while sending request",
+                        )));
+                    }
+                    Ok(n) => {
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::completion_sent(n);
+                        return Ok(Some(n));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(Some(0)),
+                    Err(err) => return Err(Error::Io(err)),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = slices;
+            Ok(None)
+        }
+    }
+
     fn poll_send_ring(
         &mut self,
         cx: &mut Context<'_>,
@@ -1228,6 +1505,9 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
                                 if n < total {
                                     break;
                                 }
+                                if !tx.has_sendable(promote_ready) {
+                                    return Poll::Ready(Ok(()));
+                                }
                                 continue;
                             }
                             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1255,6 +1535,9 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
                             if !full {
                                 break;
                             }
+                            if !tx.has_sendable(promote_ready) {
+                                return Poll::Ready(Ok(()));
+                            }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -1276,6 +1559,10 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
                     return Poll::Ready(Ok(()));
                 };
                 let len = vec.len();
+                if offset >= len {
+                    tx.return_from_send(vec, len);
+                    continue;
+                }
                 let sliced = vec.slice(offset..len);
                 let op = Send::new(self.shared_fd(), sliced, send_flags());
                 #[cfg(feature = "diagnostics")]
@@ -1329,42 +1616,48 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
             return outcome;
         }
 
-        // 内核明确标记套接字仍有未读数据时先乐观非阻塞排空，省去单次 Recv 堆分配与 io_uring_enter。
-        #[cfg(target_os = "linux")]
+        // 内核明确标记套接字非空或当前协议交换仍处于连续收帧态时，先执行一次乐观非阻塞排空，
+        // 省去全双工流水线与分片大响应下的单次 Recv 堆分配、`io_uring_enter` 与协程切换。
+        #[cfg(unix)]
         if self.pending_rx.is_none()
-            && self.recv_sock_nonempty == Some(true)
-            && let Some(fd) = self.shared_fd.as_ref()
+            && self.shared_fd.is_some()
+            && self.should_try_nonblocking_recv()
         {
             let dst = rx.prepare_recv_slice_mut()?;
             let dst_len = dst.len();
             let flags = RecvFlags::DONTWAIT.bits().cast_signed();
-            loop {
-                #[cfg(feature = "diagnostics")]
-                crate::diagnostics::completion_receive_attempt();
-                match fd.recv_with_flags(dst.as_uninit(), flags) {
-                    Ok(0) => {
-                        self.recv_sock_nonempty = Some(false);
-                        return Poll::Ready(Ok(0));
-                    }
-                    Ok(n) => {
-                        if n < dst_len {
-                            self.recv_sock_nonempty = Some(false);
-                        }
-                        rx.commit_recv_bytes(n);
-                        #[cfg(feature = "diagnostics")]
-                        crate::diagnostics::completion_received(n);
-                        return Poll::Ready(Ok(n));
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                        self.recv_sock_nonempty = Some(false);
-                        break;
-                    }
-                    Err(err) => {
-                        self.recv_sock_nonempty = Some(false);
-                        return Poll::Ready(Err(Error::Io(err)));
+            let outcome = if let Some(fd) = self.shared_fd.as_ref() {
+                loop {
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::completion_receive_attempt();
+                    match fd.recv_with_flags(dst.as_uninit(), flags) {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        other => break Some(other),
                     }
                 }
+            } else {
+                None
+            };
+            match outcome {
+                Some(Ok(0)) => {
+                    self.clear_sock_nonempty();
+                    return Poll::Ready(Ok(0));
+                }
+                Some(Ok(n)) => {
+                    self.record_nonblocking_recv(n, dst_len);
+                    rx.commit_recv_bytes(n);
+                    #[cfg(feature = "diagnostics")]
+                    crate::diagnostics::completion_received(n);
+                    return Poll::Ready(Ok(n));
+                }
+                Some(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => {
+                    self.clear_sock_nonempty();
+                }
+                Some(Err(err)) => {
+                    self.clear_sock_nonempty();
+                    return Poll::Ready(Err(Error::Io(err)));
+                }
+                None => {}
             }
         }
 
@@ -1417,9 +1710,20 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
                     Poll::Ready(buf_res) => buf_res,
                 }
             };
-            let vec = op.into_inner().into_inner();
+            let slice = op.into_inner();
+            #[cfg(unix)]
+            let slice_begin = slice.begin();
+            #[cfg(unix)]
+            let slice_end = slice.end();
+            let vec = slice.into_inner();
+            #[cfg(unix)]
+            let requested_len = slice_end
+                .unwrap_or_else(|| vec.capacity())
+                .saturating_sub(slice_begin);
             match res {
                 Ok(n) => {
+                    #[cfg(unix)]
+                    self.record_completion_recv(n, requested_len);
                     rx.return_recv_buf(vec, n);
                     #[cfg(feature = "diagnostics")]
                     if n > 0 {
@@ -1449,6 +1753,12 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
 
     #[cfg(target_os = "linux")]
     #[inline]
+    fn prefers_drop_idle_rx(&self) -> bool {
+        self.multi_rx.as_ref().is_some_and(|m| m.enabled)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
     fn current_direct_frame(&self) -> Option<Frame<'_>> {
         let d = self.multi_rx.as_ref()?.direct_rx.as_ref()?;
         let payload_start = d.pos.checked_add(5)?;
@@ -1465,21 +1775,48 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
         let Some(state) = self.multi_rx.as_deref_mut() else {
             return Ok(());
         };
-        let Some(d) = state.direct_rx.as_mut() else {
+        let Some(mut d) = state.direct_rx.take() else {
             return Ok(());
         };
+        if state.startup_zeroize
+            && let Some(slice) = d.buf.get_mut(d.pos..d.frame_end)
+        {
+            slice.zeroize();
+        }
         d.pos = d.frame_end;
         #[cfg(feature = "diagnostics")]
         crate::diagnostics::frame();
-        let remaining = d.buf.get(d.pos..).unwrap_or_default();
-        match frame_header(remaining, d.max_frame_len) {
-            Ok(Some((next_tag, next_total))) if next_total <= remaining.len() => {
+        let next = {
+            let remaining = d.buf.get(d.pos..).unwrap_or_default();
+            advance_direct_tail(rx, remaining, d.max_frame_len)
+        };
+        match next {
+            Ok(Some((next_tag, next_total))) => {
                 d.frame_tag = next_tag;
                 d.frame_end = d.pos.saturating_add(next_total);
+                state.direct_rx = Some(d);
                 Ok(())
             }
-            Ok(_) => self.finish_direct_chunk(rx, false),
-            Err(_) => self.finish_direct_chunk(rx, true),
+            Ok(None) => {
+                if state.startup_zeroize
+                    && let Some(tail) = d.buf.get_mut(d.pos..)
+                {
+                    tail.zeroize();
+                }
+                drop(d);
+                self.cleanup_multi_rx_if_disabled();
+                Ok(())
+            }
+            Err(err) => {
+                if state.startup_zeroize
+                    && let Some(tail) = d.buf.get_mut(d.pos..)
+                {
+                    tail.zeroize();
+                }
+                drop(d);
+                self.cleanup_multi_rx_if_disabled();
+                Err(err)
+            }
         }
     }
 
@@ -1487,6 +1824,7 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
     #[cold]
     fn consume_sensitive_direct_frame(&mut self, rx: &mut RxBuffer) -> Result<(), Error> {
         if let Some(state) = self.multi_rx.as_deref_mut()
+            && !state.startup_zeroize
             && let Some(d) = state.direct_rx.as_mut()
             && let Some(slice) = d.buf.get_mut(d.pos..d.frame_end)
         {
@@ -1509,95 +1847,62 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
         &mut self,
         rx: &mut RxBuffer,
         max_diagnostic_bytes: usize,
-        mut on_frame: F,
-    ) -> Result<bool, Error>
+        on_frame: F,
+    ) -> Result<(), Error>
     where
         F: FnMut(Frame<'_>) -> DrainAction,
     {
         let Some(state) = self.multi_rx.as_deref_mut() else {
-            return Ok(false);
+            return Ok(());
         };
         let Some(mut d) = state.direct_rx.take() else {
-            return Ok(false);
+            return Ok(());
         };
-        let max_frame_len = d.max_frame_len;
-        let max_payload_u32 = max_frame_len
-            .checked_sub(5)
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX).min(0x7fff_fffb));
-        let mut pos = d.pos;
-        let mut tag = d.frame_tag;
-        let mut frame_end = d.frame_end;
-        let mut keep_direct = false;
-        let mut err_out: Option<Error> = None;
-        let mut spill_needed = false;
-        let mut spill_malformed = false;
-        {
-            let slice: &[u8] = &d.buf;
-            while let Some(payload) = slice.get(pos.saturating_add(5)..frame_end) {
-                if matches!(tag, b'E' | b'N') && payload.len() > max_diagnostic_bytes {
-                    err_out = Some(oversized_diagnostic(
-                        Frame { tag, payload },
-                        max_diagnostic_bytes,
-                    ));
-                    break;
-                }
-                let action = on_frame(Frame { tag, payload });
-                match action {
-                    DrainAction::KeepAndStop => {
-                        keep_direct = true;
-                        break;
-                    }
-                    DrainAction::Continue | DrainAction::ConsumeAndStop => {
-                        pos = frame_end;
-                        #[cfg(feature = "diagnostics")]
-                        crate::diagnostics::frame();
-                        let remaining = slice.get(pos..).unwrap_or_default();
-                        if let Some(max_p) = max_payload_u32
-                            && let Some((&[next_tag, b0, b1, b2, b3], after_hdr)) =
-                                remaining.split_first_chunk::<5>()
-                        {
-                            let declared = u32::from_be_bytes([b0, b1, b2, b3]);
-                            let payload_u32 = declared.wrapping_sub(4);
-                            if payload_u32 > max_p {
-                                spill_needed = true;
-                                spill_malformed = true;
-                                break;
-                            }
-                            if let Ok(payload_len) = usize::try_from(payload_u32)
-                                && payload_len <= after_hdr.len()
-                            {
-                                tag = next_tag;
-                                frame_end = pos.saturating_add(5).saturating_add(payload_len);
-                                if matches!(action, DrainAction::ConsumeAndStop) {
-                                    keep_direct = true;
-                                    break;
-                                }
-                                continue;
-                            }
-                            spill_needed = true;
-                            break;
-                        }
-                        if !remaining.is_empty() {
-                            spill_needed = true;
-                            spill_malformed = max_payload_u32.is_none() && remaining.len() >= 5;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+        let startup_zeroize = state.startup_zeroize;
+        let initial_pos = d.pos;
+        let DirectDrainOutcome {
+            pos,
+            tag,
+            frame_end,
+            keep_direct,
+            spill_needed,
+            spill_malformed,
+            err_out,
+        } = drain_direct_slice(
+            &d.buf,
+            d.pos,
+            d.frame_tag,
+            d.frame_end,
+            d.max_frame_len,
+            max_diagnostic_bytes,
+            on_frame,
+        );
         if let Some(err) = err_out {
+            if startup_zeroize && let Some(slice) = d.buf.get_mut(initial_pos..) {
+                slice.zeroize();
+            }
             drop(d);
             self.cleanup_multi_rx_if_disabled();
             return Err(err);
         }
         if spill_needed {
-            let remaining = d.buf.get(pos..).unwrap_or_default();
-            let res = spill_direct_tail(rx, remaining, spill_malformed);
+            let res = {
+                let remaining = d.buf.get(pos..).unwrap_or_default();
+                spill_direct_tail(rx, remaining, spill_malformed)
+            };
+            if startup_zeroize && let Some(slice) = d.buf.get_mut(initial_pos..) {
+                slice.zeroize();
+            }
             drop(d);
             self.cleanup_multi_rx_if_disabled();
             res?;
-            return Ok(true);
+            return Ok(());
+        }
+        if startup_zeroize
+            && pos > initial_pos
+            && let Some(slice) = d.buf.get_mut(initial_pos..pos)
+        {
+            slice.zeroize();
         }
         if keep_direct {
             d.pos = pos;
@@ -1608,7 +1913,76 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
             drop(d);
             self.cleanup_multi_rx_if_disabled();
         }
-        Ok(true)
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn drain_direct_prefix<F>(
+        &mut self,
+        rx: &mut RxBuffer,
+        mut consume_prefix: F,
+    ) -> Result<bool, Error>
+    where
+        F: FnMut(&[u8], usize) -> (usize, bool),
+    {
+        let Some(state) = self.multi_rx.as_deref_mut() else {
+            return Ok(false);
+        };
+        let Some(mut d) = state.direct_rx.take() else {
+            return Ok(false);
+        };
+        let startup_zeroize = state.startup_zeroize;
+        let initial_pos = d.pos;
+        let (consumed, stopped) = {
+            let unread = d.buf.get(initial_pos..).unwrap_or_default();
+            consume_prefix(unread, d.max_frame_len)
+        };
+        if consumed == 0 {
+            state.direct_rx = Some(d);
+            return Ok(stopped);
+        }
+        let next_pos = initial_pos.saturating_add(consumed).min(d.buf.len());
+        d.pos = next_pos;
+        let next = {
+            let remaining = d.buf.get(next_pos..).unwrap_or_default();
+            advance_direct_tail(rx, remaining, d.max_frame_len)
+        };
+        match next {
+            Ok(Some((next_tag, next_total))) => {
+                if startup_zeroize && let Some(slice) = d.buf.get_mut(initial_pos..next_pos) {
+                    slice.zeroize();
+                }
+                d.frame_tag = next_tag;
+                d.frame_end = next_pos.saturating_add(next_total);
+                state.direct_rx = Some(d);
+                Ok(stopped)
+            }
+            Ok(None) => {
+                if startup_zeroize && let Some(slice) = d.buf.get_mut(initial_pos..) {
+                    slice.zeroize();
+                }
+                drop(d);
+                self.cleanup_multi_rx_if_disabled();
+                Ok(stopped)
+            }
+            Err(err) => {
+                if startup_zeroize && let Some(slice) = d.buf.get_mut(initial_pos..) {
+                    slice.zeroize();
+                }
+                drop(d);
+                self.cleanup_multi_rx_if_disabled();
+                Err(err)
+            }
+        }
+    }
+
+    #[inline]
+    fn set_optimistic_recv(&mut self, active: bool) {
+        #[cfg(unix)]
+        self.set_optimistic_rx(active);
+        #[cfg(not(unix))]
+        let _ = active;
     }
 
     #[cold]
@@ -1617,6 +1991,10 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
         {
             self.multi_rx = None;
             self.recv_sock_nonempty = None;
+        }
+        #[cfg(unix)]
+        {
+            self.optimistic_rx = false;
         }
         self.pending_rx = None;
         self.pending_tx = None;
@@ -1633,11 +2011,122 @@ impl<S: NativeStream> ByteDriver for CompletionDriver<S> {
     }
 }
 
-/// 将零拷贝多发射块剩余的半帧或损坏帧头转入 `rx` 以便后续拼帧或按序报错（复用已完成的帧头判定，零重复解析）。
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", feature = "tls-custom", test))]
+pub(super) struct DirectDrainOutcome {
+    pub(super) pos: usize,
+    pub(super) tag: u8,
+    pub(super) frame_end: usize,
+    pub(super) keep_direct: bool,
+    pub(super) spill_needed: bool,
+    pub(super) spill_malformed: bool,
+    pub(super) err_out: Option<Error>,
+}
+
+#[cfg(any(target_os = "linux", feature = "tls-custom", test))]
+#[inline]
+pub(super) fn drain_direct_slice<F>(
+    slice: &[u8],
+    mut pos: usize,
+    mut tag: u8,
+    mut frame_end: usize,
+    max_frame_len: usize,
+    max_diagnostic_bytes: usize,
+    mut on_frame: F,
+) -> DirectDrainOutcome
+where
+    F: FnMut(Frame<'_>) -> DrainAction,
+{
+    let max_payload_u32 = max_frame_len
+        .checked_sub(5)
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX).min(0x7fff_fffb));
+    let mut keep_direct = false;
+    let mut err_out: Option<Error> = None;
+    let mut spill_needed = false;
+    let mut spill_malformed = false;
+    #[cfg(feature = "diagnostics")]
+    let mut drained_frames = 0_usize;
+    while let Some(payload) = slice.get(pos.saturating_add(5)..frame_end) {
+        if matches!(tag, b'E' | b'N') && payload.len() > max_diagnostic_bytes {
+            err_out = Some(oversized_diagnostic(
+                Frame { tag, payload },
+                max_diagnostic_bytes,
+            ));
+            break;
+        }
+        let action = on_frame(Frame { tag, payload });
+        match action {
+            DrainAction::KeepAndStop => {
+                keep_direct = true;
+                break;
+            }
+            DrainAction::Continue | DrainAction::ConsumeAndStop => {
+                pos = frame_end;
+                #[cfg(feature = "diagnostics")]
+                {
+                    drained_frames = drained_frames.saturating_add(1);
+                }
+                let remaining = slice.get(pos..).unwrap_or_default();
+                if let Some(max_p) = max_payload_u32
+                    && let Some((&[next_tag, b0, b1, b2, b3], after_hdr)) =
+                        remaining.split_first_chunk::<5>()
+                {
+                    let declared = u32::from_be_bytes([b0, b1, b2, b3]);
+                    let payload_u32 = declared.wrapping_sub(4);
+                    if payload_u32 <= max_p
+                        && let Ok(payload_len) = usize::try_from(payload_u32)
+                    {
+                        if payload_len <= after_hdr.len() {
+                            tag = next_tag;
+                            frame_end = pos.saturating_add(5).saturating_add(payload_len);
+                            if matches!(action, DrainAction::ConsumeAndStop) {
+                                keep_direct = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        spill_needed = true;
+                        break;
+                    }
+                }
+                if !remaining.is_empty() {
+                    match frame_header(remaining, max_frame_len) {
+                        Err(err) => {
+                            if matches!(action, DrainAction::Continue) {
+                                err_out = Some(Error::protocol(err));
+                            } else {
+                                spill_needed = true;
+                                spill_malformed = true;
+                            }
+                        }
+                        Ok(_) => {
+                            spill_needed = true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    if drained_frames > 0 {
+        crate::diagnostics::frames(drained_frames);
+    }
+    DirectDrainOutcome {
+        pos,
+        tag,
+        frame_end,
+        keep_direct,
+        spill_needed,
+        spill_malformed,
+        err_out,
+    }
+}
+
+/// 将零拷贝块剩余的半帧或损坏帧头转入 `rx` 以便后续拼帧或按序报错（复用已完成的帧头判定，零重复解析）。
+#[cfg(any(target_os = "linux", feature = "tls-custom", test))]
 #[cold]
 #[inline(never)]
-fn spill_direct_tail(
+pub(super) fn spill_direct_tail(
     rx: &mut RxBuffer,
     remaining: &[u8],
     malformed_header: bool,
@@ -1654,13 +2143,13 @@ fn spill_direct_tail(
     Ok(())
 }
 
-/// 推进零拷贝多发射尾切片：
-/// - 存在完整下一帧时返回 `Ok(Some((tag, frame_len)))` 留在内核缓冲就地消费；
+/// 推进零拷贝直接块尾切片：
+/// - 存在完整下一帧时返回 `Ok(Some((tag, frame_len)))` 留在原缓冲就地消费；
 /// - 存在半帧或不足帧头时将尾切片搬入 `rx` 以便后续拼帧；
 /// - 尾帧头本身损坏时仅复制前 5 字节供下次协议校验返回 `Error::Protocol`，避免超长尾部先触发 `Error::Limit`。
-#[cfg(test)]
+#[cfg(any(target_os = "linux", feature = "tls-custom", test))]
 #[inline]
-fn advance_direct_tail(
+pub(super) fn advance_direct_tail(
     rx: &mut RxBuffer,
     remaining: &[u8],
     max_frame_len: usize,
@@ -1691,17 +2180,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn multishot_fallback_distinguishes_pressure_capability_and_stream_failure() {
-        let mut state = MultiRecvState {
-            direct_rx: None,
-            #[cfg(feature = "tls-custom")]
-            raw_rx: None,
-            stream: None,
-            enabled: true,
-            startup_zeroize: true,
-            #[cfg(feature = "tls-custom")]
-            bypass_multi_once: false,
-            terminated_streak: 0,
-        };
+        let mut state = MultiRecvState::new();
         assert!(state.fallback_on_error(io::ErrorKind::ResourceBusy));
         assert!(state.enabled);
         assert!(!state.fallback_on_error(io::ErrorKind::ConnectionReset));
@@ -1782,6 +2261,57 @@ mod tests {
             advance_direct_tail(&mut rx, &corrupt_tail, 16).unwrap(),
             None
         );
+        assert_eq!(rx.unread_len(), 5);
+        assert!(matches!(
+            rx.has_complete_frame(),
+            Err(Error::Protocol(err))
+                if matches!(*err, crate::wire::ProtocolError::InvalidFrameLength(2))
+        ));
+    }
+
+    #[test]
+    fn optimistic_rx_prediction_requires_full_window_and_defers_to_cqe_flag() {
+        // 未填满接收窗口时不再盲目预测仍有可读数据，消除下一轮必败 -EAGAIN 系统调用。
+        assert!(!should_predict_more_rx(0, 8192, false));
+        assert!(!should_predict_more_rx(35, 8192, false));
+        assert!(!should_predict_more_rx(8191, 8192, false));
+        assert!(should_predict_more_rx(8192, 8192, false));
+
+        // Linux io_uring CQE 已提供精确 SOCK_NONEMPTY 标记时不额外置位 optimistic_rx。
+        assert!(!should_predict_more_rx(8192, 8192, true));
+        assert!(!should_predict_more_rx(35, 8192, true));
+    }
+
+    #[test]
+    fn drain_direct_slice_reports_corrupt_next_header_immediately_on_continue() {
+        let mut buf = vec![b'2', 0, 0, 0, 4];
+        // 紧邻一条长度非法（declared = 2 < 4）的损坏帧头。
+        buf.extend_from_slice(&[b'Z', 0, 0, 0, 2, b'I']);
+
+        // 1. Continue 路径遇到紧邻损坏帧头时当场返回协议错误，不触发 spill_direct_tail 分配。
+        let mut seen = 0_usize;
+        let cont = drain_direct_slice(&buf, 0, b'2', 5, 1024, 256, |frame| {
+            assert_eq!(frame.tag, b'2');
+            seen += 1;
+            DrainAction::Continue
+        });
+        assert_eq!(seen, 1);
+        assert_eq!((cont.pos, cont.tag, cont.frame_end), (5, b'2', 5));
+        assert!(!cont.keep_direct);
+        assert!(!cont.spill_needed);
+        assert!(matches!(
+            cont.err_out,
+            Some(Error::Protocol(err))
+                if matches!(*err, crate::wire::ProtocolError::InvalidFrameLength(2))
+        ));
+
+        // 2. ConsumeAndStop 路径在协议边界主动停止时正常完成当前步，仅将 5 字节损坏头延迟溢出至 RxBuffer。
+        let stop = drain_direct_slice(&buf, 0, b'2', 5, 1024, 256, |_| DrainAction::ConsumeAndStop);
+        assert!(stop.err_out.is_none());
+        assert!(stop.spill_needed);
+        assert!(stop.spill_malformed);
+        let mut rx = RxBuffer::new(64, 1024, true).unwrap();
+        spill_direct_tail(&mut rx, buf.get(stop.pos..).unwrap(), stop.spill_malformed).unwrap();
         assert_eq!(rx.unread_len(), 5);
         assert!(matches!(
             rx.has_complete_frame(),

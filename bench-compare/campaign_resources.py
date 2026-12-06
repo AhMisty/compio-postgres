@@ -122,6 +122,7 @@ def summarize_unit(unit_dir: Path, phase: str, db_csv: Path, scratch: Path,
             db_path = stage / "db.csv"
             detail = _clip_db(db_csv, db_path, lower, upper, target)
             db = summarize.load_db(db_path)
+            summarize.verify_db_cpu_affinity(parameters, db)
             client_hz = float(parameters["CLIENT_CLK_TCK"]) if parameters.get("CLIENT_CLK_TCK") else None
             groups, _, series = summarize.build_entries(rows, db, raw, alignment, None, client_hz=client_hz)
             if summarize.write_timeseries(series, stage / "timeseries.csv") == 0:

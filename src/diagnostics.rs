@@ -7,7 +7,7 @@ use std::cell::Cell;
 macro_rules! counters {
     ($($(#[$doc:meta])* $field:ident,)*) => {
         /// 当前线程累计的诊断计数快照，可通过 [`Self::delta`] 计算区间增量。
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct Counters {
             $($(#[$doc])* pub $field: u64,)*
             /// 任一计数发生 `u64` 饱和溢出时置 `true`。
@@ -22,8 +22,8 @@ macro_rules! counters {
         impl CounterCells {
             const fn new() -> Self {
                 Self {
-                    $($field: Cell::new(0),)*
-                    overflowed: Cell::new(false),
+                    $($field: Cell::new(Counters::ZERO.$field),)*
+                    overflowed: Cell::new(Counters::ZERO.overflowed),
                 }
             }
 
@@ -37,7 +37,21 @@ macro_rules! counters {
         }
 
         impl Counters {
+            /// 全零初始诊断计数快照。
+            pub const ZERO: Self = Self {
+                $($field: 0,)*
+                overflowed: false,
+            };
+
+            /// 返回全零初始诊断计数快照。
+            #[must_use]
+            #[inline]
+            pub const fn zero() -> Self {
+                Self::ZERO
+            }
+
             /// 计算同一线程前后两次快照的差值；任一快照溢出或逆序时返回 `None`。
+            #[must_use]
             pub fn delta(self, before: Self) -> Option<Self> {
                 if self.overflowed || before.overflowed {
                     return None;
@@ -66,18 +80,6 @@ counters! {
     completion_receive_successes,
     /// 完成式接收成功字节数。
     completion_bytes_received,
-    /// Unix 就绪式非阻塞发送系统调用次数。
-    readiness_send_attempts,
-    /// Unix 就绪式非阻塞发送遇到 `WouldBlock` 登记等待的次数。
-    readiness_send_would_block,
-    /// Unix 就绪式发送成功字节数。
-    readiness_bytes_sent,
-    /// Unix 就绪式非阻塞接收系统调用次数。
-    readiness_receive_attempts,
-    /// Unix 就绪式非阻塞接收遇到 `WouldBlock` 登记等待的次数。
-    readiness_receive_would_block,
-    /// Unix 就绪式接收成功字节数。
-    readiness_bytes_received,
     /// TLS 明文写入字节数。
     tls_plaintext_written,
     /// TLS 解密得到的明文字节数。
@@ -111,6 +113,7 @@ thread_local! {
 }
 
 /// 读取当前线程的诊断计数快照。
+#[must_use]
 pub fn snapshot() -> Counters {
     COUNTERS.with(CounterCells::snapshot)
 }
@@ -165,42 +168,6 @@ pub(crate) fn completion_received(n: usize) {
     });
 }
 
-#[cfg(unix)]
-#[inline]
-pub(crate) fn readiness_send_attempt() {
-    COUNTERS.with(|c| add(&c.readiness_send_attempts, 1, &c.overflowed));
-}
-
-#[cfg(unix)]
-#[inline]
-pub(crate) fn readiness_send_would_block() {
-    COUNTERS.with(|c| add(&c.readiness_send_would_block, 1, &c.overflowed));
-}
-
-#[cfg(unix)]
-#[inline]
-pub(crate) fn readiness_sent(n: usize) {
-    COUNTERS.with(|c| add(&c.readiness_bytes_sent, n, &c.overflowed));
-}
-
-#[cfg(unix)]
-#[inline]
-pub(crate) fn readiness_receive_attempt() {
-    COUNTERS.with(|c| add(&c.readiness_receive_attempts, 1, &c.overflowed));
-}
-
-#[cfg(unix)]
-#[inline]
-pub(crate) fn readiness_receive_would_block() {
-    COUNTERS.with(|c| add(&c.readiness_receive_would_block, 1, &c.overflowed));
-}
-
-#[cfg(unix)]
-#[inline]
-pub(crate) fn readiness_received(n: usize) {
-    COUNTERS.with(|c| add(&c.readiness_bytes_received, n, &c.overflowed));
-}
-
 #[cfg(feature = "tls-custom")]
 #[inline]
 pub(crate) fn tls_written(n: usize) {
@@ -221,6 +188,13 @@ pub(crate) fn cooperative_yield() {
 #[inline]
 pub(crate) fn frame() {
     COUNTERS.with(|c| add(&c.backend_frames, 1, &c.overflowed));
+}
+
+#[inline]
+pub(crate) fn frames(n: usize) {
+    if n > 0 {
+        COUNTERS.with(|c| add(&c.backend_frames, n, &c.overflowed));
+    }
 }
 
 #[inline]
@@ -254,6 +228,16 @@ pub(crate) fn copy_out_chunk(n: usize) {
         add(&c.copy_out_chunks_delivered, 1, &c.overflowed);
         add(&c.copy_out_payload_bytes_delivered, n, &c.overflowed);
     });
+}
+
+#[inline]
+pub(crate) fn copy_out_chunks(chunks: usize, bytes: usize) {
+    if chunks > 0 {
+        COUNTERS.with(|c| {
+            add(&c.copy_out_chunks_delivered, chunks, &c.overflowed);
+            add(&c.copy_out_payload_bytes_delivered, bytes, &c.overflowed);
+        });
+    }
 }
 
 #[cfg(feature = "service")]

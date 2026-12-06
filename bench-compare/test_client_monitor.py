@@ -27,7 +27,7 @@ class ClientMonitorTests(unittest.TestCase):
 
     def test_sample_requires_one_live_process_identity(self):
         identity = (12345, 29, 31)
-        self.assertEqual(self.sample([identity, identity])[2:13], (60, 29, 31, 1, 2, 3, 4, 11, 13, 8, 9))
+        self.assertEqual(self.sample([identity, identity])[2:], (60, 29, 31, 1, 2, 3, 4, 11, 13, 8, 9, 7, 6, 5, 4))
         ended = self.monitor["TargetEnded"]
         for final, failure in ((ended(), FileNotFoundError()), (ended(), KeyError("VmRSS")),
                                ((54321, 0, 0), (11, 13))):
@@ -70,7 +70,7 @@ class ClientMonitorTests(unittest.TestCase):
     def test_window_distinguishes_short_runs_and_missing_data_and_reports_gaps(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cpu.csv"
-            with path.open("w", newline="") as handle:
+            with path.open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.DictWriter(handle, fieldnames=summarize.TS_CLIENT_HEADER)
                 writer.writeheader()
                 for tick in (1000, 1300, 1450, 2100):
@@ -82,7 +82,7 @@ class ClientMonitorTests(unittest.TestCase):
                 start = finish - (50 if finish == 1100 else 1000)
                 with self.assertRaisesRegex(SystemExit, reason):
                     summarize.client_window(path, dict(started_unix_ms=start, finished_unix_ms=finish))
-            with path.open("a", newline="") as handle:
+            with path.open("a", encoding="utf-8", newline="") as handle:
                 writer = csv.DictWriter(handle, fieldnames=summarize.TS_CLIENT_HEADER)
                 for i in (1, 0):
                     writer.writerow(dict.fromkeys(summarize.TS_CLIENT_HEADER, 1)

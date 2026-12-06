@@ -32,7 +32,7 @@ class CollectorTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.directory = self.root / "group"
         self.directory.mkdir()
-        (self.directory / "cgroup.procs").write_text("")
+        (self.directory / "cgroup.procs").write_text("", encoding="utf-8")
         self.module = runpy.run_path(str(COLLECTOR))
         self.collect = self.module["collect"]
 
@@ -113,7 +113,7 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(stats["invalid_samples"], int(invalid and name == "syscalls"))
             self.assertEqual(stats["exit_code"], 0)
             self.assertGreaterEqual(stats["first_received_monotonic_ns"], stats["launch_monotonic_ns"])
-            with (output / f"{name}.csv").open(newline="") as file:
+            with (output / f"{name}.csv").open(encoding="utf-8", newline="") as file:
                 samples = list(csv.DictReader(file))
             self.assertEqual(stats["last_received_monotonic_ns"], int(samples[-1]["received_monotonic_ns"]))
             self.assertEqual([s["count_in_interval"] for s in samples], ["7", "3"])
@@ -123,14 +123,14 @@ class CollectorTests(unittest.TestCase):
         pg.sample.return_value = {"pg_target_id": "a" * 64}
         proc = self.root / "proc/1234"
         proc.mkdir(parents=True)
-        (proc / "status").write_text("Name: postgres\nPPid: 42\n")
+        (proc / "status").write_text("Name: postgres\nPPid: 42\n", encoding="utf-8")
         pids = self.directory / "cgroup.procs"
         with patch("db_postgres.PostgresSampler", return_value=nullcontext(pg)):
             for members in ("", "42", "1234", "1235\n43"):
-                pids.write_text(members)
+                pids.write_text(members, encoding="utf-8")
                 with self.subTest(members=members), self.assertRaisesRegex(ValueError, "postmaster"):
                     self.module["database_identity"](self.directory, None, proc.parent)
-            pids.write_text("42\n1234\n")
+            pids.write_text("42\n1234\n", encoding="utf-8")
             self.assertEqual(self.module["database_identity"](self.directory, None, proc.parent), "a" * 64)
 
     def test_natural_completion(self):
@@ -174,7 +174,7 @@ item(1)
 Path(os.environ['PROBE_FIXTURE'], str(os.getpid()) + '.ready').touch()
 while True:
     time.sleep(.1)
-""")
+""", encoding="utf-8")
         tool.chmod(0o700)
         driver = """
 import argparse, os, runpy, signal, sys
@@ -190,7 +190,7 @@ sys.exit(m['collect'](argparse.Namespace(seconds=20,interval_ms=500,role='client
 """
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"], PROBE_FIXTURE=str(self.root))
         proc = subprocess.Popen([sys.executable, "-B", "-c", driver, str(COLLECTOR)], env=env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding="utf-8")
         try:
             deadline = time.monotonic() + 8
             while len(list(self.root.glob("*.ready"))) < 3 and time.monotonic() < deadline:

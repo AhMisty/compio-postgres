@@ -37,7 +37,7 @@ class CampaignResourceTests(unittest.TestCase):
         self.assertEqual((entry["workload"], entry["client"], entry["inflight"], entry["concurrency"]),
                          ("read", "compio", 1, 2))
         self.assertEqual(set(p.name for p in self.out.iterdir()), {"db.csv", "timeseries.csv"})
-        with (self.out / "db.csv").open() as handle:
+        with (self.out / "db.csv").open(encoding="utf-8", newline="") as handle:
             times = [int(row["unix_ms"]) for row in csv.DictReader(handle)]
         raw = self.unit / "raw-read"
         row = summarize.load_rows(self.unit / "all-read.csv")[0]
@@ -63,7 +63,7 @@ class CampaignResourceTests(unittest.TestCase):
                         encoding="utf-8")
         build = self.unit / "build-info.json"
         info = json.loads(build.read_text(encoding="utf-8"))
-        build.write_text(json.dumps(info | {"mode":"allocations"}))
+        build.write_text(json.dumps(info | {"mode":"allocations"}), encoding="utf-8")
         result = self.unit / "all-read.csv"
         row = summarize.load_rows(result)[0] | dict(alloc_count="8", alloc_bytes="128")
         raw = self.unit / "raw-read"
@@ -80,18 +80,18 @@ class CampaignResourceTests(unittest.TestCase):
             probes["libc"] = {"status":"not_requested"}
             (directory / "status.json").write_text(json.dumps(dict(role=role, interval_ms=200,
                 cgroup_inode=2, scope_verified=True, scope_sha256="c"*64, db_observation_target="a"*64,
-                started_unix_ms=9000, finished_unix_ms=13000, probes=probes)))
+                started_unix_ms=9000, finished_unix_ms=13000, probes=probes)), encoding="utf-8")
             probe_dirs.append(directory)
         entry = self.archive(compressed, *probe_dirs)
         self.assertEqual(entry["target_evidence"], "postgres_diagnostics")
         self.assertEqual(set(p.name for p in self.out.iterdir()),
                          {"db.csv", "db.bottlenecks.jsonl.gz", "bottlenecks.csv", "heap-timeseries.csv", "timeseries.csv", "paired.csv"})
         db = summarize.load_db(self.out / "db.csv")
-        with gzip.open(db_bottlenecks.archive_path(self.out / "db.csv"), "rt") as f:
+        with gzip.open(db_bottlenecks.archive_path(self.out / "db.csv"), "rt", encoding="utf-8", newline="") as f:
             aligned = list(db_bottlenecks.samples(f, db))
         self.assertEqual([s["unix_ms"] for s in aligned], db["unix_ms"])
         for filename in ("bottlenecks.csv","heap-timeseries.csv","paired.csv"):
-            with (self.out / filename).open() as f:
+            with (self.out / filename).open(encoding="utf-8", newline="") as f:
                 self.assertTrue(any(csv.DictReader(f)))
 
     def test_missing_external_anchor_rejected_without_publication(self):
@@ -114,7 +114,7 @@ class CampaignResourceTests(unittest.TestCase):
     def test_misaligned_sidecar_or_unidentified_target_is_rejected(self):
         diagnostics(self.db)
         path = db_bottlenecks.archive_path(self.db)
-        with gzip.open(path, "rt") as source:
+        with gzip.open(path, "rt", encoding="utf-8") as source:
             header, *lines = source
         for problem in ("anchor","target"):
             changed = []
@@ -125,7 +125,7 @@ class CampaignResourceTests(unittest.TestCase):
                 else:
                     record["postgres"] = {"pg_status":"unavailable"}
                 changed.append(json.dumps(record) + "\n")
-            with gzip.open(path, "wt") as dest:
+            with gzip.open(path, "wt", encoding="utf-8") as dest:
                 dest.write(header)
                 dest.writelines(changed)
             with self.subTest(problem=problem), self.assertRaisesRegex(ValueError, "锚点|数据库目标"):
@@ -167,16 +167,16 @@ class CampaignResourceTests(unittest.TestCase):
                                    user_cpu_s=0, sys_cpu_s=0)
             part.update(histogram.statistics(summarize.PERCENTILES))
             csv_file(segments / f"{name}.csv", summarize.CSV_HEADER, [part])
-            (segments / f"{name}.hist.json").write_text(json.dumps(histogram.data()))
+            (segments / f"{name}.hist.json").write_text(json.dumps(histogram.data()), encoding="utf-8")
             csv_file(segments / f"{name}.cpu.csv", summarize.TS_CLIENT_HEADER,
                      resources(summarize.TS_CLIENT_HEADER, range(start, start+1001, 200)))
-        with (segments / "visible-rows.csv").open("w", newline="") as f:
+        with (segments / "visible-rows.csv").open("w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(("segment","expected_rows","visible_rows"))
             writer.writerows((name, quota, quota) for name in ("warmup","000001","000002"))
-        summarize.merge_copy([str(segments), "2", str(quota), str(3*10**9), str(2*quota), *identity])
+        summarize.merge_copy([str(segments), "2", str(quota), "1", str(3*10**9), str(2*quota), *identity])
         shutil.copyfile(segments / "merged.csv", result)
-        with (unit / "clock-offset-copy_in.csv").open("w", newline="") as f:
+        with (unit / "clock-offset-copy_in.csv").open("w", encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(("anchor", "client_send_ms", "db_ms", "client_receive_ms"))
             writer.writerows((t,t+i,t+i+1,t+i+2) for t in (9800,13800) for i in (0,3,6))
@@ -188,7 +188,7 @@ class CampaignResourceTests(unittest.TestCase):
         csv_file(db, summarize.DB_HEADER, data)
         entry = campaign_resources.summarize_unit(unit, "copy_in", db, self.out, None, None)
         self.assertEqual((entry["segments"], entry["window"], entry["db_cores"]), (2, 2, .1))
-        with (self.out / "timeseries.csv").open() as f:
+        with (self.out / "timeseries.csv").open(encoding="utf-8", newline="") as f:
             points = list(csv.DictReader(f))
         self.assertEqual({p["segment"] for p in points}, {"1","2"})
 

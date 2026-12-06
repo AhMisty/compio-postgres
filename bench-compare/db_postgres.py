@@ -64,6 +64,19 @@ WHERE current_setting('server_version_num')::int / 10000 = 19
   AND cpg_bench_admin.tls_minimum() = 'TLSv1.3';
 """
 
+
+def reset_copy_out_table(rows):
+    """生成重建并填充持久 COPY OUT 源表的确定性 SQL，强制校验正整数行数。"""
+    if type(rows) is not int or rows <= 0:
+        raise ValueError("COPY OUT 夹具行数必须为正整数")
+    return (
+        "DROP TABLE IF EXISTS cpg_bench_copy_out;\n"
+        "CREATE TABLE cpg_bench_copy_out (id int4 NOT NULL, tag text NOT NULL, payload text NOT NULL);\n"
+        f"INSERT INTO cpg_bench_copy_out SELECT g, 'bench', repeat('x', 64) FROM generate_series(1, {rows}) AS g;\n"
+        "VACUUM (FREEZE, ANALYZE) cpg_bench_copy_out;\n"
+        "CHECKPOINT;"
+    )
+
 META = f"""
 SELECT json_build_object('domain','meta','version', current_setting('server_version_num')::int / 10000,
  'pid',pg_backend_pid(),'local', inet_client_addr() IS NULL OR

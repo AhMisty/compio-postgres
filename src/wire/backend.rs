@@ -12,10 +12,10 @@ pub const MIN_CANCEL_KEY_LEN: usize = 4;
 pub const MAX_CANCEL_KEY_LEN: usize = 256;
 
 /// 协议帧头固定长度（1 字节标签 + 4 字节大端长度）。
-pub(crate) const FRAME_HEADER_LEN: usize = 5;
+const FRAME_HEADER_LEN: usize = 5;
 
 /// 线协议解析错误。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProtocolError {
     /// 协议帧声明长度非法（小于 4 字节或超过 32 位有符号整数上限 `i32::MAX`）。
     InvalidFrameLength(u32),
@@ -141,7 +141,7 @@ impl TransactionStatus {
 }
 
 /// 已定界的单条服务端协议帧（零拷贝借用接收缓冲）。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Frame<'a> {
     /// 单字节消息类型标签。
     pub tag: u8,
@@ -159,7 +159,7 @@ impl fmt::Debug for Frame<'_> {
 }
 
 /// 增量分帧解析结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FrameParse<'a> {
     /// 当前字节不足以构成完整帧，调用方应继续接收。
     Incomplete,
@@ -182,12 +182,12 @@ pub(crate) fn frame_header(
         return Ok(None);
     };
     let declared = u32::from_be_bytes([b0, b1, b2, b3]);
-    if !(4..=0x7fff_ffff).contains(&declared) {
+    let Some(payload_u32) = declared.checked_sub(4).filter(|&len| len <= 0x7fff_fffb) else {
         return Err(err_invalid_frame_len(declared));
-    }
-    let total = usize::try_from(declared)
+    };
+    let total = usize::try_from(payload_u32)
         .ok()
-        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(FRAME_HEADER_LEN))
         .ok_or_else(|| err_frame_too_large(usize::MAX, max_frame_len))?;
     if total > max_frame_len {
         return Err(err_frame_too_large(total, max_frame_len));
@@ -322,10 +322,19 @@ fn parse_format_code(code: i16) -> Result<Format, ProtocolError> {
 }
 
 /// 已经整帧校验的以 NUL 分隔的 UTF-8 字符串列表（例如 SASL 机制列表）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StringList<'a> {
     encoded: &'a str,
     count: usize,
+}
+
+impl fmt::Debug for StringList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StringList")
+            .field("count", &self.count)
+            .field("byte_len", &self.encoded.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> StringList<'a> {
@@ -361,10 +370,19 @@ impl<'a> StringList<'a> {
 }
 
 /// [`StringList`] 的不可失败精确长度迭代器。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StringListIter<'a> {
     text: &'a str,
     remaining: usize,
+}
+
+impl fmt::Debug for StringListIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StringListIter")
+            .field("remaining", &self.remaining)
+            .field("byte_len", &self.text.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Iterator for StringListIter<'a> {
@@ -382,6 +400,30 @@ impl<'a> Iterator for StringListIter<'a> {
     }
 
     #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if n >= self.remaining {
+            self.text = "";
+            self.remaining = 0;
+            return None;
+        }
+        let mut bytes = self.text.as_bytes();
+        for _ in 0..n {
+            let Ok(cstr) = CStr::from_bytes_until_nul(bytes) else {
+                self.text = "";
+                self.remaining = 0;
+                return None;
+            };
+            bytes = bytes
+                .get(cstr.to_bytes_with_nul().len()..)
+                .unwrap_or_default();
+        }
+        let skip_len = self.text.len().saturating_sub(bytes.len());
+        self.text = self.text.get(skip_len..).unwrap_or_default();
+        self.remaining = self.remaining.saturating_sub(n);
+        self.next()
+    }
+
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
@@ -395,6 +437,26 @@ impl ExactSizeIterator for StringListIter<'_> {
 }
 
 impl std::iter::FusedIterator for StringListIter<'_> {}
+
+impl<'a> IntoIterator for StringList<'a> {
+    type Item = &'a str;
+    type IntoIter = StringListIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &StringList<'a> {
+    type Item = &'a str;
+    type IntoIter = StringListIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 fn parse_string_list<'a>(
     bytes: &'a [u8],
@@ -424,27 +486,27 @@ fn parse_string_list<'a>(
 }
 
 /// 服务端 `Authentication` 消息载荷。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Authentication<'a> {
-    /// 认证成功（代码 0）。
+    /// 认证已通过，无需客户端继续提交凭据（认证码 `0`）。
     Ok,
-    /// Kerberos V5（代码 2）。
+    /// 服务端请求旧式 `Kerberos V5` 认证交互（认证码 `2`）。
     KerberosV5,
-    /// 明文密码（代码 3）。
+    /// 服务端请求客户端发送明文密码（认证码 `3`）。
     CleartextPassword,
-    /// MD5 加盐密码（代码 5）。
+    /// 服务端请求客户端使用附带的 4 字节随机盐计算 `MD5` 摘要密码（认证码 `5`）。
     Md5Password([u8; 4]),
-    /// GSSAPI 启动（代码 7）。
+    /// 服务端请求启动 `GSSAPI` 认证上下文协商（认证码 `7`）。
     Gss,
-    /// GSSAPI/SSPI 续传令牌（代码 8）。
+    /// 服务端返回的 `GSSAPI` 或 `SSPI` 续传握手令牌载荷（认证码 `8`）。
     GssContinue(&'a [u8]),
-    /// SSPI 启动（代码 9）。
+    /// 服务端请求启动 Windows `SSPI` 认证上下文协商（认证码 `9`）。
     Sspi,
-    /// SASL 机制协商列表（代码 10）。
+    /// 服务端通告支持的 `SASL` 认证机制名称列表（认证码 `10`）。
     Sasl(StringList<'a>),
-    /// SASL 续传挑战（代码 11）。
+    /// 服务端下发的 `SASL` 中间挑战载荷（认证码 `11`）。
     SaslContinue(&'a [u8]),
-    /// SASL 最终校验载荷（代码 12）。
+    /// 服务端下发的 `SASL` 最终认证结果与服务端证明载荷（认证码 `12`）。
     SaslFinal(&'a [u8]),
 }
 
@@ -521,7 +583,7 @@ fn parse_authentication<'a>(payload: &'a [u8]) -> Result<Authentication<'a>, Pro
 }
 
 /// 服务端 `NegotiateProtocolVersion` 消息。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProtocolNegotiation<'a> {
     /// 服务端支持的最高协议版本号。
     pub protocol_version: u32,
@@ -538,6 +600,9 @@ fn parse_negotiate_protocol_version<'a>(
     let count = usize::try_from(count_raw)
         .map_err(|_| ProtocolError::InvalidField("negative unrecognized option count"))?;
     let options_start = cursor.remaining();
+    if options_start.len() < count {
+        return Err(err_truncated("NegotiateProtocolVersion.option"));
+    }
     let mut rest = options_start;
     for _ in 0..count {
         let cstr = CStr::from_bytes_until_nul(rest)
@@ -558,7 +623,7 @@ fn parse_negotiate_protocol_version<'a>(
 }
 
 /// 服务端 `BackendKeyData` 消息（协议 3.2 支持 4..=256 字节变长取消密钥）。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackendKeyData<'a> {
     /// 后端进程号。
     pub process_id: i32,
@@ -590,11 +655,75 @@ fn parse_backend_key_data<'a>(payload: &'a [u8]) -> Result<BackendKeyData<'a>, P
     })
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RawFieldSpan {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+impl RawFieldSpan {
+    pub(crate) const ABSENT: Self = Self {
+        start: u32::MAX,
+        end: 0,
+    };
+
+    #[inline]
+    fn from_bounds(start: usize, end: usize) -> Option<Self> {
+        if start > end {
+            return None;
+        }
+        let start = u32::try_from(start).ok()?;
+        let end = u32::try_from(end).ok().filter(|&e| e < u32::MAX)?;
+        Some(Self { start, end })
+    }
+
+    #[inline]
+    pub(crate) const fn is_present(self) -> bool {
+        self.end >= self.start
+    }
+
+    #[inline]
+    fn raw_slice(self, encoded: &[u8]) -> Option<&[u8]> {
+        if !self.is_present() {
+            return None;
+        }
+        let start = usize::try_from(self.start).ok()?;
+        let end = usize::try_from(self.end).ok()?;
+        encoded.get(start..end)
+    }
+
+    #[inline]
+    fn extract_str(self, encoded: &[u8]) -> Option<&str> {
+        std::str::from_utf8(self.raw_slice(encoded)?).ok()
+    }
+}
+
 /// 已整帧校验的 `ErrorResponse` 或 `NoticeResponse` 诊断字段视图。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct ErrorResponse<'a> {
     encoded: &'a [u8],
     count: usize,
+    v_span: RawFieldSpan,
+    s_span: RawFieldSpan,
+    c_span: RawFieldSpan,
+    m_span: RawFieldSpan,
+}
+
+impl PartialEq for ErrorResponse<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.encoded == other.encoded
+    }
+}
+
+impl Eq for ErrorResponse<'_> {}
+
+impl std::hash::Hash for ErrorResponse<'_> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.encoded.hash(state);
+        self.count.hash(state);
+    }
 }
 
 impl fmt::Debug for ErrorResponse<'_> {
@@ -656,9 +785,23 @@ impl<'a> ErrorResponse<'a> {
         Some((code, cstr))
     }
 
-    /// 按单字节标签读取首个匹配字段（跳过无关字段的 UTF-8 校验）。
+    #[inline]
+    pub(crate) const fn preindexed_spans(
+        &self,
+    ) -> (RawFieldSpan, RawFieldSpan, RawFieldSpan, RawFieldSpan) {
+        (self.v_span, self.s_span, self.c_span, self.m_span)
+    }
+
+    /// 按单字节标签读取首个匹配字段（`V`/`S`/`C`/`M` 直接命中预索引区间，其余跳过无关字段 UTF-8 校验）。
     #[must_use]
     pub fn field(&self, tag: u8) -> Option<&'a str> {
+        match tag {
+            b'V' => return self.v_span.extract_str(self.encoded),
+            b'S' => return self.s_span.extract_str(self.encoded),
+            b'C' => return self.c_span.extract_str(self.encoded),
+            b'M' => return self.m_span.extract_str(self.encoded),
+            _ => {}
+        }
         let mut bytes = self.encoded;
         let mut remaining = self.count;
         while let Some((code, cstr)) = Self::next_raw_field(&mut bytes, &mut remaining) {
@@ -669,38 +812,48 @@ impl<'a> ErrorResponse<'a> {
         None
     }
 
-    /// 严重级别（单遍扫描优先 `V`，否则回退首个 `S`）。
+    /// 严重级别（优先 `V`，否则回退首个 `S`，O(1) 零重扫）。
     #[must_use]
+    #[inline]
     pub fn severity(&self) -> &'a str {
-        let mut bytes = self.encoded;
-        let mut remaining = self.count;
-        let mut fallback_s: Option<&'a CStr> = None;
-        while let Some((code, cstr)) = Self::next_raw_field(&mut bytes, &mut remaining) {
-            if code == b'V' {
-                return cstr.to_str().unwrap_or_default();
-            }
-            if code == b'S' && fallback_s.is_none() {
-                fallback_s = Some(cstr);
-            }
-        }
-        fallback_s.and_then(|c| c.to_str().ok()).unwrap_or_default()
+        self.v_span
+            .extract_str(self.encoded)
+            .or_else(|| self.s_span.extract_str(self.encoded))
+            .unwrap_or_default()
     }
 
-    /// 是否为 `FATAL` 或 `PANIC` 级致命错误（直接比对原始字节，跳过 UTF-8 校验）。
+    /// 本地化严重级别（字段 `S`）。
     #[must_use]
+    #[inline]
+    pub fn localized_severity(&self) -> &'a str {
+        self.s_span.extract_str(self.encoded).unwrap_or_default()
+    }
+
+    /// 服务端五字符 SQLSTATE 错误码（字段 `C`）。
+    #[must_use]
+    #[inline]
+    pub fn code(&self) -> &'a str {
+        self.c_span.extract_str(self.encoded).unwrap_or_default()
+    }
+
+    /// 主要诊断消息文本（字段 `M`）。
+    #[must_use]
+    #[inline]
+    pub fn message(&self) -> &'a str {
+        self.m_span.extract_str(self.encoded).unwrap_or_default()
+    }
+
+    /// 是否为 `FATAL` 或 `PANIC` 级致命错误（O(1) 直接比对预索引字节区间）。
+    #[must_use]
+    #[inline]
     pub fn is_fatal(&self) -> bool {
-        let mut bytes = self.encoded;
-        let mut remaining = self.count;
-        let mut fallback_s: Option<&[u8]> = None;
-        while let Some((code, cstr)) = Self::next_raw_field(&mut bytes, &mut remaining) {
-            if code == b'V' {
-                return matches!(cstr.to_bytes(), b"FATAL" | b"PANIC");
-            }
-            if code == b'S' && fallback_s.is_none() {
-                fallback_s = Some(cstr.to_bytes());
-            }
+        if let Some(v) = self.v_span.raw_slice(self.encoded) {
+            return matches!(v, b"FATAL" | b"PANIC");
         }
-        matches!(fallback_s, Some(b"FATAL" | b"PANIC"))
+        matches!(
+            self.s_span.raw_slice(self.encoded),
+            Some(b"FATAL" | b"PANIC")
+        )
     }
 }
 
@@ -741,6 +894,39 @@ impl<'a> Iterator for ErrorFieldsIter<'a> {
     }
 
     #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if n >= self.remaining {
+            self.bytes = &[];
+            self.remaining = 0;
+            return None;
+        }
+        let mut cursor = self.bytes;
+        for _ in 0..n {
+            let Some((&tag, rest)) = cursor.split_first() else {
+                self.bytes = &[];
+                self.remaining = 0;
+                return None;
+            };
+            if tag == 0 {
+                self.bytes = &[];
+                self.remaining = 0;
+                return None;
+            }
+            let Ok(cstr) = CStr::from_bytes_until_nul(rest) else {
+                self.bytes = &[];
+                self.remaining = 0;
+                return None;
+            };
+            cursor = rest
+                .get(cstr.to_bytes_with_nul().len()..)
+                .unwrap_or_default();
+        }
+        self.bytes = cursor;
+        self.remaining = self.remaining.saturating_sub(n);
+        self.next()
+    }
+
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
@@ -754,6 +940,26 @@ impl ExactSizeIterator for ErrorFieldsIter<'_> {
 }
 
 impl std::iter::FusedIterator for ErrorFieldsIter<'_> {}
+
+impl<'a> IntoIterator for ErrorResponse<'a> {
+    type Item = (u8, &'a str);
+    type IntoIter = ErrorFieldsIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.fields()
+    }
+}
+
+impl<'a> IntoIterator for &ErrorResponse<'a> {
+    type Item = (u8, &'a str);
+    type IntoIter = ErrorFieldsIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.fields()
+    }
+}
 
 /// 供 `DatabaseError` 迭代已校验诊断字节的 O(1) 内部入口。
 #[inline]
@@ -770,6 +976,10 @@ fn parse_error_response<'a>(
 ) -> Result<ErrorResponse<'a>, ProtocolError> {
     let mut cursor = Cursor::new(payload);
     let mut count = 0_usize;
+    let mut v_span = RawFieldSpan::ABSENT;
+    let mut s_span = RawFieldSpan::ABSENT;
+    let mut c_span = RawFieldSpan::ABSENT;
+    let mut m_span = RawFieldSpan::ABSENT;
     loop {
         let tag = cursor.take_u8(ctx)?;
         if tag == 0 {
@@ -777,9 +987,24 @@ fn parse_error_response<'a>(
             return Ok(ErrorResponse {
                 encoded: payload,
                 count,
+                v_span,
+                s_span,
+                c_span,
+                m_span,
             });
         }
-        let _ = cursor.take_cstr(ctx)?;
+        let val_start = payload.len().saturating_sub(cursor.remaining().len());
+        let text = cursor.take_cstr(ctx)?;
+        let val_end = val_start.saturating_add(text.len());
+        if let Some(span) = RawFieldSpan::from_bounds(val_start, val_end) {
+            match tag {
+                b'V' if !v_span.is_present() => v_span = span,
+                b'S' if !s_span.is_present() => s_span = span,
+                b'C' if !c_span.is_present() => c_span = span,
+                b'M' if !m_span.is_present() => m_span = span,
+                _ => {}
+            }
+        }
         count = count.checked_add(1).ok_or(ProtocolError::InvalidField(
             "diagnostic field count overflow",
         ))?;
@@ -787,7 +1012,7 @@ fn parse_error_response<'a>(
 }
 
 /// `RowDescription` 中的单列元数据。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FieldDescription<'a> {
     /// 列名。
     pub name: &'a str,
@@ -806,10 +1031,19 @@ pub struct FieldDescription<'a> {
 }
 
 /// 已整帧校验的 `RowDescription` 视图。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowDescription<'a> {
     fields_bytes: &'a [u8],
     count: usize,
+}
+
+impl fmt::Debug for RowDescription<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RowDescription")
+            .field("columns", &self.count)
+            .field("payload_len", &self.fields_bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> RowDescription<'a> {
@@ -845,10 +1079,19 @@ impl<'a> RowDescription<'a> {
 }
 
 /// [`RowDescription`] 的不可失败精确长度迭代器。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RowDescriptionIter<'a> {
     bytes: &'a [u8],
     remaining: usize,
+}
+
+impl fmt::Debug for RowDescriptionIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RowDescriptionIter")
+            .field("remaining", &self.remaining)
+            .field("byte_len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Iterator for RowDescriptionIter<'a> {
@@ -887,6 +1130,32 @@ impl<'a> Iterator for RowDescriptionIter<'a> {
     }
 
     #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if n >= self.remaining {
+            self.bytes = &[];
+            self.remaining = 0;
+            return None;
+        }
+        let mut cursor = self.bytes;
+        for _ in 0..n {
+            let Ok(cstr) = CStr::from_bytes_until_nul(cursor) else {
+                self.bytes = &[];
+                self.remaining = 0;
+                return None;
+            };
+            let Some(next) = cursor.get(cstr.to_bytes_with_nul().len().saturating_add(18)..) else {
+                self.bytes = &[];
+                self.remaining = 0;
+                return None;
+            };
+            cursor = next;
+        }
+        self.bytes = cursor;
+        self.remaining = self.remaining.saturating_sub(n);
+        self.next()
+    }
+
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
@@ -900,6 +1169,26 @@ impl ExactSizeIterator for RowDescriptionIter<'_> {
 }
 
 impl std::iter::FusedIterator for RowDescriptionIter<'_> {}
+
+impl<'a> IntoIterator for RowDescription<'a> {
+    type Item = FieldDescription<'a>;
+    type IntoIter = RowDescriptionIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &RowDescription<'a> {
+    type Item = FieldDescription<'a>;
+    type IntoIter = RowDescriptionIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 
 pub(crate) fn parse_row_description<'a>(
     payload: &'a [u8],
@@ -929,9 +1218,18 @@ pub(crate) fn parse_row_description<'a>(
 }
 
 /// 已整帧校验的 `ParameterDescription` 参数 OID 视图（16 字节紧凑布局）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ParameterDescription<'a> {
     oid_bytes: &'a [u8],
+}
+
+impl fmt::Debug for ParameterDescription<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParameterDescription")
+            .field("params", &self.len())
+            .field("payload_len", &self.oid_bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// 内部具名 `TrustedLen` 参数 OID 迭代器，避免不透明返回类型触发 `Arc::from_iter` 二次堆分配。
@@ -954,12 +1252,12 @@ impl<'a> ParameterDescription<'a> {
     }
 
     /// 不可失败地迭代全部参数类型 OID。
+    #[must_use]
     #[inline]
-    pub fn iter(
-        &self,
-    ) -> impl ExactSizeIterator<Item = Oid> + DoubleEndedIterator + std::iter::FusedIterator + Clone + 'a
-    {
-        self.iter_trusted()
+    pub const fn iter(&self) -> ParameterDescriptionIter<'a> {
+        ParameterDescriptionIter {
+            oid_bytes: self.oid_bytes,
+        }
     }
 
     /// 供内部构造 `Arc<[Oid]>` 使用的具体 `TrustedLen` 迭代器，免去临时 `Vec` 二次堆分配。
@@ -978,6 +1276,108 @@ impl<'a> ParameterDescription<'a> {
     }
 }
 
+/// [`ParameterDescription`] 的不可失败精确长度参数类型 OID 迭代器。
+#[derive(Clone)]
+pub struct ParameterDescriptionIter<'a> {
+    oid_bytes: &'a [u8],
+}
+
+impl fmt::Debug for ParameterDescriptionIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParameterDescriptionIter")
+            .field("remaining", &self.len())
+            .field("byte_len", &self.oid_bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Iterator for ParameterDescriptionIter<'_> {
+    type Item = Oid;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&chunk, rest) = self.oid_bytes.split_first_chunk::<4>()?;
+        self.oid_bytes = rest;
+        Some(Oid(u32::from_be_bytes(chunk)))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(skip_bytes) = n.checked_mul(4) else {
+            self.oid_bytes = &[];
+            return None;
+        };
+        let Some(rest) = self.oid_bytes.get(skip_bytes..) else {
+            self.oid_bytes = &[];
+            return None;
+        };
+        self.oid_bytes = rest;
+        self.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.oid_bytes.len() / 4;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for ParameterDescriptionIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (rest, &chunk) = self.oid_bytes.split_last_chunk::<4>()?;
+        self.oid_bytes = rest;
+        Some(Oid(u32::from_be_bytes(chunk)))
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(skip_bytes) = n.checked_mul(4) else {
+            self.oid_bytes = &[];
+            return None;
+        };
+        let Some(keep_len) = self.oid_bytes.len().checked_sub(skip_bytes) else {
+            self.oid_bytes = &[];
+            return None;
+        };
+        let Some(rest) = self.oid_bytes.get(..keep_len) else {
+            self.oid_bytes = &[];
+            return None;
+        };
+        self.oid_bytes = rest;
+        self.next_back()
+    }
+}
+
+impl ExactSizeIterator for ParameterDescriptionIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.oid_bytes.len() / 4
+    }
+}
+
+impl std::iter::FusedIterator for ParameterDescriptionIter<'_> {}
+
+impl<'a> IntoIterator for ParameterDescription<'a> {
+    type Item = Oid;
+    type IntoIter = ParameterDescriptionIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &ParameterDescription<'a> {
+    type Item = Oid;
+    type IntoIter = ParameterDescriptionIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 fn parse_parameter_description<'a>(
     payload: &'a [u8],
 ) -> Result<ParameterDescription<'a>, ProtocolError> {
@@ -992,7 +1392,7 @@ fn parse_parameter_description<'a>(
 }
 
 /// 已整帧校验的 `DataRow` 借用视图。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DataRow<'a> {
     fields_bytes: &'a [u8],
     columns: usize,
@@ -1113,6 +1513,26 @@ impl ExactSizeIterator for DataRowIter<'_> {
 
 impl std::iter::FusedIterator for DataRowIter<'_> {}
 
+impl<'a> IntoIterator for DataRow<'a> {
+    type Item = Option<&'a [u8]>;
+    type IntoIter = DataRowIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &DataRow<'a> {
+    type Item = Option<&'a [u8]>;
+    type IntoIter = DataRowIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[inline]
 pub(crate) fn parse_data_row<'a>(payload: &'a [u8]) -> Result<DataRow<'a>, ProtocolError> {
     let mut cursor = Cursor::new(payload);
@@ -1137,14 +1557,15 @@ pub(crate) fn parse_data_row<'a>(payload: &'a [u8]) -> Result<DataRow<'a>, Proto
     })
 }
 
-/// 单列标量快路径：零循环直接校验并借出唯一列值。
-#[inline]
-pub(crate) fn parse_scalar_data_row(payload: &[u8]) -> Result<Option<&[u8]>, ProtocolError> {
-    let (&[c0, c1, l0, l1, l2, l3], rest) = payload
-        .split_first_chunk::<6>()
+#[inline(always)]
+fn validate_single_column_row(payload: &[u8]) -> Result<(&[u8], Option<&[u8]>), ProtocolError> {
+    let (&[c0, c1], fields_bytes) = payload
+        .split_first_chunk::<2>()
         .ok_or_else(|| err_truncated("scalar DataRow"))?;
-    let columns = u16::from_be_bytes([c0, c1]);
-    if columns != 1 {
+    let (&[l0, l1, l2, l3], rest) = fields_bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| err_truncated("scalar DataRow"))?;
+    if u16::from_be_bytes([c0, c1]) != 1 {
         return Err(err_invalid("scalar DataRow requires exactly 1 column"));
     }
     let len = i32::from_be_bytes([l0, l1, l2, l3]);
@@ -1154,7 +1575,7 @@ pub(crate) fn parse_scalar_data_row(payload: &[u8]) -> Result<Option<&[u8]>, Pro
             if !rest.is_empty() {
                 return Err(err_trailing("scalar DataRow NULL"));
             }
-            return Ok(None);
+            return Ok((fields_bytes, None));
         }
         Err(_) => return Err(err_invalid("invalid negative scalar DataRow length")),
     };
@@ -1165,22 +1586,26 @@ pub(crate) fn parse_scalar_data_row(payload: &[u8]) -> Result<Option<&[u8]>, Pro
             err_trailing("scalar DataRow value")
         });
     }
-    Ok(Some(rest))
+    Ok((fields_bytes, Some(rest)))
+}
+
+/// 单列标量快路径：零循环直接校验并借出唯一列值。
+#[inline(always)]
+pub(crate) fn parse_scalar_data_row(payload: &[u8]) -> Result<Option<&[u8]>, ProtocolError> {
+    validate_single_column_row(payload).map(|(_, value)| value)
 }
 
 /// 单列 `DataRow` 快路径：一次校验并直接返回含 4 字节长度头的已校验 [`DataRow`]。
-#[inline]
+#[inline(always)]
 pub(crate) fn parse_single_column_data_row(payload: &[u8]) -> Result<DataRow<'_>, ProtocolError> {
-    let _ = parse_scalar_data_row(payload)?;
+    let (fields_bytes, _) = validate_single_column_row(payload)?;
     Ok(DataRow {
-        fields_bytes: payload
-            .get(2..)
-            .ok_or_else(|| err_truncated("scalar DataRow"))?,
+        fields_bytes,
         columns: 1,
     })
 }
 /// `CopyInResponse` / `CopyOutResponse` 头信息。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CopyResponse<'a> {
     /// 整体传输格式（文本或二进制）。
     pub overall_format: Format,
@@ -1189,27 +1614,147 @@ pub struct CopyResponse<'a> {
     column_format_bytes: &'a [u8],
 }
 
+impl fmt::Debug for CopyResponse<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CopyResponse")
+            .field("overall_format", &self.overall_format)
+            .field("columns", &self.columns)
+            .field("payload_len", &self.column_format_bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> CopyResponse<'a> {
-    /// 迭代各列格式。
+    /// 列数。
+    #[must_use]
     #[inline]
-    pub fn column_formats(
-        &self,
-    ) -> impl ExactSizeIterator<Item = Format>
-    + DoubleEndedIterator
-    + std::iter::FusedIterator
-    + Clone
-    + 'a {
-        self.column_format_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| {
-                if i16::from_be_bytes(*chunk) == 1 {
-                    Format::Binary
-                } else {
-                    Format::Text
-                }
-            })
+    pub const fn len(&self) -> usize {
+        self.columns
+    }
+
+    /// 是否为零列 `COPY` 响应。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.columns == 0
+    }
+
+    /// 不可失败地按列序迭代各列传输格式。
+    #[must_use]
+    #[inline]
+    pub const fn column_formats(&self) -> CopyResponseIter<'a> {
+        CopyResponseIter {
+            format_bytes: self.column_format_bytes,
+        }
+    }
+}
+
+/// [`CopyResponse`] 各列传输格式的不可失败精确长度迭代器。
+#[derive(Clone)]
+pub struct CopyResponseIter<'a> {
+    format_bytes: &'a [u8],
+}
+
+impl fmt::Debug for CopyResponseIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CopyResponseIter")
+            .field("remaining", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Iterator for CopyResponseIter<'_> {
+    type Item = Format;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&chunk, rest) = self.format_bytes.split_first_chunk::<2>()?;
+        self.format_bytes = rest;
+        Some(if i16::from_be_bytes(chunk) == 1 {
+            Format::Binary
+        } else {
+            Format::Text
+        })
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(skip_bytes) = n.checked_mul(2) else {
+            self.format_bytes = &[];
+            return None;
+        };
+        let Some(rest) = self.format_bytes.get(skip_bytes..) else {
+            self.format_bytes = &[];
+            return None;
+        };
+        self.format_bytes = rest;
+        self.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.format_bytes.len() / 2;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for CopyResponseIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (rest, &chunk) = self.format_bytes.split_last_chunk::<2>()?;
+        self.format_bytes = rest;
+        Some(if i16::from_be_bytes(chunk) == 1 {
+            Format::Binary
+        } else {
+            Format::Text
+        })
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(skip_bytes) = n.checked_mul(2) else {
+            self.format_bytes = &[];
+            return None;
+        };
+        let Some(keep_len) = self.format_bytes.len().checked_sub(skip_bytes) else {
+            self.format_bytes = &[];
+            return None;
+        };
+        let Some(rest) = self.format_bytes.get(..keep_len) else {
+            self.format_bytes = &[];
+            return None;
+        };
+        self.format_bytes = rest;
+        self.next_back()
+    }
+}
+
+impl ExactSizeIterator for CopyResponseIter<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.format_bytes.len() / 2
+    }
+}
+
+impl std::iter::FusedIterator for CopyResponseIter<'_> {}
+
+impl<'a> IntoIterator for CopyResponse<'a> {
+    type Item = Format;
+    type IntoIter = CopyResponseIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.column_formats()
+    }
+}
+
+impl<'a> IntoIterator for &CopyResponse<'a> {
+    type Item = Format;
+    type IntoIter = CopyResponseIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.column_formats()
     }
 }
 
@@ -1240,53 +1785,53 @@ fn parse_copy_response<'a>(
 }
 
 /// 解析后的 `CommandComplete` 命令标签。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandTag<'a> {
-    /// `INSERT <oid> <rows>`。
+    /// 插入行完成标签（`INSERT <oid> <rows>`）。
     Insert {
         /// 服务端报告的原始 OID 字段；PostgreSQL 19 固定返回 0。
         oid: u32,
         /// 受影响行数。
         rows: u64,
     },
-    /// `SELECT <rows>`。
+    /// 查询或 `SELECT INTO` 完成标签及返回行数（`SELECT <rows>`）。
     Select(u64),
-    /// `UPDATE <rows>`。
+    /// 更新行完成标签及受影响行数（`UPDATE <rows>`）。
     Update(u64),
-    /// `DELETE <rows>`。
+    /// 删除行完成标签及受影响行数（`DELETE <rows>`）。
     Delete(u64),
-    /// `MERGE <rows>`。
+    /// 合并变更完成标签及受影响行数（`MERGE <rows>`）。
     Merge(u64),
-    /// `MOVE <rows>`。
+    /// 游标移动完成标签及移动行数（`MOVE <rows>`）。
     Move(u64),
-    /// `FETCH <rows>`。
+    /// 游标拉取完成标签及返回行数（`FETCH <rows>`）。
     Fetch(u64),
-    /// `COPY <rows>`。
+    /// 批量导入或导出完成标签及处理行数（`COPY <rows>`）。
     Copy(u64),
-    /// `BEGIN` 或 `START TRANSACTION`。
+    /// 显式开启事务块完成标签（`BEGIN` 或 `START TRANSACTION`）。
     Begin,
-    /// `COMMIT`。
+    /// 提交当前事务完成标签（`COMMIT`）。
     Commit,
-    /// `ROLLBACK`。
+    /// 回滚当前事务或回滚至保存点完成标签（`ROLLBACK`）。
     Rollback,
-    /// `SAVEPOINT`。
+    /// 建立事务保存点完成标签（`SAVEPOINT`）。
     Savepoint,
-    /// `RELEASE`。
+    /// 释放事务保存点完成标签（`RELEASE`）。
     Release,
-    /// `LISTEN`。
+    /// 注册异步通知通道监听完成标签（`LISTEN`）。
     Listen,
-    /// `UNLISTEN`。
+    /// 取消异步通知通道监听完成标签（`UNLISTEN`）。
     Unlisten,
-    /// `DEALLOCATE` 或 `DEALLOCATE ALL`。
+    /// 释放单个或全部 SQL 预备语句完成标签（`DEALLOCATE` 或 `DEALLOCATE ALL`）。
     Deallocate {
-        /// 是否为 `DEALLOCATE ALL`。
+        /// 是否为释放全部预备语句的 `DEALLOCATE ALL`。
         all: bool,
     },
-    /// `DISCARD ALL` / `DISCARD PLANS` 等。
+    /// 清理会话级缓存资源完成标签及子命令名称（如 `DISCARD ALL`、`DISCARD PLANS`）。
     Discard(&'a str),
-    /// `CALL`。
+    /// 调用存储过程完成标签（`CALL`）。
     Call,
-    /// 其他合法 SQL 命令标签（如 `CREATE TABLE`、`REPACK`、`WAIT` 等）。
+    /// 其他合法 SQL 命令完成标签原文（如 `CREATE TABLE`、`REPACK`、`WAIT`）。
     Other(&'a str),
 }
 
@@ -1319,6 +1864,11 @@ pub fn parse_command_tag(tag: &str) -> Result<CommandTag<'_>, ProtocolError> {
     if let Some((_, command)) = common_command_tag(tag) {
         return Ok(command);
     }
+    if tag.contains('\0') {
+        return Err(ProtocolError::InvalidField(
+            "CommandComplete tag contains NUL",
+        ));
+    }
     parse_command_tag_general(tag)
 }
 #[inline]
@@ -1338,6 +1888,38 @@ fn parse_ascii_u64(s: &str, ctx: &'static str) -> Result<u64, ProtocolError> {
             .ok_or(ProtocolError::InvalidField(ctx))?;
     }
     Ok(acc)
+}
+
+#[inline]
+fn is_valid_deallocate_ident(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if first == b'"' {
+        if bytes.len() < 3 || bytes.last() != Some(&b'"') {
+            return false;
+        }
+        let Some(inner) = bytes.get(1..bytes.len().saturating_sub(1)) else {
+            return false;
+        };
+        let mut idx = 0_usize;
+        while let Some(&b) = inner.get(idx) {
+            if b == b'"' {
+                if inner.get(idx.saturating_add(1)) != Some(&b'"') {
+                    return false;
+                }
+                idx = idx.saturating_add(2);
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
+        return true;
+    }
+    (first.is_ascii_alphabetic() || first == b'_' || first >= 0x80)
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80)
 }
 
 #[inline]
@@ -1388,14 +1970,33 @@ fn parse_command_tag_general(tag: &str) -> Result<CommandTag<'_>, ProtocolError>
                 let rows = parse_ascii_u64(count_str, "invalid COPY row count")?;
                 return Ok(CommandTag::Copy(rows));
             }
-            "DISCARD" => return Ok(CommandTag::Discard(count_str)),
+            "DISCARD" => {
+                if count_str.eq_ignore_ascii_case("ALL")
+                    || count_str.eq_ignore_ascii_case("PLANS")
+                    || count_str.eq_ignore_ascii_case("SEQUENCES")
+                    || count_str.eq_ignore_ascii_case("TEMP")
+                    || count_str.eq_ignore_ascii_case("TEMPORARY")
+                {
+                    return Ok(CommandTag::Discard(count_str));
+                }
+                return Err(ProtocolError::InvalidField("malformed DISCARD command tag"));
+            }
             "DEALLOCATE" => {
-                return Ok(CommandTag::Deallocate {
-                    all: count_str.eq_ignore_ascii_case("ALL"),
-                });
+                if count_str.eq_ignore_ascii_case("ALL") {
+                    return Ok(CommandTag::Deallocate { all: true });
+                }
+                if is_valid_deallocate_ident(count_str) {
+                    return Ok(CommandTag::Deallocate { all: false });
+                }
+                return Err(ProtocolError::InvalidField(
+                    "malformed DEALLOCATE command tag",
+                ));
             }
             _ => {}
         }
+    }
+    if tag == "DISCARD" {
+        return Err(ProtocolError::InvalidField("malformed DISCARD command tag"));
     }
     Ok(match tag {
         "START TRANSACTION" => CommandTag::Begin,
@@ -1456,8 +2057,53 @@ common_commands! {
     SAVEPOINT: "SAVEPOINT" => CommandTag::Savepoint,
     RELEASE: "RELEASE" => CommandTag::Release,
 }
+#[inline]
+fn parse_ascii_digits_bytes(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc = 0_u64;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
 #[inline(never)]
 fn parse_command_complete_slow(payload: &[u8]) -> Result<ParsedCommandComplete<'_>, ProtocolError> {
+    if let Some((&0, raw_bytes)) = payload.split_last() {
+        let fast_tag = if let Some(digits) = raw_bytes.strip_prefix(b"SELECT ") {
+            parse_ascii_digits_bytes(digits).map(CommandTag::Select)
+        } else if let Some(digits) = raw_bytes.strip_prefix(b"INSERT 0 ") {
+            parse_ascii_digits_bytes(digits).map(|rows| CommandTag::Insert { oid: 0, rows })
+        } else if let Some(digits) = raw_bytes.strip_prefix(b"UPDATE ") {
+            parse_ascii_digits_bytes(digits).map(CommandTag::Update)
+        } else if let Some(digits) = raw_bytes.strip_prefix(b"DELETE ") {
+            parse_ascii_digits_bytes(digits).map(CommandTag::Delete)
+        } else if let Some(digits) = raw_bytes.strip_prefix(b"COPY ") {
+            parse_ascii_digits_bytes(digits).map(CommandTag::Copy)
+        } else if let Some(digits) = raw_bytes.strip_prefix(b"MERGE ") {
+            parse_ascii_digits_bytes(digits).map(CommandTag::Merge)
+        } else if let Some(digits) = raw_bytes.strip_prefix(b"FETCH ") {
+            parse_ascii_digits_bytes(digits).map(CommandTag::Fetch)
+        } else if let Some(digits) = raw_bytes.strip_prefix(b"MOVE ") {
+            parse_ascii_digits_bytes(digits).map(CommandTag::Move)
+        } else {
+            None
+        };
+        if let Some(tag) = fast_tag
+            && let Ok(raw) = std::str::from_utf8(raw_bytes)
+        {
+            return Ok(ParsedCommandComplete {
+                raw,
+                static_tag: None,
+                tag,
+            });
+        }
+    }
     let mut cursor = Cursor::new(payload);
     let raw = cursor.take_cstr("CommandComplete")?;
     cursor.finish("CommandComplete")?;
@@ -1481,8 +2127,420 @@ pub(crate) fn parse_ready_for_query(payload: &[u8]) -> Result<TransactionStatus,
     }
 }
 
+/// 识别连续未读切片头部的完整 `ReadyForQuery(6B)` 帧并返回事务状态。
+#[inline(always)]
+pub(crate) fn match_fused_ready_for_query(unread: &[u8]) -> Option<TransactionStatus> {
+    let (&[b'Z', 0, 0, 0, 5, st], _) = unread.split_first_chunk::<6>()? else {
+        return None;
+    };
+    match st {
+        b'I' => Some(TransactionStatus::Idle),
+        b'T' => Some(TransactionStatus::InTransaction),
+        b'E' => Some(TransactionStatus::FailedTransaction),
+        _ => None,
+    }
+}
+
+/// 识别并切分连续缓冲头部的完整单行 `SELECT 1` 独立同步响应序列：
+/// `BindComplete(5B) + DataRow(5B + payload) + CommandComplete("SELECT 1\0", 14B) + ReadyForQuery(6B)`（共 `30 + payload.len()` 字节）。
+#[inline(always)]
+pub(crate) fn match_fused_select1_ready(
+    unread: &[u8],
+    max_row_payload: usize,
+) -> Option<(&[u8], TransactionStatus, usize)> {
+    let (&[b'2', 0, 0, 0, 4, b'D', d0, d1, d2, d3], after_tag) =
+        unread.split_first_chunk::<10>()?
+    else {
+        return None;
+    };
+    let d_declared = u32::from_be_bytes([d0, d1, d2, d3]);
+    let d_payload_len = usize::try_from(d_declared.checked_sub(4)?).ok()?;
+    if d_payload_len > max_row_payload {
+        return None;
+    }
+    let (d_payload, after_row) = after_tag.split_at_checked(d_payload_len)?;
+    let (
+        &[
+            b'C',
+            0,
+            0,
+            0,
+            13,
+            b'S',
+            b'E',
+            b'L',
+            b'E',
+            b'C',
+            b'T',
+            b' ',
+            b'1',
+            0,
+            b'Z',
+            0,
+            0,
+            0,
+            5,
+            st,
+        ],
+        _,
+    ) = after_row.split_first_chunk::<20>()?
+    else {
+        return None;
+    };
+    let status = match st {
+        b'I' => TransactionStatus::Idle,
+        b'T' => TransactionStatus::InTransaction,
+        b'E' => TransactionStatus::FailedTransaction,
+        _ => return None,
+    };
+    Some((d_payload, status, 30 + d_payload_len))
+}
+
+/// 识别并切分连续缓冲头部的组模式单行 `SELECT 1` 成员响应序列：
+/// `BindComplete(5B) + DataRow(5B + payload) + CommandComplete("SELECT 1\0", 14B)`（共 `24 + payload.len()` 字节）。
+#[inline(always)]
+pub(crate) fn match_fused_select1_group_member(
+    unread: &[u8],
+    max_row_payload: usize,
+) -> Option<(&[u8], usize)> {
+    let (&[b'2', 0, 0, 0, 4, b'D', d0, d1, d2, d3], after_tag) =
+        unread.split_first_chunk::<10>()?
+    else {
+        return None;
+    };
+    let d_declared = u32::from_be_bytes([d0, d1, d2, d3]);
+    let d_payload_len = usize::try_from(d_declared.checked_sub(4)?).ok()?;
+    if d_payload_len > max_row_payload {
+        return None;
+    }
+    let (d_payload, after_row) = after_tag.split_at_checked(d_payload_len)?;
+    let (
+        &[
+            b'C',
+            0,
+            0,
+            0,
+            13,
+            b'S',
+            b'E',
+            b'L',
+            b'E',
+            b'C',
+            b'T',
+            b' ',
+            b'1',
+            0,
+        ],
+        _,
+    ) = after_row.split_first_chunk::<14>()?
+    else {
+        return None;
+    };
+    Some((d_payload, 24 + d_payload_len))
+}
+
+/// 识别并切分无结果行预备语句的完整 3 帧响应序列：
+/// `BindComplete(5B) + CommandComplete(5B + payload) + ReadyForQuery(6B)`（共 `16 + payload.len()` 字节）。
+#[inline(always)]
+pub(crate) fn match_fused_exec_ready(
+    unread: &[u8],
+    max_cmd_payload: usize,
+) -> Option<(&[u8], TransactionStatus, usize)> {
+    let (&[b'2', 0, 0, 0, 4, b'C', c0, c1, c2, c3], after_c) = unread.split_first_chunk::<10>()?
+    else {
+        return None;
+    };
+    let c_declared = u32::from_be_bytes([c0, c1, c2, c3]);
+    let c_payload_len = usize::try_from(c_declared.checked_sub(4)?).ok()?;
+    if c_payload_len > max_cmd_payload {
+        return None;
+    }
+    let (c_payload, after_cmd) = after_c.split_at_checked(c_payload_len)?;
+    let status = match_fused_ready_for_query(after_cmd)?;
+    Some((c_payload, status, 16 + c_payload_len))
+}
+
+/// 识别并切分组模式无结果行或零行预备语句的成员响应序列：
+/// `BindComplete(5B) + CommandComplete(5B + payload)`（共 `10 + payload.len()` 字节）。
+#[inline(always)]
+pub(crate) fn match_fused_exec_group_member(
+    unread: &[u8],
+    max_cmd_payload: usize,
+) -> Option<(&[u8], usize)> {
+    let (&[b'2', 0, 0, 0, 4, b'C', c0, c1, c2, c3], after_c) = unread.split_first_chunk::<10>()?
+    else {
+        return None;
+    };
+    let c_declared = u32::from_be_bytes([c0, c1, c2, c3]);
+    let c_payload_len = usize::try_from(c_declared.checked_sub(4)?).ok()?;
+    if c_payload_len > max_cmd_payload {
+        return None;
+    }
+    let (c_payload, _) = after_c.split_at_checked(c_payload_len)?;
+    Some((c_payload, 10 + c_payload_len))
+}
+
+/// 识别并切分组模式单行返回查询或 `RETURNING` 语句的成员响应序列：
+/// `BindComplete(5B) + DataRow(5B + d_payload) + CommandComplete(5B + c_payload)`（共 `15 + d_payload.len() + c_payload.len()` 字节）。
+#[inline(always)]
+pub(crate) fn match_fused_one_row_group_member(
+    unread: &[u8],
+    max_row_payload: usize,
+    max_cmd_payload: usize,
+) -> Option<(&[u8], &[u8], usize)> {
+    let (&[b'2', 0, 0, 0, 4, b'D', d0, d1, d2, d3], after_d_hdr) =
+        unread.split_first_chunk::<10>()?
+    else {
+        return None;
+    };
+    let d_declared = u32::from_be_bytes([d0, d1, d2, d3]);
+    let d_payload_len = usize::try_from(d_declared.checked_sub(4)?).ok()?;
+    if d_payload_len > max_row_payload {
+        return None;
+    }
+    let (d_payload, after_row) = after_d_hdr.split_at_checked(d_payload_len)?;
+    let (&[b'C', c0, c1, c2, c3], after_c_hdr) = after_row.split_first_chunk::<5>()? else {
+        return None;
+    };
+    let c_declared = u32::from_be_bytes([c0, c1, c2, c3]);
+    let c_payload_len = usize::try_from(c_declared.checked_sub(4)?).ok()?;
+    if c_payload_len > max_cmd_payload {
+        return None;
+    }
+    let (c_payload, _) = after_c_hdr.split_at_checked(c_payload_len)?;
+    Some((d_payload, c_payload, 15 + d_payload_len + c_payload_len))
+}
+
+/// 识别并切分单行返回查询或 `RETURNING` 语句的完整 4 帧响应序列
+/// （`BindComplete` + `DataRow` + 任意 `CommandComplete` + `ReadyForQuery`）。
+#[inline(always)]
+pub(crate) fn match_fused_one_row_ready(
+    unread: &[u8],
+    max_row_payload: usize,
+    max_cmd_payload: usize,
+) -> Option<(&[u8], &[u8], TransactionStatus, usize)> {
+    let (&[b'2', 0, 0, 0, 4, b'D', d0, d1, d2, d3], after_d_hdr) =
+        unread.split_first_chunk::<10>()?
+    else {
+        return None;
+    };
+    let d_declared = u32::from_be_bytes([d0, d1, d2, d3]);
+    let d_payload_len = usize::try_from(d_declared.checked_sub(4)?).ok()?;
+    if d_payload_len > max_row_payload {
+        return None;
+    }
+    let (d_payload, after_row) = after_d_hdr.split_at_checked(d_payload_len)?;
+    let (&[b'C', c0, c1, c2, c3], after_c_hdr) = after_row.split_first_chunk::<5>()? else {
+        return None;
+    };
+    let c_declared = u32::from_be_bytes([c0, c1, c2, c3]);
+    let c_payload_len = usize::try_from(c_declared.checked_sub(4)?).ok()?;
+    if c_payload_len > max_cmd_payload {
+        return None;
+    }
+    let (c_payload, after_cmd) = after_c_hdr.split_at_checked(c_payload_len)?;
+    let status = match_fused_ready_for_query(after_cmd)?;
+    Some((
+        d_payload,
+        c_payload,
+        status,
+        21 + d_payload_len + c_payload_len,
+    ))
+}
+
+/// 识别并切分无行简单查询命令（如 `BEGIN`、`COMMIT`、`ROLLBACK`、DDL）的完整 2 帧响应序列
+/// （`CommandComplete` + `ReadyForQuery`）。
+#[inline(always)]
+pub(crate) fn match_fused_simple_cmd_ready(
+    unread: &[u8],
+    max_cmd_payload: usize,
+) -> Option<(&[u8], TransactionStatus, usize)> {
+    let (&[b'C', c0, c1, c2, c3], after_c_hdr) = unread.split_first_chunk::<5>()? else {
+        return None;
+    };
+    let c_declared = u32::from_be_bytes([c0, c1, c2, c3]);
+    let c_payload_len = usize::try_from(c_declared.checked_sub(4)?).ok()?;
+    if c_payload_len > max_cmd_payload {
+        return None;
+    }
+    let (c_payload, after_cmd) = after_c_hdr.split_at_checked(c_payload_len)?;
+    let status = match_fused_ready_for_query(after_cmd)?;
+    Some((c_payload, status, 11 + c_payload_len))
+}
+
+/// 识别并切分单往返预备事务（`BEGIN` + 单行返回语句如 `UPDATE ... RETURNING` + `COMMIT` + `Sync`）
+/// 的完整 8 帧成功响应序列（共 `54 + d_payload.len() + c_payload.len()` 字节）。
+#[inline(always)]
+pub(crate) fn match_fused_single_tx_one_row(
+    unread: &[u8],
+    max_row_payload: usize,
+    max_cmd_payload: usize,
+) -> Option<(&[u8], &[u8], usize)> {
+    let (
+        &[
+            b'2',
+            0,
+            0,
+            0,
+            4,
+            b'C',
+            0,
+            0,
+            0,
+            10,
+            b'B',
+            b'E',
+            b'G',
+            b'I',
+            b'N',
+            0,
+            b'2',
+            0,
+            0,
+            0,
+            4,
+            b'D',
+            d0,
+            d1,
+            d2,
+            d3,
+        ],
+        after_d_hdr,
+    ) = unread.split_first_chunk::<26>()?
+    else {
+        return None;
+    };
+    let d_declared = u32::from_be_bytes([d0, d1, d2, d3]);
+    let d_payload_len = usize::try_from(d_declared.checked_sub(4)?).ok()?;
+    if d_payload_len > max_row_payload {
+        return None;
+    }
+    let (d_payload, after_row) = after_d_hdr.split_at_checked(d_payload_len)?;
+    let (&[b'C', c0, c1, c2, c3], after_c_hdr) = after_row.split_first_chunk::<5>()? else {
+        return None;
+    };
+    let c_declared = u32::from_be_bytes([c0, c1, c2, c3]);
+    let c_payload_len = usize::try_from(c_declared.checked_sub(4)?).ok()?;
+    if c_payload_len > max_cmd_payload {
+        return None;
+    }
+    let (c_payload, after_body) = after_c_hdr.split_at_checked(c_payload_len)?;
+    let (
+        &[
+            b'2',
+            0,
+            0,
+            0,
+            4,
+            b'C',
+            0,
+            0,
+            0,
+            11,
+            b'C',
+            b'O',
+            b'M',
+            b'M',
+            b'I',
+            b'T',
+            0,
+            b'Z',
+            0,
+            0,
+            0,
+            5,
+            b'I',
+        ],
+        _,
+    ) = after_body.split_first_chunk::<23>()?
+    else {
+        return None;
+    };
+    Some((d_payload, c_payload, 54 + d_payload_len + c_payload_len))
+}
+
+/// 识别并切分单往返预备事务（`BEGIN` + 无行 DML + `COMMIT` + `Sync`）的完整 7 帧成功响应序列（共 `49 + payload.len()` 字节）。
+#[inline(always)]
+pub(crate) fn match_fused_single_tx_exec(
+    unread: &[u8],
+    max_cmd_payload: usize,
+) -> Option<(&[u8], usize)> {
+    let (
+        &[
+            b'2',
+            0,
+            0,
+            0,
+            4,
+            b'C',
+            0,
+            0,
+            0,
+            10,
+            b'B',
+            b'E',
+            b'G',
+            b'I',
+            b'N',
+            0,
+            b'2',
+            0,
+            0,
+            0,
+            4,
+            b'C',
+            c0,
+            c1,
+            c2,
+            c3,
+        ],
+        after_c,
+    ) = unread.split_first_chunk::<26>()?
+    else {
+        return None;
+    };
+    let c_declared = u32::from_be_bytes([c0, c1, c2, c3]);
+    let c_payload_len = usize::try_from(c_declared.checked_sub(4)?).ok()?;
+    if c_payload_len > max_cmd_payload {
+        return None;
+    }
+    let (c_payload, after_body) = after_c.split_at_checked(c_payload_len)?;
+    let (
+        &[
+            b'2',
+            0,
+            0,
+            0,
+            4,
+            b'C',
+            0,
+            0,
+            0,
+            11,
+            b'C',
+            b'O',
+            b'M',
+            b'M',
+            b'I',
+            b'T',
+            0,
+            b'Z',
+            0,
+            0,
+            0,
+            5,
+            b'I',
+        ],
+        _,
+    ) = after_body.split_first_chunk::<23>()?
+    else {
+        return None;
+    };
+    Some((c_payload, 49 + c_payload_len))
+}
+
 /// 建连、认证、查询、通知及单向 COPY 使用的 PostgreSQL 3.2 服务端消息，借用当前帧的载荷。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendMessage<'a> {
     /// 认证请求与挑战（`R`）。
     Authentication(Authentication<'a>),
@@ -1687,5 +2745,134 @@ pub fn parse_backend<'a>(frame: Frame<'a>) -> Result<BackendMessage<'a>, Protoco
             frame.payload,
         )?)),
         other => Err(ProtocolError::UnknownMessageTag(other)),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "单元测试允许使用 unwrap 校验断言")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_response_convenience_getters_and_view_into_iterators_work() {
+        let err_frame = Frame {
+            tag: b'E',
+            payload: b"VERROR\0SFEHLER\0C23505\0Mduplicate key\0\0",
+        };
+        let BackendMessage::ErrorResponse(resp) = parse_backend(err_frame).unwrap() else {
+            return;
+        };
+        assert_eq!(resp.severity(), "ERROR");
+        assert_eq!(resp.localized_severity(), "FEHLER");
+        assert_eq!(resp.code(), "23505");
+        assert_eq!(resp.message(), "duplicate key");
+        assert_eq!((&resp).into_iter().count(), 4);
+
+        let sasl_frame = Frame {
+            tag: b'R',
+            payload: b"\0\0\0\x0aSCRAM-SHA-256\0SCRAM-SHA-256-PLUS\0\0",
+        };
+        if let BackendMessage::Authentication(Authentication::Sasl(mechs)) =
+            parse_backend(sasl_frame).unwrap()
+        {
+            let collected: Vec<&str> = (&mechs).into_iter().collect();
+            assert_eq!(collected, ["SCRAM-SHA-256", "SCRAM-SHA-256-PLUS"]);
+        }
+
+        let param_frame = Frame {
+            tag: b't',
+            payload: &[0, 2, 0, 0, 0, 23, 0, 0, 0, 25],
+        };
+        if let BackendMessage::ParameterDescription(pd) = parse_backend(param_frame).unwrap() {
+            let oids: Vec<Oid> = (&pd).into_iter().collect();
+            assert_eq!(oids, [Oid(23), Oid(25)]);
+        }
+
+        let row_desc =
+            parse_row_description(b"\0\x01id\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\x01")
+                .unwrap();
+        let names: Vec<&str> = (&row_desc).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["id"]);
+
+        let row = parse_single_column_data_row(b"\0\x01\0\0\0\x02ok").unwrap();
+        let cols: Vec<Option<&[u8]>> = (&row).into_iter().collect();
+        assert_eq!(cols, [Some(b"ok".as_slice())]);
+    }
+
+    #[test]
+    fn parse_command_tag_validates_discard_and_deallocate_suffixes() {
+        assert_eq!(
+            parse_command_tag("DEALLOCATE").unwrap(),
+            CommandTag::Deallocate { all: false }
+        );
+        assert_eq!(
+            parse_command_tag("DEALLOCATE ALL").unwrap(),
+            CommandTag::Deallocate { all: true }
+        );
+        for good_dealloc in [
+            "DEALLOCATE s1",
+            "DEALLOCATE _stmt$9",
+            "DEALLOCATE 语句_1",
+            "DEALLOCATE s_查询",
+            "DEALLOCATE \"my stmt\"",
+            "DEALLOCATE \"123\"",
+            "DEALLOCATE \"ALL\"",
+            "DEALLOCATE \"\"\"\"",
+            "DEALLOCATE \"a\"\"b\"",
+            "DEALLOCATE \"中文 语句\"",
+        ] {
+            assert_eq!(
+                parse_command_tag(good_dealloc).unwrap(),
+                CommandTag::Deallocate { all: false },
+                "{good_dealloc}"
+            );
+        }
+        for bad in [
+            "DEALLOCATE ",
+            "DEALLOCATE 123",
+            "DEALLOCATE $bad",
+            "DEALLOCATE ALL extra",
+            "DEALLOCATE \"\"",
+            "DEALLOCATE \"unclosed",
+            "DEALLOCATE \"\"\"",
+            "DEALLOCATE \"a\"b\"",
+            "DEALLOCATE \"a\" extra",
+            "DEALLOCATE \"a\0b\"",
+        ] {
+            assert!(parse_command_tag(bad).is_err(), "{bad}");
+        }
+
+        let truncated_neg = Frame {
+            tag: b'v',
+            payload: &[0, 3, 0, 0, 0, 0, 0, 5, b'a', 0],
+        };
+        assert!(matches!(
+            parse_backend(truncated_neg),
+            Err(ProtocolError::Truncated("NegotiateProtocolVersion.option"))
+        ));
+
+        for good in [
+            "DISCARD ALL",
+            "DISCARD PLANS",
+            "DISCARD SEQUENCES",
+            "DISCARD TEMP",
+            "DISCARD TEMPORARY",
+        ] {
+            assert!(matches!(
+                parse_command_tag(good),
+                Ok(CommandTag::Discard(_))
+            ));
+        }
+        for bad in ["DISCARD", "DISCARD ", "DISCARD 1", "DISCARD ALL extra"] {
+            assert!(parse_command_tag(bad).is_err(), "{bad}");
+        }
+        for nul_tag in ["CREATE TABLE\0foo", "VACUUM\0"] {
+            assert_eq!(
+                parse_command_tag(nul_tag),
+                Err(ProtocolError::InvalidField(
+                    "CommandComplete tag contains NUL"
+                ))
+            );
+        }
     }
 }

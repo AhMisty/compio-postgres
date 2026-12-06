@@ -118,7 +118,8 @@ class Histogram:
         return result
 
 
-def read_segments(directory, count, quota, header, expected):
+def read_segments(directory, count, quota, header, expected, batch_rows=1):
+    expected_completed = quota * batch_rows
     previous_end = 0
     for i in range(1, count + 1):
         stem = directory / f"{i:06d}"
@@ -130,30 +131,31 @@ def read_segments(directory, count, quota, header, expected):
             if row is None or next(reader, None) is not None:
                 raise ValueError("每段需要一条测量记录")
         if ([row[key] for key in header[:6]] != expected or row["workload"] != "copy_in"
-                or int(row["completed"]) != quota or int(row["latency_samples"]) != quota):
+                or int(row["completed"]) != expected_completed or int(row["latency_samples"]) != quota):
             raise ValueError("分段工作负载、配置或实际完成数与计划不符")
         start, end = int(row["started_unix_ms"]), int(row["finished_unix_ms"])
         elapsed = int(row["elapsed_ns"])
         if start < previous_end or end <= start or elapsed <= 0:
             raise ValueError("分段窗口重叠或时长无效")
-        if not math.isfinite(float(row["rate"])) or abs(float(row["rate"]) - quota * 1e9 / elapsed) > 0.011:
+        if not math.isfinite(float(row["rate"])) or abs(float(row["rate"]) - expected_completed * 1e9 / elapsed) > 0.011:
             raise ValueError("分段速率与单调计时时长不符")
         previous_end = end
         yield stem, row
 
 
-def combine(directory, count, quota, wall_ns, header, percentiles, expected, validate_row, histogram=None):
-    if count < 1 or quota < 1 or wall_ns <= 0:
-        raise ValueError("段数、每段批数和整轮时长必须为正")
+def combine(directory, count, quota, wall_ns, header, percentiles, expected, validate_row, histogram=None, batch_rows=1):
+    if count < 1 or quota < 1 or batch_rows < 1 or wall_ns <= 0:
+        raise ValueError("段数、每段批数、每批行数和整轮时长必须为正")
     if histogram is None:
         histogram = Histogram()
+    expected_completed = quota * batch_rows
     elapsed = payload = rss = 0
     counts = dict.fromkeys(("voluntary_switches", "involuntary_switches", "syscr", "syscw"), 0)
     user_cpu = sys_cpu = rx = tx = 0.0
     allocations = None
     first = last = None
-    for stem, row in read_segments(directory, count, quota, header, expected):
-        validate_row(row, quota)
+    for stem, row in read_segments(directory, count, quota, header, expected, batch_rows=batch_rows):
+        validate_row(row, expected_completed)
         histogram.add(stem.with_suffix(".hist.json"), row, quota, percentiles)
         if first is None:
             first = row
@@ -165,8 +167,8 @@ def combine(directory, count, quota, wall_ns, header, percentiles, expected, val
         rss = max(rss, int(row["rss_kib"]))
         user_cpu += float(row["user_cpu_s"])
         sys_cpu += float(row["sys_cpu_s"])
-        rx += float(row["rx_bytes_per_query"]) * quota
-        tx += float(row["tx_bytes_per_query"]) * quota
+        rx += float(row["rx_bytes_per_query"]) * expected_completed
+        tx += float(row["tx_bytes_per_query"]) * expected_completed
         for key in counts:
             counts[key] += int(row[key])
         if bool(row["alloc_count"]) != (allocations is not None) or bool(row["alloc_count"]) != bool(row["alloc_bytes"]):
@@ -176,15 +178,16 @@ def combine(directory, count, quota, wall_ns, header, percentiles, expected, val
             allocations[1] += int(row["alloc_bytes"])
     if wall_ns < elapsed:
         raise ValueError("整轮时长小于所有有效窗口时长之和")
-    total = histogram.total
+    total_samples = histogram.total
+    total_completed = count * expected_completed
     cpu = user_cpu + sys_cpu
     merged = dict(first)
     merged.update(histogram.statistics(percentiles), **counts)
-    merged.update(completed=total, latency_samples=total, elapsed_ns=elapsed, payload_bytes=payload,
+    merged.update(completed=total_completed, latency_samples=total_samples, elapsed_ns=elapsed, payload_bytes=payload,
                   finished_unix_ms=last["finished_unix_ms"], rss_kib=rss,
-                  rate=f"{total * 1e9 / elapsed:.2f}", client_cores=f"{cpu * 1e9 / elapsed:.4f}",
-                  client_us_per_query=f"{cpu * 1e6 / total:.4f}",
-                  rx_bytes_per_query=f"{rx / total:.1f}", tx_bytes_per_query=f"{tx / total:.1f}",
+                  rate=f"{total_completed * 1e9 / elapsed:.2f}", client_cores=f"{cpu * 1e9 / elapsed:.4f}",
+                  client_us_per_query=f"{cpu * 1e6 / total_completed:.4f}",
+                  rx_bytes_per_query=f"{rx / total_completed:.1f}", tx_bytes_per_query=f"{tx / total_completed:.1f}",
                   user_cpu_s=f"{user_cpu:.4f}", sys_cpu_s=f"{sys_cpu:.4f}",
                   alloc_count=allocations[0] if allocations is not None else "",
                   alloc_bytes=allocations[1] if allocations is not None else "")

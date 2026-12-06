@@ -7,11 +7,15 @@ publish.workspace = true
 description = "compio-postgres 对照基准客户端，不随 crate 发布"
 
 [features]
-alloc-stats = []
+alloc-stats = ["bench-common/alloc-stats"]
 
 [dependencies]
+bench-common.workspace = true
 compio-postgres = { path = "../..", default-features = false, features = ["tls", "service"] }
 compio = { workspace = true, features = ["runtime"] }
+
+[target.'cfg(unix)'.dependencies]
+compio-pool = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 compio = { workspace = true, features = ["io-uring"] }

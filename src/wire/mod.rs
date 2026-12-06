@@ -9,11 +9,12 @@ mod backend;
 pub(crate) mod frontend;
 
 pub use backend::{
-    Authentication, BackendKeyData, BackendMessage, CommandTag, CopyResponse, DataRow, DataRowIter,
-    ErrorFieldsIter, ErrorResponse, FieldDescription, Frame, FrameParse, MAX_CANCEL_KEY_LEN,
-    MIN_CANCEL_KEY_LEN, PROTOCOL_VERSION, ParameterDescription, ProtocolError, ProtocolNegotiation,
-    RowDescription, RowDescriptionIter, StringList, StringListIter, TransactionStatus,
-    parse_backend, parse_command_tag, parse_frame,
+    Authentication, BackendKeyData, BackendMessage, CommandTag, CopyResponse, CopyResponseIter,
+    DataRow, DataRowIter, ErrorFieldsIter, ErrorResponse, FieldDescription, Frame, FrameParse,
+    MAX_CANCEL_KEY_LEN, MIN_CANCEL_KEY_LEN, PROTOCOL_VERSION, ParameterDescription,
+    ParameterDescriptionIter, ProtocolError, ProtocolNegotiation, RowDescription,
+    RowDescriptionIter, StringList, StringListIter, TransactionStatus, parse_backend,
+    parse_command_tag, parse_frame,
 };
 pub use frontend::{
     MAX_STARTUP_PACKET_LEN, encode_bind, encode_cancel, encode_close_portal,
@@ -24,14 +25,16 @@ pub use frontend::{
 };
 
 pub(crate) use backend::{
-    common_command_tag, diagnostic_fields, frame_header, parse_command_complete, parse_data_row,
-    parse_ready_for_query, parse_row_description, parse_scalar_data_row,
-    parse_single_column_data_row,
+    RawFieldSpan, common_command_tag, diagnostic_fields, frame_header,
+    match_fused_exec_group_member, match_fused_exec_ready, match_fused_one_row_group_member,
+    match_fused_one_row_ready, match_fused_ready_for_query, match_fused_select1_group_member,
+    match_fused_select1_ready, match_fused_simple_cmd_ready, match_fused_single_tx_exec,
+    match_fused_single_tx_one_row, parse_command_complete, parse_data_row, parse_ready_for_query,
+    parse_row_description, parse_scalar_data_row, parse_single_column_data_row,
 };
 pub(crate) use frontend::{
-    CLOSE_MESSAGE_OVERHEAD, CheckedStartup, PortalName, StatementName, encode_bind_validated,
-    encode_close_portal_validated, encode_close_statement_validated,
+    BakedBindTemplate, CLOSE_MESSAGE_OVERHEAD, CheckedStartup, PortalName, StatementName,
+    encode_bind_validated, encode_close_portal_validated, encode_close_statement_validated,
     encode_describe_statement_validated, encode_execute_validated, encode_parse_validated,
-    encode_prepared_bind_execute, encode_prepared_bind_execute_staged,
-    validate_startup_extra_parameters,
+    encode_prepared_bind_execute_staged, validate_startup_extra_parameters,
 };

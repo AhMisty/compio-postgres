@@ -10,21 +10,33 @@
     feature = "diagnostics",
     doc = "\n使用 [`diagnostics::snapshot`] 查看当前线程的诊断计数。"
 )]
-#![forbid(unsafe_code)]
+#![forbid(
+    unsafe_code,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::dbg_macro,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::mem_forget,
+    clippy::empty_drop,
+    clippy::exit
+)]
 #![cfg_attr(
     not(test),
     forbid(
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::panic,
+        clippy::panic_in_result_fn,
         clippy::indexing_slicing,
-        clippy::todo,
-        clippy::unimplemented,
+        clippy::missing_asserts_for_indexing,
         clippy::unreachable,
         clippy::unwrap_in_result,
-        clippy::dbg_macro,
-        clippy::exit,
-        clippy::mem_forget
+        clippy::infinite_loop,
+        clippy::print_stdout,
+        clippy::print_stderr
     )
 )]
 
@@ -44,22 +56,19 @@ mod wire;
 
 #[cfg(feature = "tls-custom")]
 pub use client::TlsConnection;
-#[cfg(all(unix, feature = "tls-custom"))]
-pub use client::TlsReadinessConnection;
+#[cfg(unix)]
+pub use client::UnixConnection;
 pub use client::{
     CancelHandle, CommandTagText, Connection, CopyColumnFormats, CopyCompletion, CopyDataBuffer,
     CopyIn, CopyInfo, CopyOut, Executor, Listener, Notification, PipelineControl,
     PipelineItemOutcome, PipelineMemberEvent, PipelineOptions, PipelineRequest, PipelineStage,
     PipelineSupply, Portal, PortalFetchCompletion, PrepareSpec, PreparedStatement,
-    PreparedStatementStorage, QueryCompletion, QueryOptions, ReuseState, RowStream, ServerInfo,
-    SessionParameters, SessionParametersIter, SyncMode, TcpConnection, Transaction,
+    PreparedStatementStorage, PreparedTransaction, QueryCompletion, QueryOptions, ReuseState,
+    RowStream, ServerInfo, SessionParameters, SessionParametersIter, SyncMode, TcpConnection,
+    Transaction,
 };
-#[cfg(unix)]
-pub use client::{TcpReadinessConnection, UnixConnection, UnixReadinessConnection};
 #[cfg(feature = "tls-custom")]
 pub use config::TlsConnectConfig;
-#[cfg(unix)]
-pub use config::UnixConfig;
 pub use config::{
     AuthenticationPolicy, ConnectionOptions, CopyInLimits, CopyOutLimits,
     DEFAULT_SCRAM_MAX_ITERATIONS, IsolationLevel, ListenerLimits, NotificationPolicy,
@@ -67,28 +76,25 @@ pub use config::{
     SocketBufferSnapshot, StatementLimits, TcpConfig, TcpKeepalive, TcpNoDelay, TcpOptions,
     TransactionAccess, TransactionDeferrability, TransactionOptions, WireLimits,
 };
+#[cfg(unix)]
+pub use config::{UnixConfig, UnixOptions};
 pub use error::{DatabaseError, Error, OnError};
 pub use result::{
-    AllocationPolicy, Column, OwnedBatch, OwnedRows, ResultFormats, RowCursor, RowLayout, RowView,
+    AllocationPolicy, Column, OwnedBatch, OwnedRows, ResultFormats, RowCursor, RowLayout,
+    RowRawIter, RowView,
 };
 pub use scheduler::{BatchQuantum, ExecutionScheduling};
-#[cfg(all(unix, feature = "tls-custom"))]
-pub use transport::TlsReadinessTransport;
 #[cfg(feature = "tls-custom")]
 pub use transport::TlsTransport;
+#[cfg(unix)]
+pub use transport::UnixTransport;
 #[cfg(feature = "tls")]
 pub use transport::tls::TlsSecurityPolicy;
 #[cfg(feature = "tls-custom")]
 pub use transport::tls::{
-    CipherSuite, CryptoProvider, NamedGroup, TlsConfig, TlsInfo, TlsNegotiation, TlsOptions,
+    CipherSuite, CryptoProvider, MIN_TLS_SEND_BUFFER_LIMIT, NamedGroup, TlsConfig, TlsInfo,
+    TlsNegotiation, TlsOptions,
 };
-#[cfg(unix)]
-pub use transport::{TcpReadinessTransport, UnixReadinessTransport, UnixTransport};
 pub use transport::{TcpTransport, Transport, WireTransport};
 pub use wire::{ErrorResponse, ProtocolError, TransactionStatus};
-
-#[cfg(all(test, feature = "service"))]
-extern crate self as compio_postgres;
-#[cfg(all(test, feature = "service"))]
-#[path = "../tests/support/mod.rs"]
-mod test_support;
+pub use zeroize::Zeroizing;

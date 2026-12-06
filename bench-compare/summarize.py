@@ -12,6 +12,7 @@ import json
 import copy_segments
 import db_bottlenecks
 import build_info
+import topology
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator
@@ -123,11 +124,16 @@ CLIENT_ORDER = [
     "compio",
     "compio-ring",
     "compio-multishot",
-    "compio-readiness",
-    "compio-tls-readiness",
     "compio-group",
+    "compio-tx-pipeline",
     "compio-pool",
+    "compio-pool-crate",
     "compio-service",
+    "zero-compio",
+    "zero-compio-group",
+    "zero-compio-pool",
+    "zero-compio-tx-pipeline",
+    "compio-bridge",
     "compio-sync",
     "tokio",
     "tokio-tpc",
@@ -143,6 +149,7 @@ CLIENT_ORDER = [
     "pgx",
     "pgx-group",
     "pgx-batch",
+    "pgx-tx-pipeline",
     "pgxpool",
     "pgx-mux", "pgx-mux-drain",
 ]
@@ -153,11 +160,16 @@ DISPLAY = {
     "compio": "compio-postgres",
     "compio-ring": "compio-postgres (BatchRing streaming)",
     "compio-multishot": "compio-postgres (multishot requested)",
-    "compio-readiness": "compio-postgres (readiness)",
-    "compio-tls-readiness": "compio-postgres (TLS readiness)",
     "compio-group": "compio-postgres (SyncMode::GroupStream, 1 Sync)",
+    "compio-tx-pipeline": "compio-postgres (PreparedTransaction, 1 RTT)",
     "compio-pool": "compio-postgres (LocalPool, D=1)",
+    "compio-pool-crate": "compio-pool + compio-postgres (D=1)",
     "compio-service": "compio-postgres (BatchDispatcher)",
+    "zero-compio": "zero-postgres (compio)",
+    "zero-compio-group": "zero-postgres (compio, 1 Sync)",
+    "zero-compio-pool": "zero-postgres (compio::Pool, D=1)",
+    "zero-compio-tx-pipeline": "zero-postgres (compio pipeline tx, 1 RTT)",
+    "compio-bridge": "compio + tokio-postgres bridge",
     "compio-sync": "compio + sync postgres",
     "tokio": "tokio-postgres",
     "tokio-tpc": "tokio-postgres (TPC)",
@@ -171,6 +183,7 @@ DISPLAY = {
     "pgx": "pgx (Go)",
     "pgx-group": "pgx (Go, pgconn 1 Sync)",
     "pgx-batch": "pgx.Batch (Go, 1 Sync)",
+    "pgx-tx-pipeline": "pgx (Go, pgconn pipeline tx, 1 RTT)",
     "pgxpool": "pgxpool (Go)",
     "pgx-mux": "pgx (Go, mux)",
     "pgx-mux-drain": "pgx (Go, mux drain)",
@@ -315,11 +328,14 @@ def validate_observations(row, minimum):
         fail("资源或载荷计数无效")
     if row["workload"] not in ("copy_in", "copy_out"):
         check_payload(row, 0, 0)
-    if samples != completed or samples < minimum:
+    if row["workload"] == "copy_in":
+        if samples < 1 or completed < samples or completed % samples != 0 or completed < minimum:
+            fail("COPY IN 完成行数须为直方图批数的正整数倍且达到每轮门槛")
+    elif samples != completed or completed < minimum:
         fail("完成计数与直方图计数必须相等且各自达到每轮门槛")
     if started < 0 or finished < started:
         fail("业务窗口的墙钟时间戳无效")
-    if window <= 0 or not math.isfinite(rate) or abs(rate - samples / window) > 0.011:
+    if window <= 0 or not math.isfinite(rate) or abs(rate - completed / window) > 0.011:
         fail("吞吐与实测完成数、窗口不符")
     if quantiles != sorted(quantiles) or quantiles[0] < 0 or highest < max(1, int(row["mean_ns"]), quantiles[-1]):
         fail("延迟分位无效")
@@ -343,10 +359,13 @@ def copy_payload(rows):
 def check_payload(row, copy_in_rows, copy_out_rows):
     completed, workload = int(row["completed"]), row["workload"]
     if workload == "copy_in":
-        if copy_in_rows <= 0:
-            fail("COPY IN 每批行数无效")
+        if copy_in_rows <= 0 or completed % copy_in_rows:
+            fail("COPY IN 完成行数未覆盖整数次完整批次")
+        batches = completed // copy_in_rows
+        if "latency_samples" in row and int(row["latency_samples"]) != batches:
+            fail("COPY IN 直方图样本数须等于实际提交批数")
         cycles, rest = divmod(copy_in_rows, 100_000)
-        expected = completed * (cycles * copy_payload(100_000) + copy_payload(rest))
+        expected = batches * (cycles * copy_payload(100_000) + copy_payload(rest))
     elif workload == "copy_out":
         if copy_out_rows <= 0 or completed % copy_out_rows:
             fail("COPY OUT 完成行数未覆盖整数次完整导出")
@@ -387,11 +406,13 @@ def check_row(arguments):
 def segment_duration(arguments):
     path, cpu_path, quota, batch_rows, *expected = arguments
     row = checked_identity(path, expected)
-    if expected[0] != "copy_in" or int(quota) <= 0 or row["completed"] != quota:
-        fail("COPY 计时段的完成批数与预定配额不符")
-    validate_observations(row, int(quota))
-    check_payload(row, int(batch_rows), 0)
-    copy_segments.Histogram().add(Path(path).with_suffix(".hist.json"), row, int(quota), PERCENTILES)
+    batches, rows = int(quota), int(batch_rows)
+    expected_completed = batches * rows
+    if expected[0] != "copy_in" or batches <= 0 or rows <= 0 or int(row["completed"]) != expected_completed:
+        fail("COPY 计时段的完成行数与预定配额不符")
+    validate_observations(row, expected_completed)
+    check_payload(row, rows, 0)
+    copy_segments.Histogram().add(Path(path).with_suffix(".hist.json"), row, batches, PERCENTILES)
     client_window(Path(cpu_path), row)
     print(row["elapsed_ns"])
 
@@ -399,21 +420,25 @@ def segment_duration(arguments):
 def check_copy_warmup(arguments):
     path, histogram, cpu_path, quota, batch_rows, *expected = arguments
     row = checked_identity(path, expected)
-    validate_observations(row, int(quota))
-    if row["workload"] != "copy_in" or int(row["completed"]) != int(quota):
-        fail("预热导入批数不符")
-    check_payload(row, int(batch_rows), 0)
-    copy_segments.Histogram().add(Path(histogram), row, int(quota), PERCENTILES)
+    batches, rows = int(quota), int(batch_rows)
+    expected_completed = batches * rows
+    validate_observations(row, expected_completed)
+    if row["workload"] != "copy_in" or int(row["completed"]) != expected_completed:
+        fail("预热导入行数不符")
+    check_payload(row, rows, 0)
+    copy_segments.Histogram().add(Path(histogram), row, batches, PERCENTILES)
     client_window(Path(cpu_path), row)
 
 
 def merge_copy(arguments):
-    path, count, quota, wall_ns, minimum, *expected = arguments
+    path, count, quota, batch_rows, wall_ns, minimum, *expected = arguments
     directory = Path(path)
-    plan = dict(count=int(count), quota=int(quota), wall_ns=int(wall_ns))
+    plan = dict(count=int(count), quota=int(quota), batch_rows=int(batch_rows), wall_ns=int(wall_ns))
     folded = copy_segments.Histogram()
-    merged = copy_segments.combine(directory, **plan, header=CSV_HEADER,
-                                   percentiles=PERCENTILES, expected=expected, validate_row=validate_observations, histogram=folded)
+    merged = copy_segments.combine(directory, count=plan["count"], quota=plan["quota"], wall_ns=plan["wall_ns"],
+                                   header=CSV_HEADER, percentiles=PERCENTILES, expected=expected,
+                                   validate_row=validate_observations, histogram=folded,
+                                   batch_rows=plan["batch_rows"])
     validate_samples(merged, int(minimum))
     with (directory / "merged.csv").open("x", newline="", encoding="utf-8") as out:
         writer = csv.DictWriter(out, fieldnames=CSV_HEADER)
@@ -438,22 +463,27 @@ def verify_rounds(rows, raw_dir, manifest):
             continue
         directory = raw_dir / f"segments-{tag}"
         quota = int(parameters["COPY_IN_SEGMENT_BATCHES"])
+        batch_rows = int(parameters["COPY_IN_ROWS"])
+        expected_completed = quota * batch_rows
         def validate_part(part, minimum):
             validate_observations(part, minimum)
-            check_payload(part, int(parameters["COPY_IN_ROWS"]), 0)
+            check_payload(part, batch_rows, 0)
         warmup = checked_identity(directory / "warmup.csv", expected)
-        validate_part(warmup, quota)
-        if int(warmup["completed"]) != quota:
-            fail("预热导入批数不符")
+        validate_part(warmup, expected_completed)
+        if int(warmup["completed"]) != expected_completed or int(warmup["latency_samples"]) != quota:
+            fail("预热导入行数或批数不符")
         copy_segments.Histogram().add(directory / "warmup.hist.json", warmup, quota, PERCENTILES)
         plan = json.loads((directory / "round.json").read_text(encoding="utf-8"))
-        if (any(type(plan.get(k)) is not int or plan[k] < 1 for k in ("count", "quota", "wall_ns"))
-                or plan["quota"] != quota or plan["wall_ns"] > int(parameters["MAX_SECONDS"]) * 10**9):
+        if (any(type(plan.get(k)) is not int or plan[k] < 1 for k in ("count", "quota", "batch_rows", "wall_ns"))
+                or plan["quota"] != quota or plan["batch_rows"] != batch_rows
+                or plan["wall_ns"] > int(parameters["MAX_SECONDS"]) * 10**9):
             fail("计时段大小与整轮运行记录不符")
-        copy_segments.verify_visible_rows(directory, plan["count"], quota * int(parameters["COPY_IN_ROWS"]))
+        copy_segments.verify_visible_rows(directory, plan["count"], expected_completed)
         folded = copy_segments.Histogram()
-        merged = copy_segments.combine(directory, **plan, header=CSV_HEADER,
-                                       percentiles=PERCENTILES, expected=expected, validate_row=validate_part, histogram=folded)
+        merged = copy_segments.combine(directory, count=plan["count"], quota=plan["quota"], wall_ns=plan["wall_ns"],
+                                       header=CSV_HEADER, percentiles=PERCENTILES, expected=expected,
+                                       validate_row=validate_part, histogram=folded,
+                                       batch_rows=plan["batch_rows"])
         folded.verify_archive(directory)
         if row != merged or row != checked_identity(directory / "merged.csv", expected):
             fail("整轮记录与分段原始直方图合并结果不一致")
@@ -528,10 +558,13 @@ def _resource_parts(row, raw_dir, round_index):
         fail("COPY IN 资源报告需要各段的原始记录")
     directory = raw_dir / f"segments-{tag}"
     plan = json.loads((directory / "round.json").read_text(encoding="utf-8"))
-    if any(type(plan.get(k)) is not int or plan[k] < 1 for k in ("count", "quota", "wall_ns")):
+    batch_rows = plan.get("batch_rows", 1)
+    if (any(type(plan.get(k)) is not int or plan[k] < 1 for k in ("count", "quota", "wall_ns"))
+            or type(batch_rows) is not int or batch_rows < 1):
         fail("COPY IN 的分段数、配额及总墙钟时长无效")
     expected = [row[k] for k in CSV_HEADER[:6]]
-    segments = copy_segments.read_segments(directory, plan["count"], plan["quota"], CSV_HEADER, expected)
+    segments = copy_segments.read_segments(directory, plan["count"], plan["quota"], CSV_HEADER, expected,
+                                           batch_rows=batch_rows)
     parts = ((i, segment, stem.with_suffix(".cpu.csv"), stem.with_suffix(".heap.csv"))
              for i, (stem, segment) in enumerate(segments, start=1))
     return plan, parts
@@ -719,6 +752,34 @@ def recorded_cpu_mask(database):
     return mask
 
 
+def verify_db_cpu_affinity(parameters, database):
+    """核验同机或声明了 CPG_DB_CPUS 的运行中，PostgreSQL 实测亲和掩码不越界且与客户端核不重叠。"""
+    db_spec = parameters.get("CPG_DB_CPUS", "").strip()
+    if not db_spec:
+        if parameters.get("TRANSPORT", "").strip() == "unix":
+            fail("同机 Unix 域套接字运行记录缺少 CPG_DB_CPUS")
+        return
+    try:
+        declared_db = topology.cpu_list(db_spec)
+    except ValueError:
+        fail("CPG_DB_CPUS 格式无效")
+    if not declared_db:
+        fail("CPG_DB_CPUS 不能为空")
+    declared_mask = sum(1 << cpu for cpu in declared_db)
+    observed_mask = recorded_cpu_mask(database)
+    if observed_mask & ~declared_mask:
+        fail("数据库实测 CPU 亲和掩码越出声明的 CPG_DB_CPUS 范围")
+    client_spec = parameters.get("CLIENT_CPUS", "").strip()
+    if client_spec and client_spec != "auto":
+        try:
+            client_cpus = topology.cpu_list(client_spec)
+        except ValueError:
+            fail("CLIENT_CPUS 格式无效")
+        client_mask = sum(1 << cpu for cpu in client_cpus)
+        if (observed_mask & client_mask) or (declared_mask & client_mask):
+            fail("客户端与数据库 CPU 亲和掩码存在重叠")
+
+
 def measured_cpu_budget(database, expected=None):
     budgets = set(database["cpu_budget_cores"])
     if len(budgets) != 1:
@@ -849,6 +910,7 @@ def _round_resources(
     times = database["unix_ms"]
     plan, parts = _resource_parts(row, raw_dir, round_index)
     cpu = {field: 0.0 for field in ("cpu_usec", "user_usec", "sys_usec")}
+    db_net = {field: 0.0 for field in ("rx_bytes", "tx_bytes")}
     db_host = {field: 0.0 for field in ("host_iowait_jiffies", "host_softirq_jiffies")}
     client_host = {field: 0.0 for field in ("host_iowait_jiffies", "host_softirq_jiffies")}
     db_ranges = []
@@ -887,6 +949,11 @@ def _round_resources(
                 fail("数据库 CPU 计数倒退")
             # 以窗口内部观测速率估计两端不足一个采样间隔的部分。
             cpu[field] += delta * seconds / span
+        for field in db_net:
+            delta = database[field][last] - database[field][lo]
+            if delta < 0:
+                fail("数据库网卡计数倒退")
+            db_net[field] += delta * seconds / span
         for field in db_host:
             delta = max(0, database[field][last] - database[field][lo])
             db_host[field] += delta * seconds / span
@@ -913,6 +980,8 @@ def _round_resources(
         "db_host_iowait_cores": db_host["host_iowait_jiffies"] / HOST_JIFFIES_HZ / seconds,
         "db_host_softirq_cores": db_host["host_softirq_jiffies"] / HOST_JIFFIES_HZ / seconds,
         "db_us": cpu["cpu_usec"] / int(row["completed"]),
+        "db_rx_bytes_per_query": db_net["rx_bytes"] / int(row["completed"]),
+        "db_tx_bytes_per_query": db_net["tx_bytes"] / int(row["completed"]),
         "db_processes": db_median("processes"),
         "db_load1": db_median("load1"),
         "db_memory_mib": db_median("memory_kib") / 1024,
@@ -938,7 +1007,9 @@ def _round_resources(
         )
     if plan:
         result.update(
-            segments=plan["count"], inclusive_rate=int(row["completed"]) * 1e9 / plan["wall_ns"],
+            segments=plan["count"],
+            inclusive_rate=int(row["completed"]) * 1e9 / plan["wall_ns"],
+            inclusive_batches_s=int(row["latency_samples"]) * 1e9 / plan["wall_ns"],
             inclusive_payload_bytes_s=int(row["payload_bytes"]) * 1e9 / plan["wall_ns"],
         )
     return result
@@ -1001,6 +1072,7 @@ def build_entries(
             "workers": int(row["workers"]),
             "rate": float(row["rate"]),
             "completed": completed,
+            "latency_samples": int(row["latency_samples"]),
             "payload_bytes": payload_bytes,
             "payload_mib_s": (payload_bytes / (1024.0 * 1024.0)) / window if window > 0 else 0.0,
             "rx": float(row["rx_bytes_per_query"]),
@@ -1097,6 +1169,11 @@ def extract_representative_timeseries(
                 db_iowait1 = interpolate(db_times, database["host_iowait_jiffies"], db1)
                 db_softirq0 = interpolate(db_times, database["host_softirq_jiffies"], db0)
                 db_softirq1 = interpolate(db_times, database["host_softirq_jiffies"], db1)
+                db_rx0 = interpolate(db_times, database["rx_bytes"], db0)
+                db_rx1 = interpolate(db_times, database["rx_bytes"], db1)
+                db_tx0 = interpolate(db_times, database["tx_bytes"], db0)
+                db_tx1 = interpolate(db_times, database["tx_bytes"], db1)
+                db_dt = (mono1 - mono0) / 1e9
                 yield {
                     "workload": workload, "client": client, "inflight": inflight, "concurrency": concurrency,
                     "round": rep["round"], "segment": segment,
@@ -1114,6 +1191,8 @@ def extract_representative_timeseries(
                     "db_sys_cores": round((sys1 - sys0) * 1000 / (mono1 - mono0), 3),
                     "db_host_iowait_cores": round(max(0.0, db_iowait1 - db_iowait0) * 1e9 / (HOST_JIFFIES_HZ * (mono1 - mono0)), 3),
                     "db_host_softirq_cores": round(max(0.0, db_softirq1 - db_softirq0) * 1e9 / (HOST_JIFFIES_HZ * (mono1 - mono0)), 3),
+                    "db_rx_mib_s": round(max(0.0, db_rx1 - db_rx0) / (2**20 * db_dt), 2),
+                    "db_tx_mib_s": round(max(0.0, db_tx1 - db_tx0) / (2**20 * db_dt), 2),
                     "db_memory_mib": round(db_memory / 1024, 2), **resident,
                 }
 
@@ -1155,6 +1234,8 @@ def summarize_groups(
             "db_host_iowait_cores",
             "db_host_softirq_cores",
             "db_us",
+            "db_rx_bytes_per_query",
+            "db_tx_bytes_per_query",
             "db_memory_mib",
             "db_processes",
             "db_load1",
@@ -1185,7 +1266,7 @@ def summarize_groups(
         summary["db_saturated"] = 1 if any(int(e["db_saturated"]) for e in entries) else 0
         for name, _, _ in PERCENTILES:
             summary[name] = median([float(e[name]) for e in entries])
-        minimum_samples = min(int(e["completed"]) for e in entries)
+        minimum_samples = min(int(e.get("latency_samples", e["completed"])) for e in entries)
         summary["last_resolvable"] = "—"
         for name, numerator, denominator in PERCENTILES:
             resolved = percentile_resolvable(minimum_samples, numerator, denominator)
@@ -1195,6 +1276,9 @@ def summarize_groups(
         if workload == "copy_in":
             for field in ("segments", "inclusive_rate", "inclusive_payload_bytes_s"):
                 summary[field] = median([entry[field] for entry in entries])
+            summary["inclusive_batches_s"] = median(
+                [entry.get("inclusive_batches_s", entry["inclusive_rate"]) for entry in entries]
+            )
         summaries.append(summary)
 
     order = {c: i for i, c in enumerate(CLIENT_ORDER)}
@@ -1225,14 +1309,25 @@ def protocol_policy(client, workload):
     # 以下为本仓适配器和已锁定驱动的启动请求；数据库版本本身不能标识请求的 Wire 版本。
     if client not in CLIENT_ORDER:
         return "", ""
-    v32 = (client.startswith("compio") and client != "compio-sync") or client.startswith("pgx") or client == "diesel-sync-copy"
+    v32 = (
+        (client.startswith("compio") and client not in ("compio-sync", "compio-bridge"))
+        or client.startswith("zero-compio")
+        or client.startswith("pgx")
+        or client == "diesel-sync-copy"
+    )
     tls = ""
     if workload in ("tls", "tls_connect"):
         tls = "SCRAM-SHA-256" if client in ("sqlx", "sqlx-pool", "seaorm") else "SCRAM-SHA-256-PLUS"
     return ("3.2" if v32 else "3.0"), tls
 
 
-def write_summary(summaries: list[dict[str, object]], path: Path, phase: str, copy_out_rows: int) -> None:
+def write_summary(
+    summaries: list[dict[str, object]],
+    path: Path,
+    phase: str,
+    copy_out_rows: int,
+    copy_in_rows: int = 1000,
+) -> None:
     fields = [
         "phase",
         "workload",
@@ -1282,6 +1377,8 @@ def write_summary(summaries: list[dict[str, object]], path: Path, phase: str, co
         "db_host_iowait_cores",
         "db_host_softirq_cores",
         "db_us_per_query",
+        "db_rx_bytes_per_query",
+        "db_tx_bytes_per_query",
         "db_memory_mib",
         "db_processes",
         "db_load1",
@@ -1299,8 +1396,9 @@ def write_summary(summaries: list[dict[str, object]], path: Path, phase: str, co
             row["phase"] = phase
             workload = s["workload"]
             row["wire_request"], row["tls_auth_policy"] = protocol_policy(str(s["client"]), workload)
-            row["sample_unit"] = {"copy_in": "driver_reported_batch", "copy_out": "delivered_row", "write": "transaction"}.get(workload, "query")
-            requests_s = float(s["rate"]) / (copy_out_rows if workload == "copy_out" else 1)
+            row["sample_unit"] = {"copy_in": "committed_row", "copy_out": "delivered_row", "write": "transaction"}.get(workload, "query")
+            divisor = copy_out_rows if workload == "copy_out" else (copy_in_rows if workload == "copy_in" else 1)
+            requests_s = float(s["rate"]) / divisor
             row["requests_s"] = f"{requests_s:.3f}"
             row["sql_statements_s"] = f"{requests_s * (3 if workload == 'write' else 1):.3f}"
             if workload == "tls_connect":
@@ -1312,7 +1410,8 @@ def write_summary(summaries: list[dict[str, object]], path: Path, phase: str, co
                 row[field] = format_optional(s[field], 6)
             if workload == "copy_in":
                 row["segments"] = int(round(float(s["segments"])))
-                row["inclusive_batches_s"] = f"{s['inclusive_rate']:.3f}"
+                inclusive_batches = float(s.get("inclusive_batches_s", float(s["inclusive_rate"]) / copy_in_rows))
+                row["inclusive_batches_s"] = f"{inclusive_batches:.3f}"
                 row["inclusive_payload_bytes_s"] = f"{s['inclusive_payload_bytes_s']:.3f}"
             row["payload_bytes_s"] = f"{float(s['payload_mib_s']) * (1024 ** 2):.3f}"
             row["rate"] = f"{float(s['rate']):.2f}"
@@ -1346,6 +1445,8 @@ def write_summary(summaries: list[dict[str, object]], path: Path, phase: str, co
             row["db_host_iowait_cores"] = f"{float(s['db_host_iowait_cores']):.3f}"
             row["db_host_softirq_cores"] = f"{float(s['db_host_softirq_cores']):.3f}"
             row["db_us_per_query"] = f"{float(s['db_us']):.3f}"
+            row["db_rx_bytes_per_query"] = f"{float(s['db_rx_bytes_per_query']):.1f}"
+            row["db_tx_bytes_per_query"] = f"{float(s['db_tx_bytes_per_query']):.1f}"
             row["db_memory_mib"] = f"{float(s['db_memory_mib']):.1f}"
             for field in ("db_rss_sum_mib", "db_pss_sum_mib"):
                 row[field] = format_optional(s[field], 2)
@@ -1448,22 +1549,22 @@ def write_tables(
 
     if phase == "copy_in":
         lines.extend(["", "## COPY IN 导入与分段核验", "", "每批时延止于驱动报告导入行数。分段维护包括独立会话核对可见行数、清表和检查点。",
-                      "", "| 客户端 | 驱动报告导入（批/s） | 含段间维护（批/s） | 含维护载荷（MiB/s） |",
+                      "", "| 客户端 | 驱动报告导入（行/s） | 含段间维护（行/s） | 含维护载荷（MiB/s） |",
                       "| --- | ---: | ---: | ---: |"])
         for s in summaries:
             name = display_name(s["client"], s["workload"], s["inflight"])
-            lines.append(f"| {name} | {s['rate']:.2f} | {s['inclusive_rate']:.2f} | {s['inclusive_payload_bytes_s'] / 2**20:.2f} |")
+            lines.append(f"| {name} | {s['rate']:,.0f} | {s['inclusive_rate']:,.0f} | {s['inclusive_payload_bytes_s'] / 2**20:.2f} |")
     lines.extend([
         "",
         "## 客户端与数据库资源开销",
         "",
-        "| 负载 | 客户端 | 在途 | 并发 | 客户端核 (user/sys) | 客户端整机 iowait/softirq | 客户端 µs/op | read/write 调用/op | alloc/op | alloc B/op | 峰值/稳态 RSS (MiB) | RX/TX B/op | 上下文切换 | DB 核 (user/sys) | DB 整机 iowait/softirq | DB µs/op | DB cgroup 内存 (MiB) | DB RSS/PSS 求和 (MiB) | DB CPU 达到预算的 92% |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "| 负载 | 客户端 | 在途 | 并发 | 客户端核 (user/sys) | 客户端整机 iowait/softirq | 客户端 µs/op | read/write 调用/op | alloc/op | alloc B/op | 峰值/稳态 RSS (MiB) | RX/TX B/op | 上下文切换 | DB 核 (user/sys) | DB 整机 iowait/softirq | DB µs/op | DB RX/TX B/op | DB cgroup 内存 (MiB) | DB RSS/PSS 求和 (MiB) | DB CPU 达到预算的 92% |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ])
     for s in summaries:
         ctx = int(round(float(s["voluntary"]) + float(s["involuntary"])))
         lines.append(
-            "| {wl} | {cl} | {d} | {conc} | {cc:.2f} ({cu_c:.2f}/{cs_c:.2f}) | {ciow}/{csir} | {cu} | {sc:.3f} | {al} | {ab} | {pr:.1f}/{sr:.1f} | {rx:.1f}/{tx:.1f} | {ctx:,} | {dc:.2f} ({du_c:.2f}/{ds_c:.2f}) | {diow:.2f}/{dsir:.2f} | {du} | {dr:.0f} | {drss}/{dpss} | {sat} |".format(
+            "| {wl} | {cl} | {d} | {conc} | {cc:.2f} ({cu_c:.2f}/{cs_c:.2f}) | {ciow}/{csir} | {cu} | {sc:.3f} | {al} | {ab} | {pr:.1f}/{sr:.1f} | {rx:.1f}/{tx:.1f} | {ctx:,} | {dc:.2f} ({du_c:.2f}/{ds_c:.2f}) | {diow:.2f}/{dsir:.2f} | {du} | {dbrx:.1f}/{dbtx:.1f} | {dr:.0f} | {drss}/{dpss} | {sat} |".format(
                 wl=s["workload"],
                 cl=display_name(s["client"], s["workload"], s["inflight"]),
                 d=s["inflight"],
@@ -1488,6 +1589,8 @@ def write_tables(
                 diow=float(s["db_host_iowait_cores"]),
                 dsir=float(s["db_host_softirq_cores"]),
                 du=fmt_us(float(s["db_us"])),
+                dbrx=float(s["db_rx_bytes_per_query"]),
+                dbtx=float(s["db_tx_bytes_per_query"]),
                 dr=float(s["db_memory_mib"]),
                 drss=format_optional(s["db_rss_sum_mib"], 1) or "—",
                 dpss=format_optional(s["db_pss_sum_mib"], 1) or "—",
@@ -1525,6 +1628,7 @@ def main() -> None:
     copy_out_rows, has_heap = check_phase(rows, manifest)
     verify_rounds(rows, raw_dir, manifest)
     database = load_db(db_path)
+    verify_db_cpu_affinity(parameters, database)
     client_hz = float(parameters["CLIENT_CLK_TCK"]) if parameters.get("CLIENT_CLK_TCK") else None
     groups, warnings, ts_rows = build_entries(
         rows, database, raw_dir, clock_offset_ms, args.db_cpu_budget, client_hz=client_hz
@@ -1541,7 +1645,14 @@ def main() -> None:
         write_heap_series(rows, raw_dir, out_dir / f"heap-timeseries{suffix}.csv")
     count = write_timeseries(ts_rows, out_dir / f"timeseries{suffix}.csv")
     summaries = summarize_groups(groups)
-    write_summary(summaries, out_dir / f"summary{suffix}.csv", args.phase, copy_out_rows)
+    copy_in_rows = int(parameters.get("COPY_IN_ROWS", 1000))
+    write_summary(
+        summaries,
+        out_dir / f"summary{suffix}.csv",
+        args.phase,
+        copy_out_rows,
+        copy_in_rows=copy_in_rows,
+    )
     write_tables(summaries, warnings, offset_note, out_dir / f"tables{suffix}.md", args.phase)
     print(f"写入 {out_dir / f'summary{suffix}.csv'}（{len(summaries)} 组配置，{count} 条时序采样）")
 

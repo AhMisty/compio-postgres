@@ -37,7 +37,7 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(bundle.pack(self.a, self.meta, reversed(self.files)), first)
         self.assertEqual(bundle.verify(self.a, expected), first)
         self.assertEqual(bundle.pack(self.root / "replica", self.meta, self.files), first)
-        with bundle.member(self.a, "resources/result.csv") as file, io.TextIOWrapper(file, encoding="utf8") as source:
+        with bundle.member(self.a, "resources/result.csv") as file, io.TextIOWrapper(file, encoding="utf-8", newline="") as source:
             self.assertEqual(list(csv.DictReader(source)), [{"n": "1", "name": "client"}])
         with self.assertRaises(KeyError), bundle.member(self.a, "run/absent"):
             pass

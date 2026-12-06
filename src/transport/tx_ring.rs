@@ -5,10 +5,10 @@
 //! - 连续 `commit_staged()` 在不超过 `max_request_len` 时仅前移 `tail_committed` 游标，实现零拷贝报文合并。
 //! - `ready` 与 `spare` 均采用固定 2 的幂内联数组，建连零额外队列堆分配，且空闲复用严格约束容量不超限。
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, feature = "tls-custom", test))]
 use std::io::IoSlice;
 
-#[cfg(any(unix, feature = "tls-custom"))]
+#[cfg(feature = "tls-custom")]
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::Error;
@@ -45,13 +45,13 @@ pub struct TxRing {
     spare_len: u8,
     /// 尾缓冲已提交前缀是否已开始就地部分发送（与 `tail_read_offset` 解耦，允许持续背压下原地压缩而保持在途语义）。
     tail_in_flight: bool,
-    /// 避免就绪式发送对同一尾缓冲 `WouldBlock` 重试时重复累加发送环提交诊断计数。
+    /// 避免非阻塞乐观发送对同一尾缓冲 `WouldBlock` 重试时重复累加发送环提交诊断计数。
     #[cfg(feature = "diagnostics")]
     tail_submission_counted: bool,
 }
 
 impl TxRing {
-    #[cfg(any(unix, feature = "tls-custom"))]
+    #[cfg(feature = "tls-custom")]
     pub(crate) fn from_sensitive(mut packet: Zeroizing<Vec<u8>>) -> Self {
         let mut ring = Self::new(0);
         ring.max_request_len = packet.capacity();
@@ -156,7 +156,13 @@ impl TxRing {
         } else {
             (self.tail_buf.capacity() / 2).max(INITIAL_BUFFER_CAPACITY / 2)
         };
-        if self.tail_read_offset >= half_threshold || self.tail_buf.len() >= self.max_request_len {
+        let tight_headroom = force_on_half
+            && self.max_request_len.saturating_sub(self.tail_buf.len())
+                < (INITIAL_BUFFER_CAPACITY / 4).max(64);
+        if self.tail_read_offset >= half_threshold
+            || self.tail_buf.len() >= self.max_request_len
+            || tight_headroom
+        {
             let remaining = self.tail_buf.len().saturating_sub(self.tail_read_offset);
             self.tail_buf.copy_within(self.tail_read_offset.., 0);
             self.tail_buf.truncate(remaining);
@@ -170,9 +176,9 @@ impl TxRing {
         self.max_request_len
     }
 
-    /// 借用尾缓冲供协议编码追加写入；已提交前缀 `[tail_read_offset..tail_committed]` 受不变量保护不被回退。
-    #[inline]
-    pub(crate) fn stage_mut(&mut self) -> &mut Vec<u8> {
+    #[cold]
+    #[inline(never)]
+    fn prepare_stage_slow(&mut self) {
         if self.tail_buf.capacity() == 0 {
             if let Some(spare) = self.pop_spare() {
                 self.tail_buf = spare;
@@ -180,10 +186,40 @@ impl TxRing {
                 // 可失败预留初始容量；若遇内存不足，后续编码器会通过 try_reserve 返回 Error::Allocation。
                 let _ = self.tail_buf.try_reserve(self.initial_capacity());
             }
-        } else if self.tail_read_offset > 0 {
+        } else {
             self.compact_tail_if_needed(true);
         }
-        &mut self.tail_buf
+    }
+
+    #[inline(always)]
+    fn needs_stage_slow(&self) -> bool {
+        if self.tail_buf.capacity() == 0 {
+            return true;
+        }
+        if self.tail_read_offset == 0 {
+            return false;
+        }
+        let half_threshold = self.tail_buf.capacity() / 2;
+        let tight_headroom = self.max_request_len.saturating_sub(self.tail_buf.len())
+            < (INITIAL_BUFFER_CAPACITY / 4).max(64);
+        self.tail_read_offset >= half_threshold
+            || self.tail_buf.len() >= self.max_request_len
+            || tight_headroom
+    }
+
+    /// 借用尾缓冲供协议编码追加写入，并返回压缩后的已发送前缀偏移；已提交前缀 `[tail_read_offset..tail_committed]` 受不变量保护不被回退。
+    #[inline(always)]
+    pub(crate) fn stage_with_read_offset(&mut self) -> (&mut Vec<u8>, usize) {
+        if self.needs_stage_slow() {
+            self.prepare_stage_slow();
+        }
+        (&mut self.tail_buf, self.tail_read_offset)
+    }
+
+    /// 借用尾缓冲供协议编码追加写入；已提交前缀 `[tail_read_offset..tail_committed]` 受不变量保护不被回退。
+    #[inline]
+    pub(crate) fn stage_mut(&mut self) -> &mut Vec<u8> {
+        self.stage_with_read_offset().0
     }
 
     /// 当前尚未发布的私有暂存字节数。
@@ -224,7 +260,7 @@ impl TxRing {
     }
 
     /// 在给定 `promote_ready` 策略下是否存在立即可发送的字节（零副作用、不触发诊断计数）。
-    #[cfg(feature = "tls-custom")]
+    #[cfg(any(unix, feature = "tls-custom"))]
     #[inline]
     pub(crate) fn has_sendable(&self, promote_ready: bool) -> bool {
         if promote_ready {
@@ -235,6 +271,7 @@ impl TxRing {
     }
 
     /// 当前尾缓冲中已发送前缀的偏移量（部分写出尚未排空时非零）。
+    #[cfg(test)]
     #[inline]
     pub(crate) fn tail_read_offset(&self) -> usize {
         self.tail_read_offset
@@ -298,15 +335,43 @@ impl TxRing {
     pub(crate) fn commit_terminate(&mut self) -> Result<usize, Error> {
         self.discard_staged();
         let max_len = self.max_request_len;
-        if self.spare_len == 0
-            && self.tail_buf.capacity() == 0
-            && self.tail_buf.is_empty()
-            && max_len >= 5
-        {
+        if max_len < 5 {
+            return Err(Error::Limit("Terminate frame exceeds max_request_len"));
+        }
+        let committed_unread = self.tail_buf.len().saturating_sub(self.tail_read_offset);
+        if committed_unread.saturating_add(5) > max_len {
+            // 需封存当前尾缓冲后新建尾段：预检封存槽与新尾槽均可用，保证不足时零副作用返回 Busy。
+            let promote_to_inflight = self.tail_in_flight && self.in_flight.is_none();
+            if !promote_to_inflight && !self.has_ready_slot() {
+                return Err(Error::Busy);
+            }
+            if !promote_to_inflight && self.ready_len().saturating_add(1) >= READY_SLOTS {
+                return Err(Error::Busy);
+            }
+            self.seal_committed_tail()?;
+        } else {
+            if !self.has_committed_tail() && self.ready_len() >= READY_SLOTS {
+                return Err(Error::Busy);
+            }
+            if self.tail_buf.len().saturating_add(5) > max_len && self.tail_read_offset > 0 {
+                self.tail_buf.copy_within(self.tail_read_offset.., 0);
+                self.tail_buf.truncate(committed_unread);
+                self.tail_committed = self.tail_committed.saturating_sub(self.tail_read_offset);
+                self.tail_read_offset = 0;
+            }
+        }
+        if self.spare_len == 0 && self.tail_buf.capacity() == 0 && self.tail_buf.is_empty() {
             self.tail_buf.try_reserve_exact(5)?;
         }
-        crate::wire::encode_terminate(self.stage_mut(), max_len)?;
-        self.commit_staged()
+        if let Err(err) = crate::wire::encode_terminate(self.stage_mut(), max_len) {
+            self.discard_staged();
+            return Err(err);
+        }
+        if let Err(err) = self.commit_staged() {
+            self.discard_staged();
+            return Err(err);
+        }
+        Ok(5)
     }
 
     /// 直接移交调用方拥有的完整请求缓冲（如 `COPY IN` 零拷贝包）进入发送环，严格保持 FIFO 顺序。
@@ -373,7 +438,7 @@ impl TxRing {
         Ok(Some((next, off)))
     }
 
-    /// 借用当前在途或队首待发送切片（用于就绪式非阻塞写或 TLS 原地加密），返回剩余待写字节。
+    /// 借用当前在途或队首待发送切片（用于非阻塞乐观写或 TLS 原地加密），返回剩余待写字节。
     ///
     /// 当无 `in_flight` 且无已封存 `ready` 槽位时，直接原地借用 `tail_buf[tail_read_offset..tail_committed]`，
     /// 避免换出 `tail_buf` 触发额外 `spare` 缓冲分配与双缓冲 L1d 缓存乒乓。
@@ -419,8 +484,8 @@ impl TxRing {
         None
     }
 
-    /// 在 `promote_ready` 策略下是否存在 2 段及以上可合并的独立待发切片（用于决定是否走 `send_vectored_with_flags`）。
-    #[cfg(any(unix, test))]
+    /// 在 `promote_ready` 策略下是否存在 2 段及以上可合并的独立待发切片（用于决定是否走向量化发送或 TLS 单记录合包）。
+    #[cfg(any(unix, feature = "tls-custom", test))]
     #[inline]
     pub(crate) fn has_multiple_send_slices(&self, promote_ready: bool) -> bool {
         if !promote_ready {
@@ -436,10 +501,10 @@ impl TxRing {
         in_flight_count + ready_count + tail_count >= 2
     }
 
-    /// 按严格 FIFO 顺序收集全部待发槽位切片（`in_flight` -> `ready[0..4]` -> `tail_buf`）供 Unix 向量化单次 `sendmsg` 写出。
+    /// 按严格 FIFO 顺序收集全部待发槽位切片（`in_flight` -> `ready[0..4]` -> `tail_buf`）供向量化写出或 TLS 单记录合包。
     ///
     /// 返回 `(iovs, slice_count, total_bytes)`。
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, feature = "tls-custom", test))]
     #[inline]
     pub(crate) fn peek_iovecs(&mut self, promote_ready: bool) -> ([IoSlice<'_>; 6], usize, usize) {
         if self
@@ -512,8 +577,8 @@ impl TxRing {
         (iovs, count, total)
     }
 
-    /// 跨 `in_flight` -> `ready` -> `tail_buf` 推进向量化写出的总字节数（严格维持 FIFO 顺序与暂存区不变量）。
-    #[cfg(any(unix, test))]
+    /// 跨 `in_flight` -> `ready` -> `tail_buf` 推进向量化写出或 TLS 合包的已消费总字节数（严格维持 FIFO 顺序与暂存区不变量）。
+    #[cfg(any(unix, feature = "tls-custom", test))]
     #[inline]
     pub(crate) fn advance_vectored(&mut self, mut written: usize) {
         if written == 0 {
@@ -631,6 +696,28 @@ impl TxRing {
         }
     }
 
+    /// 优先从空闲槽取出一块可复用缓冲；若无空闲槽且尾缓冲完全空闲已分配，则直接移交尾缓冲所有权。
+    #[inline]
+    pub(crate) fn reclaim_spare_or_idle_tail(&mut self) -> Option<Vec<u8>> {
+        if let Some(mut buf) = self.pop_spare() {
+            buf.clear();
+            return Some(buf);
+        }
+        if self.tail_buf.is_empty()
+            && self.tail_committed == 0
+            && self.tail_read_offset == 0
+            && !self.tail_in_flight
+            && self.tail_buf.capacity() > 0
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.tail_submission_counted = false;
+            }
+            return Some(std::mem::take(&mut self.tail_buf));
+        }
+        None
+    }
+
     /// 释放多余空闲缓冲容量，保留初始稳态容量以避免下条查询立即重新分配。
     pub(crate) fn trim(&mut self) {
         self.spare.fill(None);
@@ -659,10 +746,10 @@ impl TxRing {
         self.in_flight_offset = 0;
     }
 
-    /// 抗编译器优化清零全部发送缓冲（供取消密钥等敏感明文写出后清理）。
-    #[cfg(any(unix, feature = "tls-custom"))]
+    /// 抗编译器优化清零并释放全部发送缓冲（供取消密钥与启动敏感明文写出后清理）。
+    #[cfg(feature = "tls-custom")]
     pub(crate) fn zeroize_all(&mut self) {
-        self.tail_buf.zeroize();
+        std::mem::take(&mut self.tail_buf).zeroize();
         self.tail_read_offset = 0;
         self.tail_committed = 0;
         self.tail_in_flight = false;
@@ -671,24 +758,21 @@ impl TxRing {
             self.tail_submission_counted = false;
         }
         for slot in &mut self.ready {
-            if let Some(buf) = slot.as_mut() {
+            if let Some(mut buf) = slot.take() {
                 buf.zeroize();
             }
-            *slot = None;
         }
         self.ready_head = 0;
         self.ready_tail = 0;
         for slot in &mut self.spare {
-            if let Some(buf) = slot.as_mut() {
+            if let Some(mut buf) = slot.take() {
                 buf.zeroize();
             }
-            *slot = None;
         }
         self.spare_len = 0;
-        if let Some(buf) = self.in_flight.as_mut() {
+        if let Some(mut buf) = self.in_flight.take() {
             buf.zeroize();
         }
-        self.in_flight = None;
         self.in_flight_offset = 0;
     }
 
@@ -978,5 +1062,76 @@ mod tests {
         }
         assert!(!ring.has_in_flight());
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn reclaim_spare_or_idle_tail_prefers_spare_and_protects_active_tail() {
+        let mut ring = TxRing::new(4096);
+        assert!(ring.reclaim_spare_or_idle_tail().is_none());
+
+        let tail_ptr = ring.stage_mut().as_ptr();
+        assert!(ring.tail_buf.capacity() > 0);
+        // 含未提交暂存字节时不得移交尾缓冲。
+        ring.stage_mut().push(b'Q');
+        assert!(ring.reclaim_spare_or_idle_tail().is_none());
+
+        // 丢弃暂存使尾缓冲完全空闲后可直接移交。
+        ring.discard_staged();
+        let reclaimed_tail = ring.reclaim_spare_or_idle_tail().unwrap();
+        assert_eq!(reclaimed_tail.as_ptr(), tail_ptr);
+        assert!(reclaimed_tail.is_empty());
+        assert_eq!(ring.tail_buf.capacity(), 0);
+
+        // 同时存在 tail_buf 与 spare 时优先弹出 spare。
+        let _ = ring.stage_mut();
+        let spare_ptr = reclaimed_tail.as_ptr();
+        ring.return_from_send(reclaimed_tail, 0);
+        assert_eq!(ring.spare_len, 1);
+        let from_spare = ring.reclaim_spare_or_idle_tail().unwrap();
+        assert_eq!(from_spare.as_ptr(), spare_ptr);
+        assert_eq!(ring.spare_len, 0);
+        assert!(ring.tail_buf.capacity() > 0);
+    }
+
+    #[test]
+    fn stage_with_read_offset_and_commit_terminate_handle_tight_tail_headroom() {
+        // 1. 剩余可写空间紧迫时 stage_with_read_offset 立即前移压缩已发送前缀并返回 0 偏移。
+        let mut ring = TxRing::new(4096);
+        ring.stage_mut().extend_from_slice(&[b'A'; 3600]);
+        ring.commit_staged().unwrap();
+        let (_, count, _) = ring.peek_iovecs(true);
+        assert_eq!(count, 1);
+        ring.advance_vectored(400);
+        assert_eq!(ring.tail_read_offset(), 400);
+
+        let (buf, read_offset) = ring.stage_with_read_offset();
+        assert_eq!(read_offset, 0);
+        assert_eq!(buf.len(), 3200);
+
+        // 2. commit_terminate 在尾缓冲存在部分已发前缀时先原地压缩，无需额外封存槽。
+        let mut ring_compact = TxRing::new(16);
+        ring_compact
+            .stage_mut()
+            .extend_from_slice(b"0123456789ABCD");
+        ring_compact.commit_staged().unwrap();
+        ring_compact.advance_vectored(6);
+        ring_compact.stage_mut().extend_from_slice(b"XX");
+        assert_eq!(ring_compact.commit_terminate().unwrap(), 5);
+        assert_eq!(ring_compact.ready_len(), 0);
+        let (out1, off1) = ring_compact.take_for_send(true).unwrap().unwrap();
+        assert_eq!(out1.get(off1..), Some(b"6789ABCDX\0\0\0\x04".as_slice()));
+
+        // 3. commit_terminate 在未发已提交前缀占满尾缓冲时自动封存前序请求再编码 Terminate，保持 FIFO 顺序。
+        let mut ring_seal = TxRing::new(16);
+        ring_seal.stage_mut().extend_from_slice(b"0123456789ABCD");
+        ring_seal.commit_staged().unwrap();
+        ring_seal.stage_mut().push(b'Z');
+        assert_eq!(ring_seal.commit_terminate().unwrap(), 5);
+        assert_eq!(ring_seal.ready_len(), 1);
+        let (first_pkt, f_off) = ring_seal.take_for_send(true).unwrap().unwrap();
+        assert_eq!(first_pkt.get(f_off..), Some(b"0123456789ABCD".as_slice()));
+        ring_seal.return_from_send(first_pkt, 14);
+        let (term_pkt, t_off) = ring_seal.take_for_send(true).unwrap().unwrap();
+        assert_eq!(term_pkt.get(t_off..), Some(b"X\0\0\0\x04".as_slice()));
     }
 }

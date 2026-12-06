@@ -1,21 +1,30 @@
 [workspace]
-members = ["compio-client", "compio-sync-client", "diesel-client", "seaorm-client", "sqlx-client", "tokio-client"]
+members = ["common", "compio-bridge-client", "compio-client", "compio-sync-client", "diesel-client", "seaorm-client", "sqlx-client", "tokio-client", "zero-compio-client"]
 resolver = "3"
 
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 publish = false
 
 [workspace.dependencies]
+bench-common = { path = "common", default-features = false }
+bytes = { version = "1.12.2", default-features = false }
 compio = { version = "0.19.2", default-features = false }
+compio-pool = { version = "0.1.0", default-features = false }
+deadpool-postgres = { version = "0.15.0", default-features = false }
+diesel = { version = "2.4.1", default-features = false }
+diesel-async = { version = "0.10.1", default-features = false }
 futures-util = { version = "0.3.34", default-features = false }
-rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+postgres = { version = "0.19.15", default-features = false }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+sea-orm = { version = "2.0.4", default-features = false }
 sqlx = { version = "0.9.1", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
-tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
+zero-postgres = { version = "0.12.0", default-features = false }
 
 # 所有对照程序使用相同的 release 编译和链接设置。
 [profile.release]
@@ -23,6 +32,10 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 
+[profile.bench]
+inherits = "release"
+
+# 与根 Cargo.toml 保持完全对称的安全与性能 lint 矩阵（仅省略面向公开分发库包的 missing_docs、missing_debug_implementations 与 cargo_common_metadata）。
 [workspace.lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
@@ -65,8 +78,8 @@ bare_urls = "deny"
 unused_dependencies = "deny"
 
 [workspace.lints.clippy]
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
+allow_attributes = "forbid"
+allow_attributes_without_reason = "forbid"
 as_conversions = "deny"
 as_underscore = "deny"
 await_holding_lock = "deny"
@@ -80,10 +93,10 @@ clear_with_drain = "deny"
 cloned_instead_of_copied = "deny"
 cloned_ref_to_slice_refs = "deny"
 collection_is_never_read = "deny"
-dbg_macro = "deny"
+dbg_macro = "forbid"
 debug_assert_with_mut_call = "deny"
 doc_markdown = "deny"
-empty_drop = "deny"
+empty_drop = "forbid"
 exit = "deny"
 expect_used = "deny"
 fallible_impl_from = "deny"
@@ -102,7 +115,7 @@ large_types_passed_by_value = "deny"
 let_underscore_future = "deny"
 lossy_float_literal = "deny"
 manual_let_else = "deny"
-mem_forget = "deny"
+mem_forget = "forbid"
 missing_asserts_for_indexing = "deny"
 multiple_unsafe_ops_per_block = "deny"
 must_use_candidate = "deny"
@@ -129,18 +142,18 @@ str_to_string = "deny"
 string_add = "deny"
 string_slice = "deny"
 suspicious_xor_used_as_pow = "deny"
-todo = "deny"
+todo = "forbid"
 try_err = "deny"
 unchecked_time_subtraction = "deny"
 undocumented_unsafe_blocks = "deny"
-unimplemented = "deny"
+unimplemented = "forbid"
 uninlined_format_args = "deny"
 unnecessary_box_returns = "deny"
 unnecessary_safety_comment = "deny"
 unnecessary_wraps = "deny"
 unreachable = "deny"
 unused_async = "deny"
-unwrap_in_result = "deny"
+unwrap_in_result = "forbid"
 unwrap_used = "deny"
 verbose_file_reads = "deny"
 wildcard_dependencies = "deny"

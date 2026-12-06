@@ -19,16 +19,16 @@ use crate::transport::tls::TlsConfig;
 use crate::{Error, ExecutionScheduling, OnError, wire::CheckedStartup};
 
 /// 协议帧收发与请求组装的硬资源限额。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WireLimits {
-    /// 接收缓冲区单次读取初始窗口上限（字节，须不小于 64；超长单帧在 `max_frame_len` 内按需临时扩容）。
+    /// 常驻接收缓冲区稳态容量上限（字节，须不小于 64；建连初窗按明文 8 KiB / TLS 4 KiB 起步并按需扩张至本上限，超长单帧在 `max_frame_len` 内按需临时扩容）。
     pub receive_capacity: usize,
     /// 允许解析的单条服务端帧最大字节数（含 5 字节帧头）。
     pub max_frame_len: usize,
     /// 每条服务端错误或通知诊断帧（`ErrorResponse`、`NoticeResponse`）的载荷字节上限。
     /// 超限后停止复用连接，返回长度、上限及服务端是否报告致命错误。
     pub max_diagnostic_bytes: usize,
-    /// 允许编码的单次前端请求或单组流水线报文最大字节数。
+    /// 允许编码的单次前端请求或单组流水线报文最大字节数（须不小于 37，以容纳最短合法启动报文）。
     pub max_request_len: usize,
 }
 
@@ -56,7 +56,8 @@ impl WireLimits {
     }
 
     /// 校验限额合法性，防止运行时出现零容量或无法容纳最小协议帧。
-    pub fn validate(&self) -> Result<(), Error> {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
         if self.receive_capacity < 64 {
             return Err(Error::InvalidInput(
                 "receive_capacity must be at least 64 bytes",
@@ -72,9 +73,9 @@ impl WireLimits {
                 "max_diagnostic_bytes must be at least 1 byte",
             ));
         }
-        if self.max_request_len < 16 {
+        if self.max_request_len < 37 {
             return Err(Error::InvalidInput(
-                "max_request_len must be at least 16 bytes",
+                "WireLimits::max_request_len must be at least 37 bytes",
             ));
         }
         Ok(())
@@ -82,7 +83,7 @@ impl WireLimits {
 }
 
 /// 预备语句注册表与元数据限额。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StatementLimits {
     /// 单连接同时保留的最大命名预备语句数。
     pub max_statements: usize,
@@ -104,7 +105,8 @@ impl StatementLimits {
     }
 
     /// 校验语句限额。
-    pub fn validate(&self) -> Result<(), Error> {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
         if self.max_metadata_bytes == 0 && self.max_statements > 0 {
             return Err(Error::InvalidInput(
                 "max_metadata_bytes must be non-zero when max_statements > 0",
@@ -115,7 +117,7 @@ impl StatementLimits {
 }
 
 /// 单条查询执行与排空恢复的资源限额。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QueryLimits {
     /// 允许接收的最大数据行数。
     pub max_rows: usize,
@@ -131,11 +133,8 @@ pub struct QueryLimits {
 
 pub(crate) const CONTROL_LIMIT: &str = "query exceeded max_control_messages";
 
-#[inline]
-pub(crate) fn count_control(limit: usize, count: &mut usize, tag: u8) -> Option<Error> {
-    if matches!(tag, b'D' | b'd' | b'Z') {
-        return None;
-    }
+#[inline(always)]
+pub(crate) fn charge_control(limit: usize, count: &mut usize) -> Option<Error> {
     if *count >= limit {
         return Some(Error::Limit(CONTROL_LIMIT));
     }
@@ -143,9 +142,18 @@ pub(crate) fn count_control(limit: usize, count: &mut usize, tag: u8) -> Option<
     None
 }
 
+#[inline]
+pub(crate) fn count_control(limit: usize, count: &mut usize, tag: u8) -> Option<Error> {
+    if matches!(tag, b'D' | b'd' | b'Z') {
+        return None;
+    }
+    charge_control(limit, count)
+}
+
 impl QueryLimits {
     /// 校验单次查询或排空限额的合法性。
-    pub fn validate(&self) -> Result<(), Error> {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
         if self.max_control_messages == 0 {
             return Err(Error::InvalidInput(
                 "query_limits.max_control_messages must be at least 1",
@@ -183,7 +191,7 @@ impl QueryLimits {
 }
 
 /// 游标（Portal）单次拉取限额。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PortalFetchLimits {
     /// 单次 `Execute` 请求服务端最多返回的行数（`0` 表示不设协议行数上限）。
     pub max_rows: u32,
@@ -202,8 +210,9 @@ impl PortalFetchLimits {
     }
 
     /// 校验单次游标拉取限额合法性：协议 `Execute` 行数上限须落入有符号 32 位非负范围。
-    pub fn validate(&self) -> Result<(), Error> {
-        if i32::try_from(self.max_rows).is_err() {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
+        if self.max_rows > i32::MAX.cast_unsigned() {
             return Err(Error::InvalidInput("portal max_rows exceeds i32::MAX"));
         }
         Ok(())
@@ -211,7 +220,7 @@ impl PortalFetchLimits {
 }
 
 /// `COPY FROM STDIN` 上传限额。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CopyInLimits {
     /// 单次批量提交允许的最大分片数。
     pub max_chunks: usize,
@@ -230,7 +239,8 @@ impl CopyInLimits {
     }
 
     /// 校验上传限额合法性：单批分片上限须大于 0，单包线协议上限至少容纳 5 字节 `CopyData` 帧头。
-    pub fn validate(&self) -> Result<(), Error> {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
         if self.max_chunks == 0 {
             return Err(Error::InvalidInput("copy_in max_chunks must be at least 1"));
         }
@@ -244,7 +254,7 @@ impl CopyInLimits {
 }
 
 /// `COPY TO STDOUT` 下载限额，适用于借用、回调、收集及提前结束读取。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CopyOutLimits {
     /// 单条 `CopyData` 允许的最大线协议字节数，包含 5 字节报文头。
     pub max_packet_bytes: usize,
@@ -263,7 +273,8 @@ impl CopyOutLimits {
     }
 
     /// 校验下载限额合法性：单帧线协议上限至少容纳 5 字节 `CopyData` 帧头。
-    pub fn validate(&self) -> Result<(), Error> {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
         if self.max_packet_bytes < 5 {
             return Err(Error::InvalidInput(
                 "copy_out max_packet_bytes must be at least 5",
@@ -274,7 +285,7 @@ impl CopyOutLimits {
 }
 
 /// 已缓冲响应与待发队列的推进顺序策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SendPolicy {
     /// 即使接收缓冲已有完整帧也优先推进当前待发包，且在流水线即将阻塞等网前立即发布私有暂存请求，降低请求发送延迟并消除在途气泡。
     BeforeBufferedRead,
@@ -283,7 +294,7 @@ pub enum SendPolicy {
 }
 
 /// `TCP_NODELAY` 开关策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TcpNoDelay {
     /// 保留操作系统默认设置。
     SystemManaged,
@@ -294,7 +305,7 @@ pub enum TcpNoDelay {
 }
 
 /// 跨平台 TCP Keepalive 配置（经由 `socket2::TcpKeepalive` 生效）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TcpKeepalive {
     /// 空闲多久后开始发送探测包。
     pub idle: Duration,
@@ -329,27 +340,29 @@ impl TcpKeepalive {
         self
     }
 
-    /// 校验 Keepalive 参数均为正数且重试次数不超过 `i32::MAX`。
-    pub fn validate(&self) -> Result<(), Error> {
-        if self.idle.is_zero() || self.interval.is_some_and(|value| value.is_zero()) {
-            return Err(Error::InvalidInput(
-                "TCP keepalive durations must be positive",
-            ));
+    #[inline]
+    const fn invalid_reason(&self) -> Option<&'static str> {
+        if self.idle.is_zero() || matches!(self.interval, Some(value) if value.is_zero()) {
+            return Some("TCP keepalive durations must be positive");
         }
-        if self
-            .retries
-            .is_some_and(|value| value == 0 || i32::try_from(value).is_err())
-        {
-            return Err(Error::InvalidInput(
-                "TCP keepalive retries must fit a positive i32",
-            ));
+        if matches!(self.retries, Some(value) if value == 0 || value > i32::MAX.cast_unsigned()) {
+            return Some("TCP keepalive retries must fit a positive i32");
+        }
+        None
+    }
+
+    /// 校验 Keepalive 参数均为正数且重试次数不超过 `i32::MAX`。
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
+        if let Some(msg) = self.invalid_reason() {
+            return Err(Error::InvalidInput(msg));
         }
         Ok(())
     }
 }
 
 /// 跨平台套接字内核接收/发送缓冲区策略（在建连握手前设置）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SocketBufferPolicy {
     /// 沿用内核自动调优策略。
     SystemManaged,
@@ -358,21 +371,28 @@ pub enum SocketBufferPolicy {
 }
 
 impl SocketBufferPolicy {
-    /// 校验缓冲字节数不超过 `i32::MAX`。
-    pub fn validate(self) -> Result<(), Error> {
-        if let Self::RequestBytes(bytes) = self
-            && i32::try_from(bytes.get()).is_err()
+    #[inline]
+    const fn invalid_reason(&self) -> Option<&'static str> {
+        if let Self::RequestBytes(bytes) = *self
+            && bytes.get() > i32::MAX.cast_unsigned()
         {
-            return Err(Error::InvalidInput(
-                "socket buffer size must be within 1..=i32::MAX bytes",
-            ));
+            return Some("socket buffer size must be within 1..=i32::MAX bytes");
+        }
+        None
+    }
+
+    /// 校验缓冲字节数不超过 `i32::MAX`。
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
+        if let Some(msg) = self.invalid_reason() {
+            return Err(Error::InvalidInput(msg));
         }
         Ok(())
     }
 }
 
 /// 建连后立即回读的套接字内核缓冲区快照（不含套接字所有权）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SocketBufferSnapshot {
     /// 显式请求的接收缓冲区字节数（若启用）。
     pub requested_recv_bytes: Option<usize>,
@@ -388,29 +408,17 @@ pub struct SocketBufferSnapshot {
 ///
 /// 跨平台统一暴露该类型；在支持 Linux `io_uring` 多发射的运行环境下按偏好启用，
 /// 在其他平台或运行时不支持时自动回退为单次接收。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReceiveMode {
     /// 每次提交单个接收操作。
     SingleShot,
-    /// 在 Linux `io_uring` 完成式传输（明文 TCP、Unix 域套接字与完成式 TLS）上优先使用多发射接收。
+    /// 在 Linux `io_uring` 传输（明文 TCP、Unix 域套接字与无缓冲 TLS）上优先使用多发射接收。
     /// 缓冲池暂时耗尽时本次使用单次接收；非 Linux 平台、运行时/内核不支持或接收流反复提前结束时使用单次接收。
     PreferMultishot,
 }
 
-#[cfg(unix)]
-impl ReceiveMode {
-    pub(crate) fn validate_single_shot(self) -> Result<(), Error> {
-        match self {
-            Self::SingleShot => Ok(()),
-            Self::PreferMultishot => Err(Error::InvalidInput(
-                "PreferMultishot requires a completion transport",
-            )),
-        }
-    }
-}
-
 /// TCP 数据连接的套接字与发送调度选项。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TcpOptions {
     /// `TCP_NODELAY` 策略。
     pub no_delay: TcpNoDelay,
@@ -422,12 +430,15 @@ pub struct TcpOptions {
     pub recv_buffer: SocketBufferPolicy,
     /// 内核 `SO_SNDBUF` 策略。
     pub send_buffer: SocketBufferPolicy,
-    /// 完成式 TCP / TLS 连接的接收策略；就绪式连接只接受 [`ReceiveMode::SingleShot`]。
+    /// TCP / TLS 连接的接收策略。
     pub receive_mode: ReceiveMode,
 }
 
 impl TcpOptions {
-    /// 显式指定 `TCP_NODELAY` 与发送推进策略构造。
+    /// 显式指定 `TCP_NODELAY` 与发送推进策略构造 TCP 套接字选项。
+    ///
+    /// 其余可选项初始化为不启用 Keepalive、内核自动管理收发缓冲区（[`SocketBufferPolicy::SystemManaged`]）
+    /// 与单次接收模式（[`ReceiveMode::SingleShot`]），可通过对应 `with_*` 方法覆盖。
     #[must_use]
     pub const fn new(no_delay: TcpNoDelay, send_policy: SendPolicy) -> Self {
         Self {
@@ -497,11 +508,103 @@ impl TcpOptions {
     }
 
     /// 校验全部套接字参数。
-    pub fn validate(&self) -> Result<(), Error> {
-        self.recv_buffer.validate()?;
-        self.send_buffer.validate()?;
-        if let Some(keepalive) = self.keepalive {
-            keepalive.validate()?;
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
+        if let Some(msg) = self.recv_buffer.invalid_reason() {
+            return Err(Error::InvalidInput(msg));
+        }
+        if let Some(msg) = self.send_buffer.invalid_reason() {
+            return Err(Error::InvalidInput(msg));
+        }
+        if let Some(keepalive) = self.keepalive
+            && let Some(msg) = keepalive.invalid_reason()
+        {
+            return Err(Error::InvalidInput(msg));
+        }
+        Ok(())
+    }
+}
+
+/// Unix 域套接字数据连接的缓冲区与发送调度选项。
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnixOptions {
+    /// 发送与已缓冲读取的推进顺序策略。
+    pub send_policy: SendPolicy,
+    /// 内核 `SO_RCVBUF` 策略。
+    pub recv_buffer: SocketBufferPolicy,
+    /// 内核 `SO_SNDBUF` 策略。
+    pub send_buffer: SocketBufferPolicy,
+    /// 明文完成式 Unix 域套接字接收策略（Linux 上支持 [`ReceiveMode::PreferMultishot`]，其他 Unix 平台自动回退为单次接收）。
+    pub receive_mode: ReceiveMode,
+}
+
+#[cfg(unix)]
+impl UnixOptions {
+    /// 显式指定发送推进策略构造 Unix 域套接字选项。
+    ///
+    /// 内核收发缓冲区初始化为 [`SocketBufferPolicy::SystemManaged`]，接收模式初始化为
+    /// [`ReceiveMode::SingleShot`]，可通过对应 `with_*` 方法覆盖。
+    #[must_use]
+    pub const fn new(send_policy: SendPolicy) -> Self {
+        Self {
+            send_policy,
+            recv_buffer: SocketBufferPolicy::SystemManaged,
+            send_buffer: SocketBufferPolicy::SystemManaged,
+            receive_mode: ReceiveMode::SingleShot,
+        }
+    }
+
+    /// 低延迟预设：采用 [`SendPolicy::BeforeBufferedRead`] 优先推进待发请求，
+    /// 适合单在途短查询与交互式事务场景。
+    #[must_use]
+    pub const fn low_latency() -> Self {
+        Self::new(SendPolicy::BeforeBufferedRead)
+    }
+
+    /// 高吞吐流水线预设：采用 [`SendPolicy::CoalesceBuffered`] 允许跨帧与按合并水位批量发送，
+    /// 适合高深度持续流水线以摊薄发送系统调用开销。
+    #[must_use]
+    pub const fn high_throughput() -> Self {
+        Self::new(SendPolicy::CoalesceBuffered)
+    }
+
+    /// 覆盖发送推进策略。
+    #[must_use]
+    pub const fn with_send_policy(mut self, send_policy: SendPolicy) -> Self {
+        self.send_policy = send_policy;
+        self
+    }
+
+    /// 设置内核 `SO_RCVBUF` 策略。
+    #[must_use]
+    pub const fn with_recv_buffer(mut self, policy: SocketBufferPolicy) -> Self {
+        self.recv_buffer = policy;
+        self
+    }
+
+    /// 设置内核 `SO_SNDBUF` 策略。
+    #[must_use]
+    pub const fn with_send_buffer(mut self, policy: SocketBufferPolicy) -> Self {
+        self.send_buffer = policy;
+        self
+    }
+
+    /// 选择明文完成式 Unix 连接的接收策略。
+    #[must_use]
+    pub const fn with_receive_mode(mut self, mode: ReceiveMode) -> Self {
+        self.receive_mode = mode;
+        self
+    }
+
+    /// 校验全部套接字参数。
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
+        if let Some(msg) = self.recv_buffer.invalid_reason() {
+            return Err(Error::InvalidInput(msg));
+        }
+        if let Some(msg) = self.send_buffer.invalid_reason() {
+            return Err(Error::InvalidInput(msg));
         }
         Ok(())
     }
@@ -510,7 +613,7 @@ impl TcpOptions {
 /// PostgreSQL 19 认证策略。
 ///
 /// 密码与 OAuth 令牌在内部使用 [`Zeroizing`] 持有，释放时自动执行抗优化内存清零。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthenticationPolicy {
     /// 使用 `SCRAM-SHA-256` 认证，不要求通道绑定。
     ScramSha256 {
@@ -549,6 +652,11 @@ pub enum AuthenticationPolicy {
 /// SCRAM 默认允许的最大 PBKDF2 迭代次数上限。
 pub const DEFAULT_SCRAM_MAX_ITERATIONS: u32 = 100_000;
 
+/// 无通道绑定 `SCRAM-SHA-256` 最小前端帧长（`SASLInitialResponse` 55 字节，终包 `SASLResponse` `c=biws,r=<25B>,p=<44B>` 含 5 字节帧头共 86 字节）。
+const MIN_SCRAM_SHA256_FRAME_LEN: usize = 86;
+/// 带 `tls-server-end-point` 通道绑定的 `SCRAM-SHA-256-PLUS` 最小前端帧长（`SASLInitialResponse` 81 字节，终包含最短 SHA-224 摘要 Base64 `72B` 共 154 字节）。
+const MIN_SCRAM_SHA256_PLUS_FRAME_LEN: usize = 154;
+
 pub(crate) fn oauth_payload_len(token: &str, host: Option<&str>, port: Option<u16>) -> usize {
     let host_bytes = host.map_or(0, |value| value.len().saturating_add(b"host=\x01".len()));
     let port_bytes = port.map_or(0, |value| {
@@ -574,6 +682,18 @@ impl AuthenticationPolicy {
             | Self::ScramSha256Auto {
                 max_iterations: 0, ..
             } => Err(Error::InvalidInput("SCRAM max_iterations must be positive")),
+            Self::ScramSha256 { .. } | Self::ScramSha256Auto { .. } => {
+                if max_bytes < MIN_SCRAM_SHA256_FRAME_LEN {
+                    return Err(Error::Limit("frontend request exceeds max_request_len"));
+                }
+                Ok(())
+            }
+            Self::ScramSha256Plus { .. } => {
+                if max_bytes < MIN_SCRAM_SHA256_PLUS_FRAME_LEN {
+                    return Err(Error::Limit("frontend request exceeds max_request_len"));
+                }
+                Ok(())
+            }
             Self::OAuthBearer { token, host, port } => {
                 let token_body = token.trim_end_matches('=');
                 if token_body.is_empty()
@@ -600,7 +720,7 @@ impl AuthenticationPolicy {
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            Self::AllowAuthenticationOk => Ok(()),
         }
     }
 
@@ -610,11 +730,14 @@ impl AuthenticationPolicy {
             Self::ScramSha256Plus { .. } => {
                 Err(Error::InvalidInput("SCRAM-SHA-256-PLUS requires TLS"))
             }
-            _ => Ok(()),
+            Self::ScramSha256 { .. }
+            | Self::ScramSha256Auto { .. }
+            | Self::AllowAuthenticationOk => Ok(()),
         }
     }
 
     /// 构造默认迭代上限（`100_000`）的 `SCRAM-SHA-256` 策略。
+    #[must_use]
     pub fn scram_sha256(password: impl Into<String>) -> Self {
         Self::ScramSha256 {
             password: Zeroizing::new(password.into()),
@@ -623,6 +746,7 @@ impl AuthenticationPolicy {
     }
 
     /// 构造默认迭代上限（`100_000`）的 `SCRAM-SHA-256-PLUS` 策略。
+    #[must_use]
     pub fn scram_sha256_plus(password: impl Into<String>) -> Self {
         Self::ScramSha256Plus {
             password: Zeroizing::new(password.into()),
@@ -631,6 +755,7 @@ impl AuthenticationPolicy {
     }
 
     /// 构造默认迭代上限（`100_000`）的自动协商 SCRAM 策略。
+    #[must_use]
     pub fn scram_sha256_auto(password: impl Into<String>) -> Self {
         Self::ScramSha256Auto {
             password: Zeroizing::new(password.into()),
@@ -639,6 +764,7 @@ impl AuthenticationPolicy {
     }
 
     /// 构造 PostgreSQL 19 `OAUTHBEARER` 策略。
+    #[must_use]
     pub fn oauth_bearer(token: impl Into<String>) -> Self {
         Self::OAuthBearer {
             token: Zeroizing::new(token.into()),
@@ -648,6 +774,7 @@ impl AuthenticationPolicy {
     }
 
     /// 构造带 `host`/`port` 声明的 `OAUTHBEARER` 策略。
+    #[must_use]
     pub fn oauth_bearer_with_endpoint(
         token: impl Into<String>,
         host: Option<String>,
@@ -658,6 +785,27 @@ impl AuthenticationPolicy {
             host,
             port,
         }
+    }
+
+    /// 更新 SCRAM 认证策略允许的最大 PBKDF2 迭代次数；非 SCRAM 策略保持不变。
+    #[must_use]
+    pub fn with_max_iterations(mut self, max_iterations: u32) -> Self {
+        match &mut self {
+            Self::ScramSha256 {
+                max_iterations: current,
+                ..
+            }
+            | Self::ScramSha256Plus {
+                max_iterations: current,
+                ..
+            }
+            | Self::ScramSha256Auto {
+                max_iterations: current,
+                ..
+            } => *current = max_iterations,
+            Self::OAuthBearer { .. } | Self::AllowAuthenticationOk => {}
+        }
+        self
     }
 }
 
@@ -689,7 +837,7 @@ impl fmt::Debug for AuthenticationPolicy {
 }
 
 /// 启动握手与会话参数缓存的独立限额，各项均包含边界值。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionLimits {
     /// 启动期间允许处理的后端帧总数，包括认证与最终 `ReadyForQuery`。
     pub max_startup_messages: usize,
@@ -711,7 +859,8 @@ impl SessionLimits {
     }
 
     /// 校验会话启动限额合法性：允许缓存参数条数大于 0 时，总字节上限亦须大于 0。
-    pub fn validate(&self) -> Result<(), Error> {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
         if self.max_startup_messages == 0 {
             return Err(Error::InvalidInput(
                 "max_startup_messages must be at least 1",
@@ -727,7 +876,7 @@ impl SessionLimits {
 }
 
 /// 监听器尚未交付的通知预算，达到上限后仍可直接读取下一条通知。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ListenerLimits {
     /// LISTEN 或 UNLISTEN 命令等待确认时，最多缓冲的通知条数。
     pub max_notifications: usize,
@@ -746,7 +895,8 @@ impl ListenerLimits {
     }
 
     /// 校验监听积压限额合法性：允许缓存通知条数大于 0 时，总字节上限亦须大于 0。
-    pub fn validate(&self) -> Result<(), Error> {
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
         if self.max_notifications > 0 && self.max_notification_bytes == 0 {
             return Err(Error::InvalidInput(
                 "listener_limits.max_notification_bytes must be non-zero when max_notifications > 0",
@@ -757,7 +907,7 @@ impl ListenerLimits {
 }
 
 /// 常规查询连接接收到异步通知时的处理方式。专用监听器使用 [`ListenerLimits`]。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotificationPolicy {
     /// 忽略新通知，不为其分配队列或复制载荷。
     Ignore,
@@ -768,7 +918,7 @@ pub enum NotificationPolicy {
 }
 
 /// 连接级通用执行与资源策略。
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ConnectionOptions {
     /// 启动消息与整个会话期间的参数缓存预算。
     pub session_limits: SessionLimits,
@@ -916,13 +1066,18 @@ impl ConnectionOptions {
         self
     }
 
-    /// 校验配置合法性（含各资源限额与扩展启动参数键名/NUL/重复键/总长约束）。
-    pub fn validate(&self) -> Result<(), Error> {
+    fn validate_limits(&self) -> Result<(), Error> {
         self.session_limits.validate()?;
         self.listener_limits.validate()?;
         self.wire_limits.validate()?;
         self.statement_limits.validate()?;
         self.query_limits.validate()?;
+        Ok(())
+    }
+
+    /// 校验各资源限额，并按最短合法 `user`/`database` 下界预检扩展启动参数的键名、嵌入式 NUL、重复键与包长约束；含实际 `user`/`database` 的完整启动包长度由连接配置 `validate` 或建连时复核。
+    pub fn validate(&self) -> Result<(), Error> {
+        self.validate_limits()?;
         crate::wire::validate_startup_extra_parameters(
             &self.startup_parameters,
             self.wire_limits.max_request_len,
@@ -932,7 +1087,7 @@ impl ConnectionOptions {
 }
 
 /// 明文 TCP 连接配置。
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TcpConfig {
     /// 目标 PostgreSQL 地址。
     pub endpoint: SocketAddr,
@@ -960,7 +1115,8 @@ impl fmt::Debug for TcpConfig {
 
 impl TcpConfig {
     /// 构造明文 TCP 连接配置。
-    pub fn plaintext(
+    #[must_use]
+    pub fn new(
         endpoint: SocketAddr,
         user: impl Into<String>,
         database: impl Into<String>,
@@ -978,7 +1134,80 @@ impl TcpConfig {
         }
     }
 
+    /// 覆盖认证策略。
+    #[must_use]
+    #[inline]
+    pub fn with_auth(mut self, auth: AuthenticationPolicy) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// 覆盖 TCP 套接字与发送顺序策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_tcp(mut self, tcp: TcpOptions) -> Self {
+        self.tcp = tcp;
+        self
+    }
+
+    /// 覆盖 `TCP_NODELAY` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_no_delay(mut self, no_delay: TcpNoDelay) -> Self {
+        self.tcp.no_delay = no_delay;
+        self
+    }
+
+    /// 设置 TCP Keepalive。
+    #[must_use]
+    #[inline]
+    pub const fn with_keepalive(mut self, keepalive: TcpKeepalive) -> Self {
+        self.tcp.keepalive = Some(keepalive);
+        self
+    }
+
+    /// 选择 TCP 连接的发送顺序策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_send_policy(mut self, send_policy: SendPolicy) -> Self {
+        self.tcp.send_policy = send_policy;
+        self
+    }
+
+    /// 设置内核 `SO_RCVBUF` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_recv_buffer(mut self, recv_buffer: SocketBufferPolicy) -> Self {
+        self.tcp.recv_buffer = recv_buffer;
+        self
+    }
+
+    /// 设置内核 `SO_SNDBUF` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_send_buffer(mut self, send_buffer: SocketBufferPolicy) -> Self {
+        self.tcp.send_buffer = send_buffer;
+        self
+    }
+
+    /// 选择完成式 TCP 连接的接收策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_receive_mode(mut self, receive_mode: ReceiveMode) -> Self {
+        self.tcp.receive_mode = receive_mode;
+        self
+    }
+
+    /// 覆盖连接级限额、调度与启动参数配置。
+    #[must_use]
+    #[inline]
+    pub fn with_options(mut self, options: ConnectionOptions) -> Self {
+        self.options = options;
+        self
+    }
+
     /// 校验配置及完整启动参数，校验期间不打开套接字。
+    #[inline]
     pub fn validate(&self) -> Result<(), Error> {
         self.checked_startup().map(|_| ())
     }
@@ -986,7 +1215,7 @@ impl TcpConfig {
     pub(crate) fn checked_startup(&self) -> Result<CheckedStartup<'_>, Error> {
         self.tcp.validate()?;
         self.auth.validate_plaintext()?;
-        self.options.validate()?;
+        self.options.validate_limits()?;
         self.auth
             .validate_credentials(self.options.wire_limits.max_request_len)?;
         CheckedStartup::new(
@@ -1033,6 +1262,7 @@ impl fmt::Debug for TlsConnectConfig {
 #[cfg(feature = "tls-custom")]
 impl TlsConnectConfig {
     /// 构造 TLS 连接配置。
+    #[must_use]
     pub fn new(
         endpoint: SocketAddr,
         user: impl Into<String>,
@@ -1053,14 +1283,96 @@ impl TlsConnectConfig {
         }
     }
 
+    /// 覆盖认证策略。
+    #[must_use]
+    #[inline]
+    pub fn with_auth(mut self, auth: AuthenticationPolicy) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// 覆盖 TLS 客户端配置。
+    #[must_use]
+    #[inline]
+    pub fn with_tls(mut self, tls: TlsConfig) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// 覆盖 TCP 套接字与发送顺序策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_tcp(mut self, tcp: TcpOptions) -> Self {
+        self.tcp = tcp;
+        self
+    }
+
+    /// 覆盖 `TCP_NODELAY` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_no_delay(mut self, no_delay: TcpNoDelay) -> Self {
+        self.tcp.no_delay = no_delay;
+        self
+    }
+
+    /// 设置 TCP Keepalive。
+    #[must_use]
+    #[inline]
+    pub const fn with_keepalive(mut self, keepalive: TcpKeepalive) -> Self {
+        self.tcp.keepalive = Some(keepalive);
+        self
+    }
+
+    /// 选择 TLS 连接的发送顺序策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_send_policy(mut self, send_policy: SendPolicy) -> Self {
+        self.tcp.send_policy = send_policy;
+        self
+    }
+
+    /// 设置内核 `SO_RCVBUF` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_recv_buffer(mut self, recv_buffer: SocketBufferPolicy) -> Self {
+        self.tcp.recv_buffer = recv_buffer;
+        self
+    }
+
+    /// 设置内核 `SO_SNDBUF` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_send_buffer(mut self, send_buffer: SocketBufferPolicy) -> Self {
+        self.tcp.send_buffer = send_buffer;
+        self
+    }
+
+    /// 选择完成式 TLS 连接的接收策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_receive_mode(mut self, receive_mode: ReceiveMode) -> Self {
+        self.tcp.receive_mode = receive_mode;
+        self
+    }
+
+    /// 覆盖连接级限额、调度与启动参数配置。
+    #[must_use]
+    #[inline]
+    pub fn with_options(mut self, options: ConnectionOptions) -> Self {
+        self.options = options;
+        self
+    }
+
     /// 校验配置及完整启动参数，校验期间不打开套接字。
+    #[inline]
     pub fn validate(&self) -> Result<(), Error> {
         self.checked_startup().map(|_| ())
     }
 
     pub(crate) fn checked_startup(&self) -> Result<CheckedStartup<'_>, Error> {
+        self.tls.options().validate()?;
         self.tcp.validate()?;
-        self.options.validate()?;
+        self.options.validate_limits()?;
         self.auth
             .validate_credentials(self.options.wire_limits.max_request_len)?;
         CheckedStartup::new(
@@ -1074,7 +1386,7 @@ impl TlsConnectConfig {
 
 /// Unix 域套接字连接配置。
 #[cfg(unix)]
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnixConfig {
     /// Unix 套接字文件路径。
     pub path: PathBuf,
@@ -1084,12 +1396,10 @@ pub struct UnixConfig {
     pub database: String,
     /// 认证策略。
     pub auth: AuthenticationPolicy,
-    /// 发送与已缓冲读取的推进顺序策略。
-    pub send_policy: SendPolicy,
+    /// Unix 域套接字缓冲区与发送调度选项。
+    pub unix: UnixOptions,
     /// 协议限额、调度与启动参数。
     pub options: ConnectionOptions,
-    /// 明文完成式 Unix 套接字接收策略；就绪式连接只接受 [`ReceiveMode::SingleShot`]。
-    pub receive_mode: ReceiveMode,
 }
 
 #[cfg(unix)]
@@ -1097,23 +1407,22 @@ impl fmt::Debug for UnixConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnixConfig")
             .field("auth", &self.auth)
-            .field("send_policy", &self.send_policy)
+            .field("unix", &self.unix)
             .field("options", &self.options)
-            .field("receive_mode", &self.receive_mode)
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(unix)]
 impl UnixConfig {
-    /// 构造 Unix 套接字连接配置。
+    /// 构造 Unix 域套接字连接配置。
     #[must_use]
     pub fn new(
         path: impl Into<PathBuf>,
         user: impl Into<String>,
         database: impl Into<String>,
         auth: AuthenticationPolicy,
-        send_policy: SendPolicy,
+        unix: UnixOptions,
         options: ConnectionOptions,
     ) -> Self {
         Self {
@@ -1121,37 +1430,78 @@ impl UnixConfig {
             user: user.into(),
             database: database.into(),
             auth,
-            send_policy,
+            unix,
             options,
-            receive_mode: ReceiveMode::SingleShot,
         }
+    }
+
+    /// 覆盖认证策略。
+    #[must_use]
+    #[inline]
+    pub fn with_auth(mut self, auth: AuthenticationPolicy) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// 覆盖 Unix 域套接字缓冲区与发送调度选项。
+    #[must_use]
+    #[inline]
+    pub const fn with_unix(mut self, unix: UnixOptions) -> Self {
+        self.unix = unix;
+        self
     }
 
     /// 选择 Unix 套接字连接的发送顺序策略。
     #[must_use]
-    pub const fn with_send_policy(mut self, policy: SendPolicy) -> Self {
-        self.send_policy = policy;
+    #[inline]
+    pub const fn with_send_policy(mut self, send_policy: SendPolicy) -> Self {
+        self.unix.send_policy = send_policy;
+        self
+    }
+
+    /// 设置内核 `SO_RCVBUF` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_recv_buffer(mut self, recv_buffer: SocketBufferPolicy) -> Self {
+        self.unix.recv_buffer = recv_buffer;
+        self
+    }
+
+    /// 设置内核 `SO_SNDBUF` 策略。
+    #[must_use]
+    #[inline]
+    pub const fn with_send_buffer(mut self, send_buffer: SocketBufferPolicy) -> Self {
+        self.unix.send_buffer = send_buffer;
         self
     }
 
     /// 选择明文完成式 Unix 连接的接收策略。
     #[must_use]
-    pub const fn with_receive_mode(mut self, mode: ReceiveMode) -> Self {
-        self.receive_mode = mode;
+    #[inline]
+    pub const fn with_receive_mode(mut self, receive_mode: ReceiveMode) -> Self {
+        self.unix.receive_mode = receive_mode;
+        self
+    }
+
+    /// 覆盖连接级限额、调度与启动参数配置。
+    #[must_use]
+    #[inline]
+    pub fn with_options(mut self, options: ConnectionOptions) -> Self {
+        self.options = options;
         self
     }
 
     /// 校验配置及完整启动参数，校验期间不打开套接字。
+    #[inline]
     pub fn validate(&self) -> Result<(), Error> {
         self.checked_startup().map(|_| ())
     }
 
     pub(crate) fn checked_startup(&self) -> Result<CheckedStartup<'_>, Error> {
-        if self.path.as_os_str().is_empty() {
-            return Err(Error::InvalidInput("unix socket path must not be empty"));
-        }
+        let _ = crate::transport::completion::resolve_unix_sockaddr(&self.path)?;
+        self.unix.validate()?;
         self.auth.validate_plaintext()?;
-        self.options.validate()?;
+        self.options.validate_limits()?;
         self.auth
             .validate_credentials(self.options.wire_limits.max_request_len)?;
         CheckedStartup::new(
@@ -1164,38 +1514,38 @@ impl UnixConfig {
 }
 
 /// 事务隔离级别。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IsolationLevel {
-    /// `READ UNCOMMITTED`。
+    /// 读未提交隔离级别（`READ UNCOMMITTED`；PostgreSQL 实际按读已提交语义执行，不产生脏读）。
     ReadUncommitted,
-    /// `READ COMMITTED`。
+    /// 读已提交隔离级别（`READ COMMITTED`；每条语句读取各自开始前已提交的数据快照）。
     ReadCommitted,
-    /// `REPEATABLE READ`。
+    /// 可重复读隔离级别（`REPEATABLE READ`；整个事务共享首条非事务控制语句建立的一致性快照）。
     RepeatableRead,
-    /// `SERIALIZABLE`。
+    /// 可序列化隔离级别（`SERIALIZABLE`；通过可序列化快照隔离检测读写依赖环并保证严格串行等价性）。
     Serializable,
 }
 
 /// 事务读写访问模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransactionAccess {
-    /// `READ WRITE`。
+    /// 读写事务模式（`READ WRITE`；允许执行数据修改与对象定义命令）。
     ReadWrite,
-    /// `READ ONLY`。
+    /// 只读事务模式（`READ ONLY`；禁止修改非临时表数据与数据库结构）。
     ReadOnly,
 }
 
 /// 事务的延迟检查模式。PostgreSQL 只在可序列化只读事务中使用可延迟快照。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransactionDeferrability {
-    /// `DEFERRABLE`。
+    /// 可延迟快照模式（`DEFERRABLE`；可序列化只读事务在获取无冲突快照前可阻塞等待，一旦取得后续不再触发序列化失败）。
     Deferrable,
-    /// `NOT DEFERRABLE`。
+    /// 非延迟快照模式（`NOT DEFERRABLE`；立即获取事务快照，并发冲突时可能中止并要求重试）。
     NotDeferrable,
 }
 
 /// 事务启动属性（显式表达隔离级别、读写性与延迟检查）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransactionOptions {
     /// 隔离级别；`None` 表示沿用服务端默认设置。
     pub isolation: Option<IsolationLevel>,
@@ -1311,8 +1661,130 @@ impl TransactionOptions {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "单元测试允许使用 unwrap 校验断言")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_limits_and_auth_builders_validate_minimum_bounds() {
+        let mut limits = WireLimits::standard();
+        limits.max_request_len = 36;
+        assert!(matches!(
+            limits.validate(),
+            Err(Error::InvalidInput(
+                "WireLimits::max_request_len must be at least 37 bytes"
+            ))
+        ));
+        limits.max_request_len = 37;
+        limits.validate().unwrap();
+
+        let scram = AuthenticationPolicy::scram_sha256("secret").with_max_iterations(4096);
+        assert!(matches!(
+            scram,
+            AuthenticationPolicy::ScramSha256 {
+                max_iterations: 4096,
+                ..
+            }
+        ));
+        let zero_iter = scram.with_max_iterations(0);
+        let addr: SocketAddr = "127.0.0.1:5432".parse().unwrap();
+        let cfg = TcpConfig::new(
+            addr,
+            "u",
+            "",
+            zero_iter,
+            TcpOptions::low_latency(),
+            ConnectionOptions::internet_service(),
+        );
+        assert!(matches!(
+            cfg.validate(),
+            Err(Error::InvalidInput("SCRAM max_iterations must be positive"))
+        ));
+
+        for policy in [
+            AuthenticationPolicy::scram_sha256("secret"),
+            AuthenticationPolicy::scram_sha256_auto("secret"),
+        ] {
+            assert!(matches!(
+                policy.validate_credentials(85),
+                Err(Error::Limit("frontend request exceeds max_request_len"))
+            ));
+            policy.validate_credentials(86).unwrap();
+
+            let mut small_limits = WireLimits::standard();
+            small_limits.max_request_len = 85;
+            let small_cfg = TcpConfig::new(
+                addr,
+                "u",
+                "",
+                policy.clone(),
+                TcpOptions::low_latency(),
+                ConnectionOptions::internet_service().with_wire_limits(small_limits),
+            );
+            assert!(matches!(
+                small_cfg.validate(),
+                Err(Error::Limit("frontend request exceeds max_request_len"))
+            ));
+
+            small_limits.max_request_len = 86;
+            let ok_cfg = TcpConfig::new(
+                addr,
+                "u",
+                "",
+                policy,
+                TcpOptions::low_latency(),
+                ConnectionOptions::internet_service().with_wire_limits(small_limits),
+            );
+            ok_cfg.validate().unwrap();
+        }
+
+        let scram_plus = AuthenticationPolicy::scram_sha256_plus("secret");
+        assert!(matches!(
+            scram_plus.validate_credentials(153),
+            Err(Error::Limit("frontend request exceeds max_request_len"))
+        ));
+        scram_plus.validate_credentials(154).unwrap();
+
+        const { WireLimits::standard().validate() }.unwrap();
+        const { StatementLimits::standard().validate() }.unwrap();
+        const { QueryLimits::short_queries().validate() }.unwrap();
+        const { PortalFetchLimits::batch(64).validate() }.unwrap();
+        const { CopyInLimits::standard().validate() }.unwrap();
+        const { CopyOutLimits::standard().validate() }.unwrap();
+        const {
+            TcpKeepalive::new(Duration::from_secs(30))
+                .with_interval(Duration::from_secs(10))
+                .with_retries(3)
+                .validate()
+        }
+        .unwrap();
+        const { SocketBufferPolicy::RequestBytes(NonZeroU32::MIN).validate() }.unwrap();
+        const { TcpOptions::low_latency().validate() }.unwrap();
+        #[cfg(unix)]
+        const { UnixOptions::low_latency().validate() }.unwrap();
+        const { SessionLimits::standard().validate() }.unwrap();
+        const { ListenerLimits::standard().validate() }.unwrap();
+        assert!(matches!(
+            const { PortalFetchLimits::batch(u32::MAX).validate() },
+            Err(Error::InvalidInput("portal max_rows exceeds i32::MAX"))
+        ));
+        assert!(matches!(
+            const { SocketBufferPolicy::RequestBytes(NonZeroU32::MAX).validate() },
+            Err(Error::InvalidInput(
+                "socket buffer size must be within 1..=i32::MAX bytes"
+            ))
+        ));
+        assert!(matches!(
+            const {
+                TcpOptions::low_latency()
+                    .with_keepalive(TcpKeepalive::new(Duration::ZERO))
+                    .validate()
+            },
+            Err(Error::InvalidInput(
+                "TCP keepalive durations must be positive"
+            ))
+        ));
+    }
 
     #[test]
     fn begin_includes_only_the_requested_transaction_modes() {

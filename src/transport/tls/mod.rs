@@ -2,7 +2,7 @@
 
 #[cfg(feature = "tls")]
 use std::sync::LazyLock;
-use std::{fmt, io, mem::DropGuard, num::NonZeroUsize, sync::Arc};
+use std::{fmt, mem::DropGuard, num::NonZeroUsize, sync::Arc};
 
 pub use rustls::{CipherSuite, NamedGroup, crypto::CryptoProvider};
 use rustls::{
@@ -78,9 +78,7 @@ static PURE_PQ_SIG_ALL: LazyLock<
 > = LazyLock::new(|| {
     let mut out = Vec::with_capacity(PURE_PQ_SIG_MAPPING.len());
     for &(_, algs) in PURE_PQ_SIG_MAPPING.iter() {
-        for &alg in algs {
-            out.push(alg);
-        }
+        out.extend_from_slice(algs);
     }
     out
 });
@@ -149,12 +147,11 @@ static HYBRID_PQ_CRYPTO_PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(
 
 /// 内置 `aws-lc-rs` 后端的 TLS 1.3 后量子安全策略。
 #[cfg(feature = "tls")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TlsSecurityPolicy {
-    /// 纯后量子密钥交换策略（默认）：密钥交换仅允许纯格密码 `MLKEM1024` / `MLKEM768`（禁绝一切经典与混合椭圆曲线），
+    /// 纯后量子密钥交换策略：密钥交换仅允许纯格密码 `MLKEM1024` / `MLKEM768`（禁绝一切经典与混合椭圆曲线），
     /// 对称 AEAD 仅允许 256 位套件（`TLS13_AES_256_GCM_SHA384`、`TLS13_CHACHA20_POLY1305_SHA256`），
     /// 证书链与客户端身份私钥同时支持 `ML-DSA-87` / `ML-DSA-65` / `ML-DSA-44` 与传统 X.509 算法。
-    #[default]
     PostQuantumKem,
     /// 全链路纯后量子策略：在 [`Self::PostQuantumKem`] 基础上进一步强制服务端证书链、握手签名验证及客户端双向认证私钥
     /// 仅允许 `ML-DSA-87` / `ML-DSA-65` / `ML-DSA-44`（拒绝一切传统 X.509 证书与私钥）。
@@ -178,7 +175,7 @@ impl TlsSecurityPolicy {
 }
 
 /// PostgreSQL 启动阶段采用的 TLS 1.3 协商入口（失败后绝不静默回退）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TlsNegotiation {
     /// 标准 PostgreSQL 流程：先发送 8 字节 `SSLRequest` 并读取单字节应答，再进入 TLS 1.3 握手。
     SslRequest,
@@ -186,21 +183,25 @@ pub enum TlsNegotiation {
     Direct,
 }
 
+/// [`TlsOptions::send_buffer_limit`] 允许的最小字节数（容纳 8 字节 `SSLRequest` 与最小 TLS 1.3 控制记录）。
+pub const MIN_TLS_SEND_BUFFER_LIMIT: usize = 32;
+
 /// TLS 1.3 协商方式与密文发送缓冲上限。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TlsOptions {
     /// TLS 入口方式。
     pub negotiation: TlsNegotiation,
     /// 显式限制驱动持有的待发送 TLS 密文字节，包含在途未确认的写入和排队的控制记录。
     /// 计算有效载荷长度，不计空闲分配容量、内核发送队列或 rustls 内部状态。
-    /// 单条必要输出无法容纳，或写入仍挂起且新的控制记录无法安全暂存时，返回 [`Error::Limit`] 并结束连接。
-    /// `None` 对应用数据使用 64 KiB 合并目标，握手与控制记录可按需增长。
+    /// 显式设置时须不小于 [`MIN_TLS_SEND_BUFFER_LIMIT`]；单条必要输出无法容纳，或写入仍挂起且新的控制记录无法安全暂存时，
+    /// 返回 [`Error::Limit`] 并结束连接。`None` 对应用数据使用 64 KiB 合并目标，握手与控制记录可按需增长。
     pub send_buffer_limit: Option<NonZeroUsize>,
 }
 
 impl TlsOptions {
     /// 标准 `SSLRequest` + TLS 1.3 预设。
     #[must_use]
+    #[inline]
     pub const fn standard() -> Self {
         Self {
             negotiation: TlsNegotiation::SslRequest,
@@ -210,6 +211,7 @@ impl TlsOptions {
 
     /// PG 19 直连 TLS 1.3 零额外往返预设。
     #[must_use]
+    #[inline]
     pub const fn direct() -> Self {
         Self {
             negotiation: TlsNegotiation::Direct,
@@ -219,6 +221,7 @@ impl TlsOptions {
 
     /// 设置 TLS 协商入口方式（`SSLRequest` 或直连 ALPN）。
     #[must_use]
+    #[inline]
     pub const fn with_negotiation(mut self, negotiation: TlsNegotiation) -> Self {
         self.negotiation = negotiation;
         self
@@ -226,9 +229,23 @@ impl TlsOptions {
 
     /// 设置 TLS 密文发送缓冲上限（`None` 表示使用默认 64 KiB 合并目标）。
     #[must_use]
+    #[inline]
     pub const fn with_send_buffer_limit(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.send_buffer_limit = limit;
         self
+    }
+
+    /// 校验 TLS 选项合法性；显式发送缓冲上限不得小于 [`MIN_TLS_SEND_BUFFER_LIMIT`]。
+    #[inline]
+    pub const fn validate(&self) -> Result<(), Error> {
+        if let Some(limit) = self.send_buffer_limit
+            && limit.get() < MIN_TLS_SEND_BUFFER_LIMIT
+        {
+            return Err(Error::InvalidInput(
+                "TlsOptions::send_buffer_limit must be at least 32 bytes",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -245,6 +262,16 @@ pub struct TlsInfo {
     pub channel_binding_available: bool,
 }
 
+impl std::hash::Hash for TlsInfo {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.negotiation.hash(state);
+        u16::from(self.cipher_suite).hash(state);
+        u16::from(self.key_exchange_group).hash(state);
+        self.channel_binding_available.hash(state);
+    }
+}
+
 /// 可跨连接共享复用的 TLS 1.3 客户端配置。
 ///
 /// 固定启用 TLS 1.3，禁用会话恢复（PostgreSQL 服务端不签发会话票据）与 TLS 早期数据，固定声明 ALPN `"postgresql"`。
@@ -252,6 +279,7 @@ pub struct TlsInfo {
 pub struct TlsConfig {
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) server_name: ServerName<'static>,
+    ip_server_name: Option<Arc<str>>,
     pub(crate) options: TlsOptions,
 }
 
@@ -264,7 +292,7 @@ impl fmt::Debug for TlsConfig {
 }
 
 impl TlsConfig {
-    /// 使用默认 [`TlsSecurityPolicy::PostQuantumKem`] 纯后量子密钥交换策略从 PEM 字节解析一个或多个受信任 CA 证书。
+    /// 使用 [`TlsSecurityPolicy::PostQuantumKem`] 纯后量子密钥交换策略从 PEM 字节解析一个或多个受信任 CA 证书。
     #[cfg(feature = "tls")]
     pub fn from_ca_pem(server_name: &str, pem: &[u8], options: TlsOptions) -> Result<Self, Error> {
         Self::from_ca_pem_with_provider(
@@ -275,7 +303,7 @@ impl TlsConfig {
         )
     }
 
-    /// 使用默认 [`TlsSecurityPolicy::PostQuantumKem`] 纯后量子密钥交换策略信任单个 DER 编码 CA 证书。
+    /// 使用 [`TlsSecurityPolicy::PostQuantumKem`] 纯后量子密钥交换策略信任单个 DER 编码 CA 证书。
     #[cfg(feature = "tls")]
     pub fn from_ca_der(
         server_name: &str,
@@ -290,7 +318,7 @@ impl TlsConfig {
         )
     }
 
-    /// 使用默认 [`TlsSecurityPolicy::PostQuantumKem`] 纯后量子密钥交换策略信任给定 DER 证书集合。
+    /// 使用 [`TlsSecurityPolicy::PostQuantumKem`] 纯后量子密钥交换策略信任给定 DER 证书集合。
     #[cfg(feature = "tls")]
     pub fn from_ca_certificates<I, B>(
         server_name: &str,
@@ -316,9 +344,9 @@ impl TlsConfig {
         pem: &[u8],
         options: TlsOptions,
     ) -> Result<Self, Error> {
-        let certs = CertificateDer::pem_slice_iter(pem).map(|cert| {
-            cert.map_err(|err| Error::Io(io::Error::new(io::ErrorKind::InvalidInput, err)))
-        });
+        options.validate()?;
+        let certs = CertificateDer::pem_slice_iter(pem)
+            .map(|cert| cert.map_err(|_| Error::InvalidInput("invalid CA certificate PEM")));
         Self::with_trust_anchors(provider, server_name, certs, options)
     }
 
@@ -357,15 +385,20 @@ impl TlsConfig {
         certificates: impl Iterator<Item = Result<B, Error>>,
         options: TlsOptions,
     ) -> Result<Self, Error> {
-        let server_name = ServerName::try_from(server_name)
+        options.validate()?;
+        let parsed_name = ServerName::try_from(server_name)
             .map_err(|_| Error::InvalidInput("the TLS server name is invalid"))?
             .to_owned();
+        let ip_server_name = match &parsed_name {
+            ServerName::DnsName(_) => None,
+            _ => Some(Arc::<str>::from(server_name)),
+        };
         let mut roots = RootCertStore::empty();
         for cert in certificates {
             let cert = cert?;
             roots
                 .add(CertificateDer::from(cert.as_ref()))
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                .map_err(|_| Error::InvalidInput("invalid CA trust anchor certificate"))?;
         }
         if roots.is_empty() {
             return Err(Error::InvalidInput(
@@ -374,7 +407,7 @@ impl TlsConfig {
         }
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+            .map_err(|_| Error::InvalidInput("crypto provider does not support TLS 1.3"))?
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.resumption = Resumption::disabled();
@@ -382,7 +415,8 @@ impl TlsConfig {
         config.alpn_protocols = vec![POSTGRES_ALPN.to_vec()];
         Ok(Self {
             config: Arc::new(config),
-            server_name,
+            server_name: parsed_name,
+            ip_server_name,
             options,
         })
     }
@@ -395,7 +429,7 @@ impl TlsConfig {
     ) -> Result<Self, Error> {
         let chain = CertificateDer::pem_slice_iter(certificate_chain)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+            .map_err(|_| Error::InvalidInput("invalid TLS client certificate PEM"))?;
         if chain.is_empty() {
             return Err(Error::InvalidInput(
                 "a TLS client certificate chain is required",
@@ -405,16 +439,20 @@ impl TlsConfig {
         let key = keys
             .next()
             .transpose()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+            .map_err(|_| Error::InvalidInput("invalid TLS client private key PEM"))?
             .ok_or_else(|| Error::InvalidInput("a TLS client private key is required"))?;
         let key = DropGuard::new(key, |mut k| k.zeroize());
-        if let Some(extra) = keys.next() {
-            if let Ok(mut extra_key) = extra {
+        match keys.next() {
+            Some(Ok(mut extra_key)) => {
                 extra_key.zeroize();
+                return Err(Error::InvalidInput(
+                    "TLS client identity requires exactly one private key",
+                ));
             }
-            return Err(Error::InvalidInput(
-                "TLS client identity requires exactly one private key",
-            ));
+            Some(Err(_)) => {
+                return Err(Error::InvalidInput("invalid TLS client private key PEM"));
+            }
+            None => {}
         }
         self.install_client_identity(chain, DropGuard::dismiss(key))
     }
@@ -429,6 +467,7 @@ impl TlsConfig {
         I: IntoIterator<Item = B>,
         B: AsRef<[u8]>,
     {
+        let key = PrivateKeyDer::try_from(private_key).map_err(Error::InvalidInput)?;
         let chain: Vec<_> = certificate_chain
             .into_iter()
             .map(|cert| CertificateDer::from(cert.as_ref()).into_owned())
@@ -438,7 +477,6 @@ impl TlsConfig {
                 "a TLS client certificate chain is required",
             ));
         }
-        let key = PrivateKeyDer::try_from(private_key).map_err(Error::InvalidInput)?;
         self.install_client_identity(chain, key.clone_key())
     }
 
@@ -448,20 +486,33 @@ impl TlsConfig {
         key: PrivateKeyDer<'static>,
     ) -> Result<Self, Error> {
         let key = DropGuard::new(key, |mut k| k.zeroize());
-        if chain.is_empty() {
-            return Err(Error::InvalidInput(
-                "a TLS client certificate chain is required",
-            ));
-        }
         let identity = CertifiedKey::from_der(
             chain,
             DropGuard::dismiss(key),
             self.config.crypto_provider(),
         )
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        .map_err(|_| Error::InvalidInput("invalid or unsupported TLS client identity"))?;
         let config = Arc::make_mut(&mut self.config);
         config.client_auth_cert_resolver = Arc::new(SingleCertAndKey::from(identity));
         Ok(self)
+    }
+
+    /// 覆盖建连使用的 [`TlsOptions`]。
+    #[must_use]
+    #[inline]
+    pub const fn with_options(mut self, options: TlsOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// 返回建连配置的目标服务器名称（DNS 主机名或 IP 地址文本）。
+    #[must_use]
+    #[inline]
+    pub fn server_name(&self) -> &str {
+        match &self.server_name {
+            ServerName::DnsName(dns) => dns.as_ref(),
+            _ => self.ip_server_name.as_deref().unwrap_or_default(),
+        }
     }
 
     /// 返回建连配置选项副本。
@@ -566,16 +617,11 @@ const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
 const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const OID_ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 // RFC 5929 §4.1 明确未定义无独立摘要算法的证书（如 ML-DSA、Ed25519、Ed448）的 tls-server-end-point，
-// PostgreSQL 19 的 be_tls_get_certificate_hash 同样返回无摘要（NID_undef），因此返回 None。
-#[cfg(test)]
+// PostgreSQL 19 的 be_tls_get_certificate_hash 同样返回无摘要（NID_undef），因此仅对这 5 种纯签名算法返回 None。
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
-#[cfg(test)]
 const OID_ED448: &[u8] = &[0x2b, 0x65, 0x71];
-#[cfg(test)]
 const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
-#[cfg(test)]
 const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
-#[cfg(test)]
 const OID_ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
 
 fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
@@ -643,9 +689,6 @@ fn parse_algorithm_identifier(input: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
 }
 
 fn parse_rsa_pss_hash_oid(params: &[u8]) -> Option<&[u8]> {
-    if params.is_empty() {
-        return Some(OID_HASH_SHA1);
-    }
     let (mut rest, trailing) = expect_der_tag(params, DER_TAG_SEQUENCE)?;
     if !trailing.is_empty() {
         return None;
@@ -685,7 +728,7 @@ fn digest_for_hash(algorithm: &[u8]) -> Option<CertificateDigest> {
     }
 }
 
-fn digest_for_signature(algorithm: &[u8]) -> Option<CertificateDigest> {
+fn digest_for_signature(algorithm: &[u8]) -> Result<Option<CertificateDigest>, Error> {
     match algorithm {
         OID_PKCS1_MD5_WITH_RSA
         | OID_OIW_MD5_WITH_RSA
@@ -695,17 +738,20 @@ fn digest_for_signature(algorithm: &[u8]) -> Option<CertificateDigest> {
         | OID_ECDSA_WITH_SHA1
         | OID_PKCS1_SHA256_WITH_RSA
         | OID_ECDSA_WITH_SHA256
-        | OID_DSA_WITH_SHA256 => Some(CertificateDigest::Sha256),
+        | OID_DSA_WITH_SHA256 => Ok(Some(CertificateDigest::Sha256)),
         OID_PKCS1_SHA224_WITH_RSA | OID_ECDSA_WITH_SHA224 | OID_DSA_WITH_SHA224 => {
-            Some(CertificateDigest::Sha224)
+            Ok(Some(CertificateDigest::Sha224))
         }
         OID_PKCS1_SHA384_WITH_RSA | OID_ECDSA_WITH_SHA384 | OID_DSA_WITH_SHA384 => {
-            Some(CertificateDigest::Sha384)
+            Ok(Some(CertificateDigest::Sha384))
         }
         OID_PKCS1_SHA512_WITH_RSA | OID_ECDSA_WITH_SHA512 | OID_DSA_WITH_SHA512 => {
-            Some(CertificateDigest::Sha512)
+            Ok(Some(CertificateDigest::Sha512))
         }
-        _ => None,
+        OID_ED25519 | OID_ED448 | OID_ML_DSA_44 | OID_ML_DSA_65 | OID_ML_DSA_87 => Ok(None),
+        _ => Err(Error::Unsupported(
+            "the certificate uses an unknown signature algorithm for channel binding",
+        )),
     }
 }
 
@@ -732,15 +778,17 @@ pub(crate) fn certificate_digest(der: &[u8]) -> Result<Option<CertificateDigest>
             "the channel binding certificate has trailing data",
         ));
     }
-    let digest = if algorithm == OID_PKCS1_RSASSA_PSS {
-        let hash_oid = parse_rsa_pss_hash_oid(params).ok_or_else(|| {
-            Error::Unsupported("the certificate has unsupported RSA-PSS parameters")
-        })?;
-        digest_for_hash(hash_oid)
+    if algorithm == OID_PKCS1_RSASSA_PSS {
+        let hash_oid = parse_rsa_pss_hash_oid(params).ok_or(Error::Unsupported(
+            "the certificate has unsupported RSA-PSS parameters",
+        ))?;
+        let digest = digest_for_hash(hash_oid).ok_or(Error::Unsupported(
+            "the certificate uses an unsupported RSA-PSS hash algorithm",
+        ))?;
+        Ok(Some(digest))
     } else {
         digest_for_signature(algorithm)
-    };
-    Ok(digest)
+    }
 }
 
 #[cfg(test)]
@@ -827,16 +875,63 @@ mod tests {
             cert.extend_from_slice(sig_bits);
             assert_eq!(certificate_digest(&cert).unwrap(), None);
         }
+
+        // 未知签名算法 OID 与不受支持的 RSA-PSS 哈希 OID 必须显式返回 Error::Unsupported，防止静默降级通道绑定。
+        let build_cert_with_alg = |oid: &[u8], params: &[u8]| -> Vec<u8> {
+            let tbs: &[u8] = &[0x30, 0x00];
+            let mut alg = vec![0x06, u8::try_from(oid.len()).unwrap()];
+            alg.extend_from_slice(oid);
+            alg.extend_from_slice(params);
+            let mut alg_seq = vec![0x30, u8::try_from(alg.len()).unwrap()];
+            alg_seq.extend_from_slice(&alg);
+            let sig_bits: &[u8] = &[0x03, 0x02, 0x00, 0xaa];
+            let body_len = tbs.len() + alg_seq.len() + sig_bits.len();
+            let mut cert = vec![0x30, u8::try_from(body_len).unwrap()];
+            cert.extend_from_slice(tbs);
+            cert.extend_from_slice(&alg_seq);
+            cert.extend_from_slice(sig_bits);
+            cert
+        };
+
+        // ECDSA-with-SHA3-256 (2.16.840.1.101.3.4.3.10) 作为未知通道绑定签名 OID。
+        let unknown_sig_cert =
+            build_cert_with_alg(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x0a], &[]);
+        assert!(matches!(
+            certificate_digest(&unknown_sig_cert),
+            Err(Error::Unsupported(_))
+        ));
+
+        // RSASSA-PSS 显式携带 SHA3-256 (2.16.840.1.101.3.4.2.8) 哈希算法参数。
+        let sha3_256_oid: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08];
+        let mut hash_alg_seq = vec![0x30, u8::try_from(2 + sha3_256_oid.len()).unwrap(), 0x06];
+        hash_alg_seq.push(u8::try_from(sha3_256_oid.len()).unwrap());
+        hash_alg_seq.extend_from_slice(sha3_256_oid);
+        let mut ctx0 = vec![0xa0, u8::try_from(hash_alg_seq.len()).unwrap()];
+        ctx0.extend_from_slice(&hash_alg_seq);
+        let mut pss_params = vec![0x30, u8::try_from(ctx0.len()).unwrap()];
+        pss_params.extend_from_slice(&ctx0);
+        let unsupported_pss_cert = build_cert_with_alg(OID_PKCS1_RSASSA_PSS, &pss_params);
+        assert!(matches!(
+            certificate_digest(&unsupported_pss_cert),
+            Err(Error::Unsupported(_))
+        ));
+
+        // RFC 4055 §3.1：缺失 RSASSA-PSS-params SEQUENCE 时拒绝，默认空序列 30 00（SHA-1）按 RFC 5929 升级为 SHA-256。
+        let missing_pss_seq_cert = build_cert_with_alg(OID_PKCS1_RSASSA_PSS, &[]);
+        assert!(matches!(
+            certificate_digest(&missing_pss_seq_cert),
+            Err(Error::Unsupported(_))
+        ));
+        let default_pss_seq_cert = build_cert_with_alg(OID_PKCS1_RSASSA_PSS, &[0x30, 0x00]);
+        assert!(matches!(
+            certificate_digest(&default_pss_seq_cert),
+            Ok(Some(CertificateDigest::Sha256))
+        ));
     }
 
     #[cfg(feature = "tls")]
     #[test]
     fn post_quantum_security_policies_enforce_expected_algorithms() {
-        assert_eq!(
-            TlsSecurityPolicy::default(),
-            TlsSecurityPolicy::PostQuantumKem
-        );
-
         let pq_kem = TlsSecurityPolicy::PostQuantumKem.crypto_provider();
         let pq_kem_groups: Vec<NamedGroup> = pq_kem.kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(
@@ -902,5 +997,41 @@ mod tests {
             )),
             "HybridPostQuantum 严禁包含纯经典椭圆曲线组"
         );
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_options_and_config_validate_in_memory_inputs() {
+        let ca_pem = include_bytes!("../../../tests/fixtures/tls/sha256.pem");
+        let too_small = TlsOptions::direct().with_send_buffer_limit(NonZeroUsize::new(31));
+        assert!(matches!(
+            too_small.validate(),
+            Err(Error::InvalidInput(
+                "TlsOptions::send_buffer_limit must be at least 32 bytes"
+            ))
+        ));
+        assert!(matches!(
+            TlsConfig::from_ca_pem("localhost", ca_pem, too_small),
+            Err(Error::InvalidInput(
+                "TlsOptions::send_buffer_limit must be at least 32 bytes"
+            ))
+        ));
+
+        let min_valid = TlsOptions::direct()
+            .with_send_buffer_limit(NonZeroUsize::new(MIN_TLS_SEND_BUFFER_LIMIT));
+        let dns_cfg = TlsConfig::from_ca_pem("db.example.internal", ca_pem, min_valid).unwrap();
+        assert_eq!(dns_cfg.server_name(), "db.example.internal");
+        let ip_cfg = TlsConfig::from_ca_pem("127.0.0.1", ca_pem, TlsOptions::standard()).unwrap();
+        assert_eq!(ip_cfg.server_name(), "127.0.0.1");
+
+        // 纯内存 PEM/证书输入错误统一返回 Error::InvalidInput。
+        assert!(matches!(
+            TlsConfig::from_ca_pem("localhost", b"not-a-pem-block", TlsOptions::direct()),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            TlsConfig::from_ca_der("localhost", b"bad-der", TlsOptions::direct()),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }

@@ -5,7 +5,7 @@
 //! 运行命令：
 //!
 //! ```sh
-//! cargo test --locked --release --test alloc_contracts -- --ignored --test-threads=1
+//! cargo test --locked --release --all-features --test alloc_contracts -- --ignored --test-threads=1
 //! ```
 #![expect(
     clippy::unwrap_used,
@@ -18,7 +18,7 @@ mod support;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     io::{Read, Write},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use compio_postgres::{
@@ -52,6 +52,17 @@ struct CountingAlloc {
     bytes_deallocated: AtomicUsize,
     bytes_reallocated_pos: AtomicUsize,
     bytes_reallocated_neg: AtomicUsize,
+    fail_next_alloc: AtomicBool,
+}
+
+#[cfg(feature = "service")]
+struct FailAllocResetGuard<'a>(&'a CountingAlloc);
+
+#[cfg(feature = "service")]
+impl Drop for FailAllocResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fail_next_alloc.store(false, Ordering::SeqCst);
+    }
 }
 
 impl CountingAlloc {
@@ -64,7 +75,14 @@ impl CountingAlloc {
             bytes_deallocated: AtomicUsize::new(0),
             bytes_reallocated_pos: AtomicUsize::new(0),
             bytes_reallocated_neg: AtomicUsize::new(0),
+            fail_next_alloc: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(feature = "service")]
+    fn arm_fail_next_alloc(&self) -> FailAllocResetGuard<'_> {
+        self.fail_next_alloc.store(true, Ordering::SeqCst);
+        FailAllocResetGuard(self)
     }
 
     fn snapshot(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
@@ -92,6 +110,11 @@ impl CountingAlloc {
 unsafe impl GlobalAlloc for CountingAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if self.fail_next_alloc.load(Ordering::Relaxed)
+            && self.fail_next_alloc.swap(false, Ordering::SeqCst)
+        {
+            return std::ptr::null_mut();
+        }
         // SAFETY: 由调用方保证 layout 满足 GlobalAlloc::alloc 非零前置条件，原样转发给 System。
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
@@ -104,6 +127,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if self.fail_next_alloc.load(Ordering::Relaxed)
+            && self.fail_next_alloc.swap(false, Ordering::SeqCst)
+        {
+            return std::ptr::null_mut();
+        }
         // SAFETY: 由调用方保证 layout 满足 GlobalAlloc::alloc_zeroed 非零前置条件，原样转发给 System。
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
@@ -125,6 +153,11 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if self.fail_next_alloc.load(Ordering::Relaxed)
+            && self.fail_next_alloc.swap(false, Ordering::SeqCst)
+        {
+            return std::ptr::null_mut();
+        }
         // SAFETY: ptr、layout 与 new_size 由调用方保证满足 GlobalAlloc::realloc 前置条件。
         let out = unsafe { System.realloc(ptr, layout, new_size) };
         if !out.is_null() {
@@ -306,7 +339,7 @@ fn scalar_query_and_owned_batch_reuse_zero_steady_allocations() {
             prep.extend_from_slice(&msg_ready(b'I'));
             sock.write_all(&prep)?;
 
-            // 预构造稳态复用响应字节，稳态循环全程零堆分配！
+            // 预构造稳态复用响应字节，稳态循环全程零堆分配。
             let mut static_reply = Vec::new();
             static_reply.extend_from_slice(&msg_bind_complete());
             static_reply.extend_from_slice(&msg_data_row(&[Some(&42_i32.to_be_bytes())]));
@@ -1122,8 +1155,1315 @@ fn batch_dispatcher_steady_state_zero_allocations() {
             );
         }
 
+        // 对照组 3：验证借用式 BatchDispatcher::submit 同样严格零重分配、零边际堆分配。
+        let _ = disp.submit(1).await.unwrap();
+        let region_submit = Region::new(&GLOBAL);
+        for round in 0..i32::try_from(ROUNDS).unwrap() {
+            assert_eq!(disp.submit(round).await.unwrap(), round + 1);
+        }
+        let stats_submit = region_submit.change();
+        assert_eq!(
+            stats_submit.reallocations, 0,
+            "BatchDispatcher::submit 稳态不得发生重分配，实际 {stats_submit:?}"
+        );
+        if cfg!(any(target_os = "linux", windows)) {
+            assert_eq!(
+                stats_submit.allocations, 0,
+                "Linux io_uring 与 Windows IOCP 下 BatchDispatcher::submit 稳态必须严格零堆分配，实际 {stats_submit:?}"
+            );
+        } else {
+            assert!(
+                stats_submit.allocations <= ROUNDS,
+                "polling 驱动下 BatchDispatcher::submit 每轮至多产生 1 次平台 Events 缓冲分配，实际 {stats_submit:?}"
+            );
+        }
+
         disp.close().unwrap();
         pool.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn prepared_transaction_single_roundtrip_zero_steady_reallocations() {
+    run_local(async {
+        const ROUNDS: usize = 32;
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            // 预备单往返事务：BEGIN + COMMIT + ROLLBACK（prepare_batch 逐成员独立 Sync）。
+            for expected in *b"PDSPDSPDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            let mut prep_tx = Vec::new();
+            for _ in 0..3 {
+                prep_tx.extend_from_slice(&msg_parse_complete());
+                prep_tx.extend_from_slice(&msg_param_desc(&[]));
+                prep_tx.extend_from_slice(&support::msg_no_data());
+                prep_tx.extend_from_slice(&msg_ready(b'I'));
+            }
+            sock.write_all(&prep_tx)?;
+
+            // 预备业务 UPDATE 语句。
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            let mut prep_upd = Vec::new();
+            prep_upd.extend_from_slice(&msg_parse_complete());
+            prep_upd.extend_from_slice(&msg_param_desc(&[Oid::INT4, Oid::INT4]));
+            prep_upd.extend_from_slice(&support::msg_no_data());
+            prep_upd.extend_from_slice(&msg_ready(b'I'));
+            sock.write_all(&prep_upd)?;
+
+            let mut tx_reply = Vec::new();
+            tx_reply.extend_from_slice(&msg_bind_complete());
+            tx_reply.extend_from_slice(&msg_command_complete("BEGIN"));
+            tx_reply.extend_from_slice(&msg_bind_complete());
+            tx_reply.extend_from_slice(&msg_command_complete("UPDATE 1"));
+            tx_reply.extend_from_slice(&msg_bind_complete());
+            tx_reply.extend_from_slice(&msg_command_complete("COMMIT"));
+            tx_reply.extend_from_slice(&msg_ready(b'I'));
+            let mut scratch = [0_u8; 256];
+
+            for _ in 0..(2 + ROUNDS) {
+                for expected in *b"BEBEBES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&tx_reply)?;
+            }
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let tx = conn.prepare_transaction().await.unwrap();
+        let upd = conn
+            .prepare("UPDATE bench_kv SET v = $2 WHERE id = $1")
+            .await
+            .unwrap();
+
+        // 预热。
+        for i in 0..2_i32 {
+            let comp = conn
+                .execute_transaction(&tx, &upd, &[Parameter::from(i), Parameter::from(i + 1)])
+                .await
+                .unwrap();
+            assert_eq!(comp.rows_affected, Some(1));
+        }
+
+        let region = Region::new(&GLOBAL);
+        for i in 0..i32::try_from(ROUNDS).unwrap() {
+            let comp = conn
+                .execute_transaction(&tx, &upd, &[Parameter::from(i), Parameter::from(i + 10)])
+                .await
+                .unwrap();
+            assert_eq!(comp.rows_affected, Some(1));
+        }
+        let stats = region.change();
+        assert_eq!(
+            stats.reallocations, 0,
+            "单往返 execute_transaction 稳态不得发生缓冲重分配，实际 {stats:?}"
+        );
+        assert_eq!(
+            stats.allocations, stats.deallocations,
+            "单往返 execute_transaction 稳态不得残留未释放堆分配，实际 {stats:?}"
+        );
+        assert!(
+            stats.allocations <= ROUNDS * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
+            "单往返 execute_transaction 每笔完整事务仅需单次驱动往返分配上界（<= {}），实际 {stats:?}",
+            ROUNDS * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP
+        );
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn first_pipeline_window_inline_ring_and_two_param_statement_avoid_extra_heap_blocks() {
+    use std::num::NonZeroUsize;
+
+    use compio_postgres::{
+        ExecutionScheduling, PipelineControl, PipelineOptions, PipelineSupply, SendPolicy,
+    };
+
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            let mut prep_warm = Vec::new();
+            prep_warm.extend_from_slice(&msg_parse_complete());
+            prep_warm.extend_from_slice(&msg_param_desc(&[]));
+            prep_warm.extend_from_slice(&support::msg_no_data());
+            prep_warm.extend_from_slice(&msg_ready(b'I'));
+
+            let mut close_warm = Vec::new();
+            close_warm.extend_from_slice(&support::msg_close_complete());
+            close_warm.extend_from_slice(&msg_ready(b'I'));
+
+            let mut prep = Vec::new();
+            prep.extend_from_slice(&msg_parse_complete());
+            prep.extend_from_slice(&msg_param_desc(&[Oid::INT4, Oid::INT8]));
+            prep.extend_from_slice(&support::msg_no_data());
+            prep.extend_from_slice(&msg_ready(b'I'));
+
+            let mut reply = Vec::new();
+            for _ in 0..4 {
+                reply.extend_from_slice(&msg_bind_complete());
+                reply.extend_from_slice(&msg_command_complete("UPDATE 1"));
+                reply.extend_from_slice(&msg_ready(b'I'));
+            }
+            let mut scratch = [0_u8; 256];
+
+            complete_pg19_startup(sock)?;
+
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_warm)?;
+            for expected in *b"CS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&close_warm)?;
+
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep)?;
+
+            for _ in 0..4 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+            }
+            sock.write_all(&reply)?;
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut cfg = peer.config();
+        cfg.tcp = cfg.tcp.with_send_policy(SendPolicy::CoalesceBuffered);
+        let mut conn = Connection::connect_tcp(cfg).await.unwrap();
+
+        let warm = conn.prepare("SELECT 1").await.unwrap();
+        conn.close_statement(&warm).await.unwrap();
+
+        // 1. 验证 2 参数无列语句复用槽位 prepare 零新增常驻堆块（ParamOids::Inline 内联，无 Arc<[Oid]>）。
+        let prep_region = Region::new(&GLOBAL);
+        let stmt = conn
+            .prepare("UPDATE bench_kv SET v = $2 WHERE id = $1")
+            .await
+            .unwrap();
+        let prep_stats = prep_region.change();
+        assert_eq!(stmt.param_oids(), &[Oid::INT4, Oid::INT8]);
+        let clone_region = Region::new(&GLOBAL);
+        let cloned = std::hint::black_box(stmt.clone());
+        assert_eq!(clone_region.change().allocations, 0);
+        drop(cloned);
+        assert_eq!(
+            prep_stats.allocations, prep_stats.deallocations,
+            "2 参数无列 PreparedStatement 复用槽位不得新增任何常驻堆块，实际 {prep_stats:?}"
+        );
+
+        // 2. 新连接首次调用 max_inflight=4 (<= 64) 的 pipeline_window 复用内联 InflightRing::Inline([u16; 64])，
+        // 绝不因首次进入流水线而动态分配 Box<[u16]> 在途环。
+        let pipe_region = Region::new(&GLOBAL);
+        let mut submitted = 0_i32;
+        conn.pipeline_window(
+            PipelineOptions::per_statement(
+                NonZeroUsize::new(4).unwrap(),
+                ExecutionScheduling::Uninterrupted,
+            ),
+            |stage| {
+                if submitted >= 4 {
+                    return Ok(PipelineSupply::Exhausted);
+                }
+                let id = submitted;
+                submitted += 1;
+                stage.push(
+                    &stmt,
+                    &[Parameter::from(id), Parameter::from(i64::from(id))],
+                )
+            },
+            |_, _| Ok(PipelineControl::Continue),
+            |_, _| Ok(PipelineControl::Continue),
+        )
+        .await
+        .unwrap();
+        let pipe_stats = pipe_region.change();
+        assert_eq!(
+            pipe_stats.allocations, pipe_stats.deallocations,
+            "新连接首次 <= 64 深度 pipeline_window 结束后不得残留任何新建在途环堆块，实际 {pipe_stats:?}"
+        );
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn database_error_clone_and_batch_ring_drain_zero_allocations() {
+    let err_frame = support::msg_error(
+        "ERROR",
+        "23505",
+        "duplicate key value violates unique constraint",
+    );
+    let parsed = match parse_frame(&err_frame, 4096).unwrap() {
+        FrameParse::Complete { frame, .. } => frame,
+        FrameParse::Incomplete => panic!("预期完整 ErrorResponse"),
+    };
+    let BackendMessage::ErrorResponse(wire_err) = parse_backend(parsed).unwrap() else {
+        panic!("预期 ErrorResponse");
+    };
+    let construct_region = Region::new(&GLOBAL);
+    let dbe = compio_postgres::DatabaseError::from(wire_err);
+    let construct_stats = construct_region.change();
+    assert_eq!(
+        construct_stats.allocations, 1,
+        "DatabaseError 构造必须合并为单次引用计数堆块分配，实际 {construct_stats:?}"
+    );
+
+    let clone_region = Region::new(&GLOBAL);
+    for _ in 0..200 {
+        let cloned = std::hint::black_box(dbe.clone());
+        assert_eq!(cloned.code(), "23505");
+    }
+    let clone_stats = clone_region.change();
+    assert_eq!(
+        (clone_stats.allocations, clone_stats.reallocations),
+        (0, 0),
+        "DatabaseError::clone 必须严格零堆分配，实际 {clone_stats:?}"
+    );
+    drop(dbe);
+
+    #[cfg(feature = "service")]
+    run_local(async {
+        use std::num::NonZeroUsize;
+
+        use compio_postgres::{
+            Error, PreparedStatement, TcpTransport,
+            service::{
+                BatchRing, BatchRingCompleter, BatchRingLimits, BatchRingOp, SqBatch, SqEntry,
+            },
+        };
+
+        struct EchoBatchOp;
+        impl BatchRingOp<TcpTransport, PreparedStatement> for EchoBatchOp {
+            type Request = i32;
+            type Response = i32;
+            type Error = Error;
+
+            async fn execute_ring_batch(
+                &mut self,
+                connection: &mut Connection<TcpTransport>,
+                stmt: &mut PreparedStatement,
+                batch: &mut SqBatch<'_, Self::Request>,
+                completer: &mut BatchRingCompleter<'_, Self::Response, Self::Error>,
+            ) -> Result<(), Error> {
+                for (i, (_, &r)) in (&*batch).into_iter().enumerate() {
+                    let v: i32 = connection.query_one(stmt, &[Parameter::from(r)]).await?;
+                    assert!(completer.complete(i, Ok(v)));
+                }
+                Ok(())
+            }
+        }
+
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+            let mut scratch = [0_u8; 256];
+            for expected_val in 0_i32..4 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_bind_complete(),
+                        msg_data_row(&[Some(&expected_val.to_be_bytes())]),
+                        msg_command_complete("SELECT 1"),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )?;
+            }
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let mut stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+        let mut ring: BatchRing<i32, i32, Error> = BatchRing::try_new(
+            BatchRingLimits::new(
+                NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::new(8).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut init_batch = (0_u64..4).map(|k| SqEntry {
+            user_data: k,
+            request: i32::try_from(k).unwrap(),
+        });
+        assert_eq!(ring.push_batch(&mut init_batch), 4);
+        assert_eq!(
+            ring.drive_once(&mut conn, &mut stmt, &mut EchoBatchOp)
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(ring.cq_len(), 4);
+
+        let region = Region::new(&GLOBAL);
+        {
+            let mut drain = ring.drain();
+            let first = drain.next().unwrap();
+            assert_eq!((first.user_data, first.result.unwrap()), (0, 0));
+            let last = drain.next_back().unwrap();
+            assert_eq!((last.user_data, last.result.unwrap()), (3, 3));
+            let second = drain.next().unwrap();
+            assert_eq!((second.user_data, second.result.unwrap()), (1, 1));
+            let third = drain.next_back().unwrap();
+            assert_eq!((third.user_data, third.result.unwrap()), (2, 2));
+            assert!(drain.next().is_none());
+            assert!(drain.next_back().is_none());
+        }
+        let mut refill = (10_u64..14).map(|k| SqEntry {
+            user_data: k,
+            request: i32::try_from(k).unwrap(),
+        });
+        assert_eq!(ring.push_batch(&mut refill), 4);
+        let stats = region.change();
+        assert_eq!(
+            (stats.allocations, stats.reallocations),
+            (0, 0),
+            "非空 CqDrain 正向/逆向遍历与 BatchRing::push_batch 必须严格零堆分配，实际 {stats:?}"
+        );
+        assert!(ring.cq_is_empty());
+        assert_eq!(ring.sq_len(), 4);
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn prepared_tx_pipeline_collect_into_and_prepared_copy_buffer_reuse_zero_reallocations() {
+    use compio_postgres::{
+        CopyDataBuffer, CopyInLimits, CopyOutLimits, OwnedBatch, PipelineRequest, QueryCompletion,
+    };
+
+    run_local(async {
+        const ROUNDS: usize = 16;
+        let peer = MockPeer::start(|sock| {
+            let mut prep_tx = Vec::new();
+            for _ in 0..3 {
+                prep_tx.extend_from_slice(&msg_parse_complete());
+                prep_tx.extend_from_slice(&msg_param_desc(&[]));
+                prep_tx.extend_from_slice(&support::msg_no_data());
+                prep_tx.extend_from_slice(&msg_ready(b'I'));
+            }
+            let mut prep_sel = Vec::new();
+            prep_sel.extend_from_slice(&msg_parse_complete());
+            prep_sel.extend_from_slice(&msg_param_desc(&[Oid::INT4]));
+            prep_sel.extend_from_slice(&msg_row_desc(&[("v", Oid::INT4, Format::Binary)]));
+            prep_sel.extend_from_slice(&msg_ready(b'I'));
+
+            let mut prep_copy = Vec::new();
+            for _ in 0..2 {
+                prep_copy.extend_from_slice(&msg_parse_complete());
+                prep_copy.extend_from_slice(&msg_param_desc(&[]));
+                prep_copy.extend_from_slice(&support::msg_no_data());
+                prep_copy.extend_from_slice(&msg_ready(b'I'));
+            }
+
+            let mut tx_reply = Vec::new();
+            tx_reply.extend_from_slice(&msg_bind_complete());
+            tx_reply.extend_from_slice(&msg_command_complete("BEGIN"));
+            for v in [10_i32, 20] {
+                tx_reply.extend_from_slice(&msg_bind_complete());
+                tx_reply.extend_from_slice(&msg_data_row(&[Some(&v.to_be_bytes())]));
+                tx_reply.extend_from_slice(&msg_command_complete("SELECT 1"));
+            }
+            tx_reply.extend_from_slice(&msg_bind_complete());
+            tx_reply.extend_from_slice(&msg_command_complete("COMMIT"));
+            tx_reply.extend_from_slice(&msg_ready(b'I'));
+
+            let copy_in_start =
+                [msg_bind_complete(), support::msg_copy_in_response(0, &[0])].concat();
+            let copy_in_done = [msg_command_complete("COPY 2"), msg_ready(b'I')].concat();
+            let copy_out_reply = [
+                msg_bind_complete(),
+                support::msg_copy_out_response(0, &[0]),
+                support::msg_copy_data(b"row_a\n"),
+                support::msg_copy_data(b"row_b\n"),
+                support::msg_copy_done(),
+                msg_command_complete("COPY 2"),
+                msg_ready(b'I'),
+            ]
+            .concat();
+            let mut scratch = [0_u8; 256];
+
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDSPDSPDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_tx)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_sel)?;
+            for expected in *b"PDSPDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_copy)?;
+
+            for _ in 0..(2 + ROUNDS) {
+                for expected in *b"BEBEBEBES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&tx_reply)?;
+            }
+
+            for _ in 0..(2 + ROUNDS) {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&copy_in_start)?;
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'd');
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'd');
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'c');
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'S');
+                sock.write_all(&copy_in_done)?;
+
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&copy_out_reply)?;
+            }
+
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let tx = conn.prepare_transaction().await.unwrap();
+        let sel = conn.prepare("SELECT $1::int4").await.unwrap();
+        let copy_stmts = conn
+            .prepare_batch(&[
+                compio_postgres::PrepareSpec::new("COPY t FROM STDIN")
+                    .with_result_formats(compio_postgres::ResultFormats::TEXT),
+                compio_postgres::PrepareSpec::new("COPY t TO STDOUT")
+                    .with_result_formats(compio_postgres::ResultFormats::TEXT),
+            ])
+            .await
+            .unwrap();
+        let stmt_in = copy_stmts.first().unwrap();
+        let stmt_out = copy_stmts.get(1).unwrap();
+
+        let p1 = [Parameter::from(1_i32)];
+        let p2 = [Parameter::from(2_i32)];
+        let reqs = [
+            PipelineRequest::new(&sel, &p1),
+            PipelineRequest::new(&sel, &p2),
+        ];
+        let mut pipe_out: Vec<(OwnedBatch, QueryCompletion)> = Vec::with_capacity(2);
+        for _ in 0..2 {
+            conn.pipeline_transaction_collect_into(&tx, &reqs, 512, &mut pipe_out)
+                .await
+                .unwrap();
+        }
+
+        let tx_region = Region::new(&GLOBAL);
+        for _ in 0..ROUNDS {
+            conn.pipeline_transaction_collect_into(&tx, &reqs, 512, &mut pipe_out)
+                .await
+                .unwrap();
+            assert_eq!(pipe_out.len(), 2);
+        }
+        let tx_stats = tx_region.change();
+        assert_eq!(
+            tx_stats.reallocations, 0,
+            "pipeline_transaction_collect_into 复用 OwnedBatch 稳态不得发生重分配，实际 {tx_stats:?}"
+        );
+        assert_eq!(
+            tx_stats.allocations, tx_stats.deallocations,
+            "pipeline_transaction_collect_into 稳态不得残留未释放堆块，实际 {tx_stats:?}"
+        );
+        assert!(
+            tx_stats.allocations <= ROUNDS * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
+            "pipeline_transaction_collect_into 稳态不得每轮重新分配内层 OwnedBatch，实际 {tx_stats:?}"
+        );
+
+        let mut copy_buf = CopyDataBuffer::with_capacity(128, 4096).unwrap();
+        let mut out_bytes = Vec::with_capacity(128);
+        for _ in 0..2 {
+            let mut cin = conn
+                .copy_in_prepared(stmt_in, CopyInLimits::standard())
+                .await
+                .unwrap();
+            copy_buf.clear();
+            copy_buf.extend_from_slice(b"r1\n").unwrap();
+            cin.send_buffer(&mut copy_buf).await.unwrap();
+            cin.send_and_finish(b"r2\n").await.unwrap();
+
+            let cout = conn
+                .copy_out_prepared(stmt_out, CopyOutLimits::standard())
+                .await
+                .unwrap();
+            cout.collect_into(&mut out_bytes).await.unwrap();
+        }
+
+        let copy_region = Region::new(&GLOBAL);
+        for _ in 0..ROUNDS {
+            let mut cin = conn
+                .copy_in_prepared(stmt_in, CopyInLimits::standard())
+                .await
+                .unwrap();
+            copy_buf.clear();
+            copy_buf.extend_from_slice(b"r1\n").unwrap();
+            assert_eq!(cin.send_buffer(&mut copy_buf).await.unwrap(), 3);
+            assert_eq!(cin.send_and_finish(b"r2\n").await.unwrap().rows, 2);
+
+            let cout = conn
+                .copy_out_prepared(stmt_out, CopyOutLimits::standard())
+                .await
+                .unwrap();
+            assert_eq!(cout.collect_into(&mut out_bytes).await.unwrap().rows, 2);
+            assert_eq!(out_bytes, b"row_a\nrow_b\n");
+        }
+        let copy_stats = copy_region.change();
+        assert_eq!(
+            copy_stats.reallocations, 0,
+            "copy_in_prepared(send_buffer + send_and_finish) 与 copy_out_prepared(collect_into) 稳态不得发生缓冲重分配，实际 {copy_stats:?}"
+        );
+        assert_eq!(
+            copy_stats.allocations, copy_stats.deallocations,
+            "预备 COPY 稳态不得残留未释放堆块，实际 {copy_stats:?}"
+        );
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证同步非排空错误分支（`OnError::RecoverExplicitly`）不产生任何 `Box::pin` 堆分配，
+/// 且 `CopyIn` 上传期间混入 `NoticeResponse` 在稳态下同样保持零重分配。
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn explicit_error_halt_zero_box_pin_and_copy_in_notice_zero_reallocations() {
+    use compio_postgres::{
+        CopyInLimits, Error, ExecutionScheduling, OnError, QueryLimits, QueryOptions, ReuseState,
+    };
+
+    run_local(async {
+        const ROUNDS: usize = 16;
+
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            // 预备 SELECT 与 COPY IN 语句 + 预备事务三元组（BEGIN/COMMIT/ROLLBACK）。
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            let no_data_ready = [
+                msg_parse_complete(),
+                msg_param_desc(&[]),
+                support::backend_frame(b'n', b""),
+                msg_ready(b'I'),
+            ]
+            .concat();
+            sock.write_all(&no_data_ready)?;
+
+            for _ in 0..3 {
+                for expected in *b"PDS" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+            }
+            sock.write_all(
+                &[no_data_ready.clone(), no_data_ready.clone(), no_data_ready].concat(),
+            )?;
+
+            // 在测量循环前一次性组装全部固定回包，确保对端模拟线程测量期间 0 堆分配。
+            let query_reply = [
+                msg_bind_complete(),
+                msg_data_row(&[Some(&1_i32.to_be_bytes())]),
+                msg_command_complete("SELECT 1"),
+                msg_ready(b'I'),
+            ]
+            .concat();
+            let tx_err_reply = [
+                msg_bind_complete(),
+                msg_command_complete("BEGIN"),
+                msg_bind_complete(),
+                support::msg_error("ERROR", "23505", "dup"),
+                msg_ready(b'E'),
+            ]
+            .concat();
+            let rollback_reply = [
+                msg_bind_complete(),
+                msg_command_complete("ROLLBACK"),
+                msg_ready(b'I'),
+            ]
+            .concat();
+            let copy_start_reply =
+                [msg_bind_complete(), support::msg_copy_in_response(0, &[0])].concat();
+            let copy_done_with_notice_reply = [
+                support::backend_frame(b'N', b"SNOTICE\0VNOTICE\0C00000\0Mnote\0\0"),
+                msg_command_complete("COPY 1"),
+                msg_ready(b'I'),
+            ]
+            .concat();
+            let mut scratch = [0_u8; 256];
+
+            for _ in 0..(2 + ROUNDS) {
+                // 1) query_for_each_with（OnError::RecoverExplicitly）显式排空恢复路径
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&query_reply)?;
+
+                // 2) execute_transaction_with(RecoverExplicitly) 遭遇 23505，随后 rollback_transaction 恢复
+                for expected in *b"BEBEBES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&tx_err_reply)?;
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&rollback_reply)?;
+
+                // 3) copy_in_prepared 期间混入 NoticeResponse
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&copy_start_reply)?;
+                for expected in *b"dcS" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&copy_done_with_notice_reply)?;
+            }
+
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt_sel = conn.prepare("SELECT 1::int4").await.unwrap();
+        let stmt_copy = conn.prepare("COPY t FROM STDIN").await.unwrap();
+        let ptx = conn.prepare_transaction().await.unwrap();
+        let explicit_opts = QueryOptions::new(
+            QueryLimits::short_queries(),
+            ExecutionScheduling::Uninterrupted,
+            OnError::RecoverExplicitly,
+        );
+
+        let step = async |conn: &mut Connection<_>| {
+            let err = conn
+                .query_for_each_with(&stmt_sel, &[], explicit_opts, |_| {
+                    Err(Error::InvalidInput("visitor halt"))
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput("visitor halt")));
+            assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+            // 同包已缓冲 CommandComplete + ReadyForQuery('I')，recover_to_ready 纯内存排空，零 I/O、零分配。
+            let drain_reg = Region::new(&GLOBAL);
+            conn.recover_to_ready_with(explicit_opts).await.unwrap();
+            assert_eq!(
+                drain_reg.change().allocations,
+                0,
+                "已缓冲 ReadyForQuery 的 recover_to_ready_with 必须严格 0 分配"
+            );
+
+            let tx_err = conn
+                .execute_transaction_with(&ptx, &stmt_sel, &[], explicit_opts)
+                .await
+                .unwrap_err();
+            assert_eq!(tx_err.sqlstate(), Some("23505"));
+            assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+            conn.rollback_transaction(&ptx).await.unwrap();
+            assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+            let cin = conn
+                .copy_in_prepared(&stmt_copy, CopyInLimits::standard())
+                .await
+                .unwrap();
+            assert_eq!(cin.send_and_finish(b"1\n").await.unwrap().rows, 1);
+        };
+
+        for _ in 0..2 {
+            step(&mut conn).await;
+        }
+
+        let region = Region::new(&GLOBAL);
+        for _ in 0..ROUNDS {
+            step(&mut conn).await;
+        }
+        let stats = region.change();
+        assert_eq!(
+            stats.reallocations, 0,
+            "RecoverExplicitly 同步错误路径与带 Notice 的 CopyIn 稳态不得发生重分配，实际 {stats:?}"
+        );
+        assert_eq!(
+            stats.allocations, stats.deallocations,
+            "稳态不得残留未释放堆块，实际 {stats:?}"
+        );
+        // 每轮包含 5 次网络往返（Compio 驱动分配）与 1 次服务端 ErrorResponse 构造的 DatabaseError(Arc)，严禁出现任何额外 Box::pin 堆分配。
+        assert!(
+            stats.allocations <= ROUNDS * (5 * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP + 1),
+            "同步非排空错误分支不得产生额外 Box::pin 堆分配，实际 {stats:?}"
+        );
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[cfg(feature = "service")]
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn batch_ring_drain_completions_retains_cq_entries_on_oom() {
+    use std::num::NonZeroUsize;
+
+    use compio_postgres::{
+        Error, PreparedStatement, TcpTransport,
+        service::{BatchRing, BatchRingCompleter, BatchRingLimits, BatchRingOp, CqEntry, SqBatch},
+    };
+
+    struct TwoItemOp;
+    impl BatchRingOp<TcpTransport, PreparedStatement> for TwoItemOp {
+        type Request = i32;
+        type Response = i32;
+        type Error = Error;
+
+        async fn execute_ring_batch(
+            &mut self,
+            connection: &mut Connection<TcpTransport>,
+            stmt: &mut PreparedStatement,
+            batch: &mut SqBatch<'_, Self::Request>,
+            completer: &mut BatchRingCompleter<'_, Self::Response, Self::Error>,
+        ) -> Result<(), Error> {
+            for (i, (_, &r)) in (&*batch).into_iter().enumerate() {
+                let v: i32 = connection.query_one(stmt, &[Parameter::from(r)]).await?;
+                assert!(completer.complete(i, Ok(v)));
+            }
+            Ok(())
+        }
+    }
+
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            let mut scratch = [0_u8; 256];
+            for expected_val in [7_i32, 8] {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_bind_complete(),
+                        msg_data_row(&[Some(&expected_val.to_be_bytes())]),
+                        msg_command_complete("SELECT 1"),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )?;
+            }
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let mut stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+        let mut ring: BatchRing<i32, i32, Error> = BatchRing::try_new(
+            BatchRingLimits::new(
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        ring.try_push(1, 7).unwrap();
+        ring.try_push(2, 8).unwrap();
+        assert_eq!(
+            ring.drive_once(&mut conn, &mut stmt, &mut TwoItemOp)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(ring.cq_len(), 2);
+
+        let mut out: Vec<CqEntry<i32, Error>> = Vec::new();
+        let reset_guard = GLOBAL.arm_fail_next_alloc();
+        let oom_res = ring.drain_completions(&mut out);
+        drop(reset_guard);
+
+        assert!(matches!(oom_res, Err(Error::Allocation(_))));
+        assert_eq!(ring.cq_len(), 2, "预留失败后 CQ 条目须完整保留");
+        assert!(out.is_empty());
+
+        assert_eq!(ring.drain_completions(&mut out).unwrap(), 2);
+        assert_eq!(out.len(), 2);
+        let first = out.first().unwrap();
+        let second = out.get(1).unwrap();
+        assert_eq!(first.user_data, 1);
+        assert_eq!(*first.result.as_ref().unwrap(), 7);
+        assert_eq!(second.user_data, 2);
+        assert_eq!(*second.result.as_ref().unwrap(), 8);
+        assert!(ring.cq_is_empty());
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证 `Executor::pipeline_collect_into` 与 `Connection::query_transaction_collect_into` 原地复用输出缓冲时的稳态零堆分配契约。
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn executor_pipeline_collect_into_and_query_tx_collect_into_steady_state_zero_allocations() {
+    use std::num::NonZeroUsize;
+
+    use compio_postgres::{
+        ExecutionScheduling, PipelineItemOutcome, PipelineOptions, PipelineRequest,
+        PreparedStatement,
+    };
+
+    async fn collect_via_executor(
+        db: &mut impl Executor,
+        stmt: &PreparedStatement,
+        p1: &[Parameter<'_>],
+        p2: &[Parameter<'_>],
+        opts: PipelineOptions,
+        out: &mut Vec<PipelineItemOutcome>,
+    ) {
+        let reqs = [
+            PipelineRequest::new(stmt, p1),
+            PipelineRequest::new(stmt, p2),
+        ];
+        db.pipeline_collect_into(&reqs, opts, 512, out)
+            .await
+            .unwrap();
+    }
+
+    run_local(async {
+        const ROUNDS: usize = 16;
+        let peer = MockPeer::start(|sock| {
+            let mut prep_tx = Vec::new();
+            for _ in 0..3 {
+                prep_tx.extend_from_slice(&msg_parse_complete());
+                prep_tx.extend_from_slice(&msg_param_desc(&[]));
+                prep_tx.extend_from_slice(&support::msg_no_data());
+                prep_tx.extend_from_slice(&msg_ready(b'I'));
+            }
+            let prep_sel = [
+                msg_parse_complete(),
+                msg_param_desc(&[Oid::INT4]),
+                msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                msg_ready(b'I'),
+            ]
+            .concat();
+
+            let mut pipe_reply = Vec::new();
+            for v in [10_i32, 20] {
+                pipe_reply.extend_from_slice(&msg_bind_complete());
+                pipe_reply.extend_from_slice(&msg_data_row(&[Some(&v.to_be_bytes())]));
+                pipe_reply.extend_from_slice(&msg_command_complete("SELECT 1"));
+                pipe_reply.extend_from_slice(&msg_ready(b'I'));
+            }
+            let qtx_reply = [
+                msg_bind_complete(),
+                msg_command_complete("BEGIN"),
+                msg_bind_complete(),
+                msg_data_row(&[Some(&77_i32.to_be_bytes())]),
+                msg_command_complete("SELECT 1"),
+                msg_bind_complete(),
+                msg_command_complete("COMMIT"),
+                msg_ready(b'I'),
+            ]
+            .concat();
+            let mut scratch = [0_u8; 256];
+
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDSPDSPDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_tx)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_sel)?;
+
+            for _ in 0..(2 + ROUNDS) {
+                for expected in *b"BESBES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&pipe_reply)?;
+            }
+
+            for _ in 0..(2 + ROUNDS) {
+                for expected in *b"BEBEBES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&qtx_reply)?;
+            }
+
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let tx = conn.prepare_transaction().await.unwrap();
+        let sel = conn.prepare("SELECT $1::int4").await.unwrap();
+        let p1 = [Parameter::from(10_i32)];
+        let p2 = [Parameter::from(20_i32)];
+        let pipe_opts = PipelineOptions::per_statement(
+            NonZeroUsize::new(4).unwrap(),
+            ExecutionScheduling::Uninterrupted,
+        );
+
+        let mut pipe_out: Vec<PipelineItemOutcome> = Vec::with_capacity(2);
+        for _ in 0..2 {
+            collect_via_executor(&mut conn, &sel, &p1, &p2, pipe_opts, &mut pipe_out).await;
+        }
+
+        let pipe_region = Region::new(&GLOBAL);
+        for _ in 0..ROUNDS {
+            collect_via_executor(&mut conn, &sel, &p1, &p2, pipe_opts, &mut pipe_out).await;
+            assert_eq!(pipe_out.len(), 2);
+            match (pipe_out.first(), pipe_out.get(1)) {
+                (
+                    Some(PipelineItemOutcome::Success { rows: r0, .. }),
+                    Some(PipelineItemOutcome::Success { rows: r1, .. }),
+                ) => {
+                    assert_eq!(r0.rows().next().unwrap().get::<i32>(0).unwrap(), 10);
+                    assert_eq!(r1.rows().next().unwrap().get::<i32>(0).unwrap(), 20);
+                }
+                other => panic!("预期两条 Success 结果，实际 {other:?}"),
+            }
+        }
+        let pipe_stats = pipe_region.change();
+        assert_eq!(
+            pipe_stats.reallocations, 0,
+            "Executor::pipeline_collect_into 复用 OwnedBatch 稳态不得发生重分配，实际 {pipe_stats:?}"
+        );
+        assert_eq!(
+            pipe_stats.allocations, pipe_stats.deallocations,
+            "Executor::pipeline_collect_into 稳态不得残留未释放堆块，实际 {pipe_stats:?}"
+        );
+        assert!(
+            pipe_stats.allocations <= ROUNDS * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
+            "Executor::pipeline_collect_into 客户端自身必须稳态零堆分配，实际 {pipe_stats:?}"
+        );
+
+        let mut qtx_batch = OwnedBatch::new(512, AllocationPolicy::Grow);
+        for _ in 0..2 {
+            conn.query_transaction_collect_into(&tx, &sel, &p1, &mut qtx_batch)
+                .await
+                .unwrap();
+        }
+
+        let qtx_region = Region::new(&GLOBAL);
+        for _ in 0..ROUNDS {
+            let done = conn
+                .query_transaction_collect_into(&tx, &sel, &p1, &mut qtx_batch)
+                .await
+                .unwrap();
+            assert_eq!(done.rows_returned, 1);
+            assert_eq!(qtx_batch.rows().next().unwrap().get::<i32>(0).unwrap(), 77);
+        }
+        let qtx_stats = qtx_region.change();
+        assert_eq!(
+            qtx_stats.reallocations, 0,
+            "query_transaction_collect_into 复用 OwnedBatch 稳态不得发生重分配，实际 {qtx_stats:?}"
+        );
+        assert_eq!(
+            qtx_stats.allocations, qtx_stats.deallocations,
+            "query_transaction_collect_into 稳态不得残留未释放堆块，实际 {qtx_stats:?}"
+        );
+        assert!(
+            qtx_stats.allocations <= ROUNDS * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
+            "query_transaction_collect_into 客户端自身必须稳态零堆分配，实际 {qtx_stats:?}"
+        );
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证 25 字节内联 `EncodedValue` SBO（`Numeric`/`Range`/`BitString`）与流式 `&Json<T>` / `&Jsonb<T>` 直写 `Bind` 严格零堆分配。
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn encoded_value_sbo_and_streaming_json_bind_zero_allocations() {
+    use std::ops::Bound;
+
+    #[cfg(feature = "serde_json")]
+    use compio_postgres::types::{Json, Jsonb};
+    use compio_postgres::{
+        ResultFormats,
+        protocol::encode_bind,
+        types::{BitString, RangeLayout, RangeValue, encode_numeric_str, encode_range},
+    };
+
+    let mut wire = Vec::with_capacity(1024);
+    let bits = BitString::new(24, &[0xAB, 0xCD, 0xEF]).unwrap();
+    let res_fmts = ResultFormats::All(Format::Binary);
+    #[cfg(feature = "serde_json")]
+    let sample = (
+        9_876_543_210_i64,
+        "order.created",
+        ["vip", "fast", "sbo"],
+        true,
+    );
+
+    // 预热输出缓冲。
+    wire.clear();
+    let num0 = encode_numeric_str("1234567890123456.78901234", 64).unwrap();
+    let rng0 = encode_range(
+        RangeLayout::INT8RANGE,
+        &RangeValue::Bounded {
+            lower: Bound::Included(Parameter::from(1_i64)),
+            upper: Bound::Excluded(Parameter::from(1000_i64)),
+        },
+        64,
+    )
+    .unwrap();
+    let bit0 = bits.to_encoded(Oid::VARBIT, 64).unwrap();
+    encode_bind(
+        &mut wire,
+        "",
+        "s0",
+        &[num0.parameter(), rng0.parameter(), bit0.parameter()],
+        &res_fmts,
+        1024,
+    )
+    .unwrap();
+
+    let region = Region::new(&GLOBAL);
+    for i in 0..100_i64 {
+        wire.clear();
+        let num = encode_numeric_str("1234567890123456.78901234", 64).unwrap();
+        let rng = encode_range(
+            RangeLayout::INT8RANGE,
+            &RangeValue::Bounded {
+                lower: Bound::Included(Parameter::from(i)),
+                upper: Bound::Excluded(Parameter::from(i + 1000)),
+            },
+            64,
+        )
+        .unwrap();
+        let bit = bits.to_encoded(Oid::VARBIT, 64).unwrap();
+        #[cfg(feature = "serde_json")]
+        let j1 = Json(&sample);
+        #[cfg(feature = "serde_json")]
+        let j2 = Jsonb(&sample);
+        #[cfg(feature = "serde_json")]
+        let params = [
+            num.parameter(),
+            rng.parameter(),
+            bit.parameter(),
+            Parameter::from(&j1),
+            Parameter::from(&j2),
+            Parameter::from("tier2-text-param"),
+            Parameter::null(Oid::TEXT),
+        ];
+        #[cfg(not(feature = "serde_json"))]
+        let params = [
+            num.parameter(),
+            rng.parameter(),
+            bit.parameter(),
+            Parameter::from("tier2-text-param"),
+            Parameter::null(Oid::TEXT),
+        ];
+        encode_bind(&mut wire, "", "s0", &params, &res_fmts, 1024).unwrap();
+        assert!(wire.len() > 40);
+    }
+    let stats = region.change();
+    assert_eq!(
+        (stats.allocations, stats.reallocations),
+        (0, 0),
+        "25B SBO EncodedValue 与流式 Json/Jsonb 参数直写 Bind 必须严格零堆分配，实际 {stats:?}"
+    );
+}
+
+/// 验证二级预烘焙 `Bind` 模板（变长/NULL/流式 JSON/5 参数）与多语句单往返事务融合路径稳态零客户端堆分配。
+#[cfg(feature = "serde_json")]
+#[test]
+#[ignore = "独占进程级分配器统计，须使用 -- --ignored --test-threads=1 运行"]
+fn tier2_baked_bind_and_multi_stmt_tx_pipeline_steady_state_zero_allocations() {
+    use compio_postgres::{
+        OwnedBatch, PipelineRequest, QueryCompletion,
+        types::{Jsonb, encode_numeric_str},
+    };
+
+    run_local(async {
+        const ROUNDS: usize = 16;
+        let peer = MockPeer::start(|sock| {
+            let mut prep_tx = Vec::new();
+            for _ in 0..3 {
+                prep_tx.extend_from_slice(&msg_parse_complete());
+                prep_tx.extend_from_slice(&msg_param_desc(&[]));
+                prep_tx.extend_from_slice(&support::msg_no_data());
+                prep_tx.extend_from_slice(&msg_ready(b'I'));
+            }
+            let prep_5p = [
+                msg_parse_complete(),
+                msg_param_desc(&[Oid::INT8, Oid::TEXT, Oid::JSONB, Oid::TEXT, Oid::NUMERIC]),
+                support::msg_no_data(),
+                msg_ready(b'I'),
+            ]
+            .concat();
+
+            let multi_tx_reply = [
+                msg_bind_complete(),
+                msg_command_complete("BEGIN"),
+                msg_bind_complete(),
+                msg_command_complete("UPDATE 1"),
+                msg_bind_complete(),
+                msg_command_complete("UPDATE 1"),
+                msg_bind_complete(),
+                msg_command_complete("COMMIT"),
+                msg_ready(b'I'),
+            ]
+            .concat();
+
+            let mut scratch = [0_u8; 256];
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDSPDSPDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_tx)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+            }
+            sock.write_all(&prep_5p)?;
+
+            for _ in 0..(2 + ROUNDS) {
+                for expected in *b"BEBEBEBES" {
+                    assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, expected);
+                }
+                sock.write_all(&multi_tx_reply)?;
+            }
+
+            assert_eq!(read_frontend_zero_alloc(sock, &mut scratch)?, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let tx = conn.prepare_transaction().await.unwrap();
+        let upd = conn
+            .prepare("UPDATE t SET b = $2, meta = $3, note = $4, amt = $5 WHERE id = $1")
+            .await
+            .unwrap();
+        let mut out: Vec<(OwnedBatch, QueryCompletion)> = Vec::with_capacity(2);
+
+        for warm in 0..2_i32 {
+            let meta = Jsonb(("bench", warm));
+            let amt = encode_numeric_str("99.95", 64).unwrap();
+            let p1 = [
+                Parameter::from(1_i64),
+                Parameter::from("debit"),
+                Parameter::from(&meta),
+                Parameter::null(Oid::TEXT),
+                amt.parameter(),
+            ];
+            let p2 = [
+                Parameter::from(2_i64),
+                Parameter::from("credit"),
+                Parameter::from(&meta),
+                Parameter::null(Oid::TEXT),
+                amt.parameter(),
+            ];
+            let reqs = [
+                PipelineRequest::new(&upd, &p1),
+                PipelineRequest::new(&upd, &p2),
+            ];
+            conn.pipeline_transaction_collect_into(&tx, &reqs, 512, &mut out)
+                .await
+                .unwrap();
+        }
+
+        let region = Region::new(&GLOBAL);
+        for r in 0..i32::try_from(ROUNDS).unwrap() {
+            let meta = Jsonb(("bench", r));
+            let amt = encode_numeric_str("99.95", 64).unwrap();
+            let p1 = [
+                Parameter::from(1_i64),
+                Parameter::from("debit"),
+                Parameter::from(&meta),
+                Parameter::null(Oid::TEXT),
+                amt.parameter(),
+            ];
+            let p2 = [
+                Parameter::from(2_i64),
+                Parameter::from("credit"),
+                Parameter::from(&meta),
+                Parameter::null(Oid::TEXT),
+                amt.parameter(),
+            ];
+            let reqs = [
+                PipelineRequest::new(&upd, &p1),
+                PipelineRequest::new(&upd, &p2),
+            ];
+            conn.pipeline_transaction_collect_into(&tx, &reqs, 512, &mut out)
+                .await
+                .unwrap();
+            assert_eq!(out.len(), 2);
+            assert_eq!(out.first().unwrap().1.rows_affected, Some(1));
+            assert_eq!(out.get(1).unwrap().1.rows_affected, Some(1));
+        }
+        let stats = region.change();
+        assert_eq!(
+            stats.reallocations, 0,
+            "二级预烘焙 Bind + 多语句单往返事务融合路径稳态不得重分配，实际 {stats:?}"
+        );
+        assert_eq!(
+            stats.allocations, stats.deallocations,
+            "二级预烘焙 Bind + 多语句单往返事务融合路径不得残留堆块，实际 {stats:?}"
+        );
+        assert!(
+            stats.allocations <= ROUNDS * COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP,
+            "二级预烘焙 Bind + 多语句单往返事务融合路径客户端自身必须零堆分配，实际 {stats:?}"
+        );
+
+        conn.close().await.unwrap();
         peer.join();
     });
 }

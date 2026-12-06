@@ -21,6 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path bench-compare/Cargo.toml --all -- --check
 
   lint-and-docs:
     name: Clippy 与文档（${{ matrix.os }}）
@@ -36,18 +37,32 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
-      - run: cargo clippy --locked --all-targets --no-default-features --features tls-custom -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features --features service -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features tls-custom -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features --features diagnostics -- -D warnings
+      - if: matrix.os == 'ubuntu-latest'
+        run: rustup target add i686-unknown-linux-gnu
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked --target i686-unknown-linux-gnu --all-targets --no-default-features --features tls-custom,service,postgres-types,uuid,jiff,serde_json,diagnostics -- -D warnings
+      - if: matrix.os == 'windows-latest'
+        run: rustup target add i686-pc-windows-msvc
+      - if: matrix.os == 'windows-latest'
+        run: cargo clippy --locked --target i686-pc-windows-msvc --all-targets --no-default-features --features tls-custom,service,postgres-types,uuid,jiff,serde_json,diagnostics -- -D warnings
       - run: cargo rustdoc --locked --lib -- -D warnings
       - run: cargo rustdoc --locked --all-features --lib -- -D warnings
       - run: cargo rustdoc --locked --no-default-features --lib -- -D warnings
       - run: cargo rustdoc --locked --no-default-features --features service --lib -- -D warnings
       - run: cargo rustdoc --locked --no-default-features --features tls-custom --lib -- -D warnings
       - run: cargo rustdoc --locked --no-default-features --features diagnostics --lib -- -D warnings
+      - run: cargo clippy --manifest-path bench-compare/Cargo.toml --workspace --locked --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path bench-compare/Cargo.toml --workspace --locked --all-targets --features alloc-stats -- -D warnings
+      - run: cargo clippy --manifest-path bench-compare/Cargo.toml -p compare-zero-compio --locked --all-targets --features tls -- -D warnings
+      - run: cargo doc --manifest-path bench-compare/Cargo.toml --workspace --locked --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   feature-matrix:
-    name: 全特性组合 Clippy（${{ matrix.shard }}）
+    name: 全特性组合 Clippy 与文档（${{ matrix.shard }}）
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -57,7 +72,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -B scripts/check-features.py --shards 4 --shard "${{ matrix.shard }}"
+      - run: python3 -B scripts/check-features.py --with-rustdoc --shards 4 --shard "${{ matrix.shard }}"
         env:
           CARGO_INCREMENTAL: "0"
 
@@ -81,11 +96,17 @@ jobs:
       - run: cargo test --locked --no-default-features --features service
       - run: cargo test --locked --no-default-features --features tls-custom
       - run: cargo test --locked --no-default-features --features diagnostics
-      - run: cargo test --locked --release --test alloc_contracts -- --ignored --test-threads=1
+      - run: cargo test --locked --release --all-features --test alloc_contracts -- --ignored --test-threads=1
       - run: cargo bench --locked --bench workload -- --self-check
       - run: cargo bench --locked --bench workload -- --help
       - run: cargo run --locked --example basic -- --help
       - run: cargo run --locked --example service -- --help
+      - if: runner.os != 'Linux'
+        run: cargo test --manifest-path bench-compare/Cargo.toml --workspace --locked
+      - if: runner.os == 'Windows'
+        run: python -B -m unittest discover -s bench-compare
+      - if: runner.os == 'macOS'
+        run: python3 -B -m unittest discover -s bench-compare
       - if: runner.os == 'Windows'
         name: 本地无缓冲 TLS 握手与分片检查
         shell: bash
@@ -117,19 +138,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        client: [compio, compio-sync, tokio, diesel, seaorm, sqlx]
+        client: [common, compio, compio-sync, compio-bridge, zero-compio, tokio, diesel, seaorm, sqlx]
     env:
-      BENCH_MANIFEST: bench-compare/${{ matrix.client }}-client/Cargo.toml
+      BENCH_MANIFEST: bench-compare/${{ matrix.client == 'common' && 'common' || format('{0}-client', matrix.client) }}/Cargo.toml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - if: matrix.client == 'diesel'
         run: sudo bash bench-compare/install-postgres.sh client
-      - run: cargo fmt --manifest-path "$BENCH_MANIFEST" -- --check
       - run: cargo clippy --manifest-path "$BENCH_MANIFEST" --locked --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path "$BENCH_MANIFEST" --locked --all-targets --features alloc-stats -- -D warnings
+      - if: matrix.client == 'zero-compio'
+        run: cargo clippy --manifest-path "$BENCH_MANIFEST" --locked --all-targets --features tls -- -D warnings
+      - if: matrix.client == 'diesel'
+        run: cargo clippy --manifest-path "$BENCH_MANIFEST" --locked --all-targets --features libpq-copy -- -D warnings
       - run: cargo clippy --manifest-path "$BENCH_MANIFEST" --locked --all-targets --all-features -- -D warnings
       - run: cargo test --manifest-path "$BENCH_MANIFEST" --locked
+      - run: cargo test --manifest-path "$BENCH_MANIFEST" --locked --features alloc-stats
+      - if: matrix.client == 'zero-compio'
+        run: cargo test --manifest-path "$BENCH_MANIFEST" --locked --features tls
+      - if: matrix.client == 'diesel'
+        run: cargo test --manifest-path "$BENCH_MANIFEST" --locked --features libpq-copy
       - run: cargo test --manifest-path "$BENCH_MANIFEST" --locked --all-features
 
   benchmark-matrix:

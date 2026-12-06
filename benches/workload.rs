@@ -10,22 +10,74 @@
 //! cargo bench --locked --bench workload -- tcp scalar
 //! ```
 
+#![forbid(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::missing_asserts_for_indexing,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_in_result,
+    clippy::dbg_macro,
+    clippy::exit,
+    clippy::mem_forget,
+    clippy::empty_drop,
+    clippy::infinite_loop,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block
+)]
+
 #[path = "../examples/support/mod.rs"]
 mod support;
 
 use std::{
+    cell::{Cell, RefCell},
     env,
     io::{self, Write},
     num::NonZeroUsize,
+    process::ExitCode,
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use compio_postgres::UnixOptions;
 use compio_postgres::{
-    Connection, CopyOutLimits, Error, ExecutionScheduling, Executor, PipelineControl,
-    PipelineMemberEvent, PipelineOptions, PipelineSupply, PreparedStatement, TcpOptions,
-    WireLimits, WireTransport, types::Parameter,
+    Connection, CopyInLimits, CopyOutLimits, Error, ExecutionScheduling, Executor, PipelineControl,
+    PipelineMemberEvent, PipelineOptions, PipelineSupply, PreparedStatement, SyncMode, TcpConfig,
+    TcpOptions, WireLimits, WireTransport, types::Parameter,
 };
-use support::{AppResult, TransportKind};
+use support::{AppResult, ENV_VARS_HELP, TransportKind, build_runtime, report_error};
+
+fn load_tcp_config(wire: WireLimits, tcp: TcpOptions) -> AppResult<TcpConfig> {
+    let mut cfg = support::load_tcp_config(tcp)?;
+    cfg.options.wire_limits = wire;
+    Ok(cfg)
+}
+
+#[cfg(feature = "tls")]
+fn load_tls_config(
+    wire: WireLimits,
+    tcp: TcpOptions,
+) -> AppResult<compio_postgres::TlsConnectConfig> {
+    let mut cfg = support::load_tls_config(tcp)?;
+    cfg.options.wire_limits = wire;
+    Ok(cfg)
+}
+
+#[cfg(unix)]
+fn load_unix_config(wire: WireLimits, unix: UnixOptions) -> AppResult<compio_postgres::UnixConfig> {
+    let mut cfg = support::load_unix_config(unix)?;
+    cfg.options.wire_limits = wire;
+    Ok(cfg)
+}
 
 /// 基准输出 CSV 固定表头。
 const CSV_HEADER: &str = "workload,transport,operations,ops_per_sec,latency_unit,latency_samples,p50_us,p99_us,p999_us,max_us";
@@ -33,8 +85,10 @@ const CSV_HEADER: &str = "workload,transport,operations,ops_per_sec,latency_unit
 /// 预热轮次，确保连接收发缓冲、服务端计划缓存与 CPU 频率进入稳态后再计时。
 const WARMUP_OPS: usize = 200;
 const SCALAR_OPS: usize = 4_000;
+const TX_PIPELINE_OPS: usize = 2_000;
 const PIPELINE_ROUNDS: usize = 500;
 const PIPELINE_BATCH: usize = 32;
+const COPY_IN_ROUNDS: usize = 128;
 const COPY_OUT_ROUNDS: usize = 128;
 const SCALAR_SAMPLE_STRIDE: u64 = 4;
 // 与 PIPELINE_BATCH(32) 及合并批大小 coalesce_target(8) 互质，避免同相锁定仅采样每批第 0 槽。
@@ -50,28 +104,28 @@ struct LatencySummary {
     max: Option<u64>,
 }
 
-/// 零非采样时钟开销的固定步长延迟采样器。
+/// 零非采样时钟与零非采样借用开销的固定步长延迟采样器。
 ///
-/// 仅在命中的采样步长上读取 `Instant::now()`，避免未采样请求产生多余的 `clock_gettime` 系统调用。
+/// 步长计数器置于独立的 `Cell<u64>` 中，未命中的请求既不调用 `Instant::now()` 也不触发 `RefCell::borrow_mut()`。
 struct LatencySampler {
     stride: u64,
-    counter: u64,
-    samples_us: Vec<u64>,
+    counter: Cell<u64>,
+    samples_us: RefCell<Vec<u64>>,
 }
 
 impl LatencySampler {
     fn new(stride: u64, reserve: usize) -> Self {
         Self {
             stride: stride.max(1),
-            counter: 0,
-            samples_us: Vec::with_capacity(reserve),
+            counter: Cell::new(0),
+            samples_us: RefCell::new(Vec::with_capacity(reserve)),
         }
     }
 
     #[inline]
-    fn maybe_start(&mut self) -> Option<Instant> {
-        let idx = self.counter;
-        self.counter = self.counter.saturating_add(1);
+    fn maybe_start(&self) -> Option<Instant> {
+        let idx = self.counter.get();
+        self.counter.set(idx.saturating_add(1));
         if idx.is_multiple_of(self.stride) {
             Some(Instant::now())
         } else {
@@ -80,15 +134,20 @@ impl LatencySampler {
     }
 
     #[inline]
-    fn finish(&mut self, started: Option<Instant>) {
+    fn finish(&self, started: Option<Instant>) {
         if let Some(t0) = started {
             let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-            self.samples_us.push(us);
+            self.samples_us.borrow_mut().push(us);
         }
     }
 
-    fn summary(&mut self) -> LatencySummary {
-        if self.samples_us.is_empty() {
+    fn sample_count(&self) -> usize {
+        self.samples_us.borrow().len()
+    }
+
+    fn summary(&self) -> LatencySummary {
+        let mut samples = self.samples_us.borrow_mut();
+        if samples.is_empty() {
             return LatencySummary {
                 samples: 0,
                 p50: None,
@@ -97,8 +156,8 @@ impl LatencySampler {
                 max: None,
             };
         }
-        self.samples_us.sort_unstable();
-        let len = self.samples_us.len();
+        samples.sort_unstable();
+        let len = samples.len();
         let at = |pct_num: usize, pct_den: usize| -> Option<u64> {
             let tail = pct_den.saturating_sub(pct_num);
             if len.saturating_mul(tail) < pct_den {
@@ -106,14 +165,14 @@ impl LatencySampler {
             }
             let rank = len.saturating_mul(pct_num).div_ceil(pct_den);
             let idx = rank.saturating_sub(1).min(len.saturating_sub(1));
-            self.samples_us.get(idx).copied()
+            samples.get(idx).copied()
         };
         LatencySummary {
             samples: len,
             p50: at(50, 100),
             p99: at(99, 100),
             p999: at(999, 1000),
-            max: self.samples_us.last().copied(),
+            max: samples.last().copied(),
         }
     }
 }
@@ -121,7 +180,10 @@ impl LatencySampler {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Scalar,
+    TxPipeline,
     Pipeline,
+    PipelineGroup,
+    CopyIn,
     CopyOut,
     #[cfg(feature = "service")]
     Pool,
@@ -131,11 +193,20 @@ enum Mode {
     BatchRing,
 }
 
+enum ModeParseError {
+    Usage(String),
+    #[cfg(not(feature = "service"))]
+    Feature(&'static str),
+}
+
 impl Mode {
-    fn parse(arg: Option<&str>) -> AppResult<Self> {
+    fn parse(arg: Option<&str>) -> Result<Self, ModeParseError> {
         match arg {
             None | Some("scalar") => Ok(Self::Scalar),
+            Some("tx_pipeline") => Ok(Self::TxPipeline),
             Some("pipeline") => Ok(Self::Pipeline),
+            Some("pipeline_group") => Ok(Self::PipelineGroup),
+            Some("copy_in") => Ok(Self::CopyIn),
             Some("copy_out") => Ok(Self::CopyOut),
             #[cfg(feature = "service")]
             Some("pool") => Ok(Self::Pool),
@@ -144,13 +215,12 @@ impl Mode {
             #[cfg(feature = "service")]
             Some("batch_ring") => Ok(Self::BatchRing),
             #[cfg(not(feature = "service"))]
-            Some("pool" | "dispatcher" | "batch_ring") => {
-                Err("运行服务层基准模式需要启用 service 特性".into())
-            }
-            Some(other) => Err(format!(
-                "未知基准模式 {other:?}，可选值为 scalar、pipeline、copy_out、pool、dispatcher、batch_ring"
-            )
-            .into()),
+            Some("pool" | "dispatcher" | "batch_ring") => Err(ModeParseError::Feature(
+                "运行服务层基准模式需要启用 service 特性（--features service）",
+            )),
+            Some(other) => Err(ModeParseError::Usage(format!(
+                "未知基准模式 {other:?}，可选值为 scalar、tx_pipeline、pipeline、pipeline_group、copy_in、copy_out、pool、dispatcher、batch_ring"
+            ))),
         }
     }
 }
@@ -173,7 +243,8 @@ fn format_csv_row(
     )]
     let ops_per_sec = (operations as f64) / secs;
     let unit = match workload {
-        "copy_out" => "copy",
+        "copy_in" | "copy_out" => "copy",
+        "tx_pipeline" => "transaction",
         _ => "request",
     };
     format!(
@@ -186,37 +257,54 @@ fn format_csv_row(
     )
 }
 
-/// 离线校验 CSV 表头、列数与延迟采样器可分辨分位契约（供 CI 执行，不连接数据库）。
+/// 离线校验 CSV 表头、列数、基准模式解析与延迟采样器可分辨分位契约（供 CI 执行，不连接数据库）。
 fn run_self_check() -> AppResult {
     let expected_cols = CSV_HEADER.split(',').count();
     if expected_cols != 10 {
         return Err(format!("CSV 表头列数异常：{expected_cols}").into());
     }
-    let mut sampler = LatencySampler::new(SAMPLE_STRIDE, 64);
+    if !matches!(Mode::parse(None), Ok(Mode::Scalar))
+        || !matches!(Mode::parse(Some("scalar")), Ok(Mode::Scalar))
+        || !matches!(Mode::parse(Some("tx_pipeline")), Ok(Mode::TxPipeline))
+        || !matches!(Mode::parse(Some("pipeline")), Ok(Mode::Pipeline))
+        || !matches!(Mode::parse(Some("pipeline_group")), Ok(Mode::PipelineGroup))
+        || !matches!(Mode::parse(Some("copy_in")), Ok(Mode::CopyIn))
+        || !matches!(Mode::parse(Some("copy_out")), Ok(Mode::CopyOut))
+    {
+        return Err("核心基准模式解析校验失败".into());
+    }
+    let sampler = LatencySampler::new(SAMPLE_STRIDE, 64);
     for _ in 0..64 {
         let token = sampler.maybe_start();
         sampler.finish(token);
     }
-    if sampler.samples_us.len() != 4 {
-        return Err(format!(
-            "固定步长采样数不匹配，期望 4 实际 {}",
-            sampler.samples_us.len()
-        )
-        .into());
+    let sample_len = sampler.sample_count();
+    if sample_len != 4 {
+        return Err(format!("固定步长采样数不匹配，期望 4 实际 {sample_len}").into());
     }
     let summary = sampler.summary();
     if summary.p50.is_none() || summary.p99.is_some() || summary.p999.is_some() {
         return Err(format!("小样本分位可分辨门控异常：{summary:?}").into());
     }
-    let row = format_csv_row(
-        "scalar",
-        "tcp",
-        SCALAR_OPS,
-        Duration::from_millis(100),
-        summary,
-    );
-    if row.split(',').count() != expected_cols {
-        return Err(format!("CSV 数据行列宽与表头不一致：{row}").into());
+    for (workload, expected_unit) in [
+        ("scalar", "request"),
+        ("tx_pipeline", "transaction"),
+        ("pipeline", "request"),
+        ("pipeline_group", "request"),
+        ("copy_in", "copy"),
+        ("copy_out", "copy"),
+    ] {
+        let row = format_csv_row(
+            workload,
+            "tcp",
+            SCALAR_OPS,
+            Duration::from_millis(100),
+            summary,
+        );
+        let cols: Vec<&str> = row.split(',').collect();
+        if cols.len() != expected_cols || cols.get(4).copied() != Some(expected_unit) {
+            return Err(format!("CSV 数据行列宽或延迟单位异常：{row}").into());
+        }
     }
     writeln!(io::stderr().lock(), "CSV 格式与固定步长采样自检通过")?;
     Ok(())
@@ -236,7 +324,7 @@ async fn bench_scalar<T: WireTransport>(
     }
 
     let reserve = SCALAR_OPS / usize::try_from(SCALAR_SAMPLE_STRIDE).unwrap_or(1) + 1;
-    let mut sampler = LatencySampler::new(SCALAR_SAMPLE_STRIDE, reserve);
+    let sampler = LatencySampler::new(SCALAR_SAMPLE_STRIDE, reserve);
     let started = Instant::now();
     for i in 0..SCALAR_OPS {
         let v = i32::try_from(i).unwrap_or(0);
@@ -266,6 +354,56 @@ async fn bench_scalar<T: WireTransport>(
     Ok(())
 }
 
+async fn bench_tx_pipeline<T: WireTransport>(
+    conn: &mut Connection<T>,
+    transport_name: &str,
+) -> AppResult {
+    let tx = conn.prepare_transaction().await?;
+    let stmt = conn.prepare("SELECT $1::int4").await?;
+    for i in 0..WARMUP_OPS {
+        let v = i32::try_from(i).unwrap_or(0);
+        let got: i32 = conn
+            .query_transaction_one(&tx, &stmt, &[Parameter::from(v)])
+            .await?;
+        if got != v {
+            return Err("单往返事务预热返回值校验失败".into());
+        }
+    }
+
+    let reserve = TX_PIPELINE_OPS / usize::try_from(SCALAR_SAMPLE_STRIDE).unwrap_or(1) + 1;
+    let sampler = LatencySampler::new(SCALAR_SAMPLE_STRIDE, reserve);
+    let started = Instant::now();
+    for i in 0..TX_PIPELINE_OPS {
+        let v = i32::try_from(i).unwrap_or(0);
+        let t0 = sampler.maybe_start();
+        let got: i32 = conn
+            .query_transaction_one(&tx, &stmt, &[Parameter::from(v)])
+            .await?;
+        if got != v {
+            return Err("单往返事务返回值校验失败".into());
+        }
+        sampler.finish(t0);
+    }
+    let elapsed = started.elapsed();
+    conn.close_statement(&stmt).await?;
+    conn.close_transaction(&tx).await?;
+
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{CSV_HEADER}")?;
+    writeln!(
+        stdout,
+        "{}",
+        format_csv_row(
+            "tx_pipeline",
+            transport_name,
+            TX_PIPELINE_OPS,
+            elapsed,
+            sampler.summary()
+        )
+    )?;
+    Ok(())
+}
+
 fn scalar_result(event: PipelineMemberEvent, value: Option<i32>) -> Result<i32, Error> {
     match event {
         PipelineMemberEvent::Completed(done) if done.rows_returned == 1 => {
@@ -283,13 +421,13 @@ async fn run_sliding_pipeline<T: WireTransport>(
     stmt: &PreparedStatement,
     opts: PipelineOptions,
     total_ops: usize,
-    sampler: Option<&std::cell::RefCell<LatencySampler>>,
-    starts: &[std::cell::Cell<Option<Instant>>],
+    sampler: Option<&LatencySampler>,
+    starts: &[Cell<Option<Instant>>],
 ) -> AppResult {
     let slot_mask = starts.len().saturating_sub(1);
     let mut next = 0_usize;
     let mut completed = 0_usize;
-    let row_value = std::cell::Cell::new(None);
+    let row_value = Cell::new(None);
     conn.pipeline_window(
         opts,
         |stage| {
@@ -301,7 +439,7 @@ async fn run_sliding_pipeline<T: WireTransport>(
             if let Some(s) = sampler
                 && let Some(slot) = starts.get(next & slot_mask)
             {
-                slot.set(s.borrow_mut().maybe_start());
+                slot.set(s.maybe_start());
             }
             next += 1;
             stage.push(stmt, &[Parameter::from(value)])
@@ -319,7 +457,7 @@ async fn run_sliding_pipeline<T: WireTransport>(
                 && let Some(slot) = starts.get(index & slot_mask)
                 && let Some(t0) = slot.take()
             {
-                s.borrow_mut().finish(Some(t0));
+                s.finish(Some(t0));
             }
             completed += 1;
             Ok(PipelineControl::Continue)
@@ -332,24 +470,31 @@ async fn run_sliding_pipeline<T: WireTransport>(
     Ok(())
 }
 
-async fn bench_pipeline<T: WireTransport>(
+async fn bench_pipeline_mode<T: WireTransport>(
     conn: &mut Connection<T>,
     transport_name: &str,
+    workload_name: &str,
+    sync_mode: SyncMode,
 ) -> AppResult {
     let stmt = conn.prepare("SELECT $1::int4").await?;
-    let opts = PipelineOptions::per_statement(
-        NonZeroUsize::new(PIPELINE_BATCH).ok_or("无效批大小")?,
-        ExecutionScheduling::Uninterrupted,
-    );
-    // 持续滑动窗口预热，避免停等批间 RTT 气泡。
+    let depth = NonZeroUsize::new(PIPELINE_BATCH).ok_or("无效批大小")?;
+    let opts = match sync_mode {
+        SyncMode::PerStatement => {
+            PipelineOptions::per_statement(depth, ExecutionScheduling::Uninterrupted)
+        }
+        SyncMode::Group => PipelineOptions::group(depth, ExecutionScheduling::Uninterrupted),
+        SyncMode::GroupStream => {
+            PipelineOptions::group_stream(depth, ExecutionScheduling::Uninterrupted)
+        }
+    };
+    // 持续滑动窗口或连续组流预热，避免停等批间 RTT 气泡。
     run_sliding_pipeline(conn, &stmt, opts, 16 * PIPELINE_BATCH, None, &[]).await?;
 
     let total_ops = PIPELINE_ROUNDS.saturating_mul(PIPELINE_BATCH);
     let reserve = total_ops / usize::try_from(SAMPLE_STRIDE).unwrap_or(1) + 1;
-    let sampler = std::cell::RefCell::new(LatencySampler::new(SAMPLE_STRIDE, reserve));
+    let sampler = LatencySampler::new(SAMPLE_STRIDE, reserve);
     let slot_cap = PIPELINE_BATCH.next_power_of_two();
-    let starts: Vec<std::cell::Cell<Option<Instant>>> =
-        (0..slot_cap).map(|_| std::cell::Cell::new(None)).collect();
+    let starts: Vec<Cell<Option<Instant>>> = (0..slot_cap).map(|_| Cell::new(None)).collect();
     let started = Instant::now();
     run_sliding_pipeline(conn, &stmt, opts, total_ops, Some(&sampler), &starts).await?;
     let elapsed = started.elapsed();
@@ -361,11 +506,79 @@ async fn bench_pipeline<T: WireTransport>(
         stdout,
         "{}",
         format_csv_row(
-            "pipeline",
+            workload_name,
             transport_name,
             total_ops,
             elapsed,
-            sampler.borrow_mut().summary()
+            sampler.summary()
+        )
+    )?;
+    Ok(())
+}
+
+async fn bench_copy_in<T: WireTransport>(
+    conn: &mut Connection<T>,
+    transport_name: &str,
+) -> AppResult {
+    conn.simple_execute("CREATE TEMP TABLE cpg_bench_in (payload text)")
+        .await?;
+    let stmt = conn
+        .prepare_with(
+            "COPY cpg_bench_in FROM STDIN",
+            &[],
+            compio_postgres::PreparedStatementStorage::Named,
+            compio_postgres::ResultFormats::TEXT,
+        )
+        .await?;
+    let trunc_stmt = conn
+        .prepare_with(
+            "TRUNCATE cpg_bench_in",
+            &[],
+            compio_postgres::PreparedStatementStorage::Named,
+            compio_postgres::ResultFormats::BINARY,
+        )
+        .await?;
+    let mut batch = Vec::with_capacity(64 * 1025);
+    for _ in 0..64 {
+        batch.extend_from_slice(&[b'x'; 1024]);
+        batch.push(b'\n');
+    }
+    let limits = CopyInLimits::standard();
+    for _ in 0..4 {
+        let copy = conn.copy_in_prepared(&stmt, limits).await?;
+        let completed = copy.send_and_finish(&batch).await?;
+        if completed.rows != 64 || completed.bytes != batch.len() {
+            return Err("COPY IN 确认行数或字节数与负载定义不符".into());
+        }
+    }
+    conn.execute(&trunc_stmt, &[]).await?;
+
+    let sampler = LatencySampler::new(1, COPY_IN_ROUNDS);
+    let started = Instant::now();
+    for _ in 0..COPY_IN_ROUNDS {
+        let t0 = sampler.maybe_start();
+        let copy = conn.copy_in_prepared(&stmt, limits).await?;
+        let completed = copy.send_and_finish(&batch).await?;
+        if completed.rows != 64 || completed.bytes != batch.len() {
+            return Err("COPY IN 确认行数或字节数与负载定义不符".into());
+        }
+        sampler.finish(t0);
+    }
+    let elapsed = started.elapsed();
+    conn.execute(&trunc_stmt, &[]).await?;
+    conn.close_statements(&[trunc_stmt, stmt]).await?;
+
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{CSV_HEADER}")?;
+    writeln!(
+        stdout,
+        "{}",
+        format_csv_row(
+            "copy_in",
+            transport_name,
+            COPY_IN_ROUNDS,
+            elapsed,
+            sampler.summary(),
         )
     )?;
     Ok(())
@@ -376,20 +589,28 @@ async fn bench_copy_out<T: WireTransport>(
     transport_name: &str,
 ) -> AppResult {
     let sql = "COPY (SELECT repeat('x', 4096) FROM generate_series(1, 64)) TO STDOUT";
+    let stmt = conn
+        .prepare_with(
+            sql,
+            &[],
+            compio_postgres::PreparedStatementStorage::Named,
+            compio_postgres::ResultFormats::TEXT,
+        )
+        .await?;
     let limits = CopyOutLimits::standard();
     for _ in 0..4 {
-        let copy = conn.copy_out(sql, limits).await?;
+        let copy = conn.copy_out_prepared(&stmt, limits).await?;
         let completed = copy.for_each_chunk(|_chunk| Ok(())).await?;
         if completed.rows != 64 || completed.bytes != 64 * (4096 + 1) {
             return Err("COPY 返回的行数或字节数与负载定义不符".into());
         }
     }
 
-    let mut sampler = LatencySampler::new(1, COPY_OUT_ROUNDS);
+    let sampler = LatencySampler::new(1, COPY_OUT_ROUNDS);
     let started = Instant::now();
     for _ in 0..COPY_OUT_ROUNDS {
         let t0 = sampler.maybe_start();
-        let copy = conn.copy_out(sql, limits).await?;
+        let copy = conn.copy_out_prepared(&stmt, limits).await?;
         let completed = copy.for_each_chunk(|_chunk| Ok(())).await?;
         if completed.rows != 64 || completed.bytes != 64 * (4096 + 1) {
             return Err("COPY 返回的行数或字节数与负载定义不符".into());
@@ -397,6 +618,7 @@ async fn bench_copy_out<T: WireTransport>(
         sampler.finish(t0);
     }
     let elapsed = started.elapsed();
+    conn.close_statement(&stmt).await?;
 
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{CSV_HEADER}")?;
@@ -416,10 +638,7 @@ async fn bench_copy_out<T: WireTransport>(
 
 #[cfg(feature = "service")]
 mod service_benches {
-    use std::{
-        cell::{Cell, RefCell},
-        rc::Rc,
-    };
+    use std::rc::Rc;
 
     use super::*;
     use compio_postgres::{
@@ -449,12 +668,7 @@ mod service_benches {
             deliverer: &BatchDeliverer<Self::Request, Self::Response, Self::Error>,
         ) -> SessionHygiene {
             let depth = deliverer.max_batch_size();
-            let quantum_units = depth.get().saturating_mul(2).clamp(4, 256);
-            let scheduling = NonZeroUsize::new(quantum_units).map_or(
-                ExecutionScheduling::Uninterrupted,
-                ExecutionScheduling::cooperative,
-            );
-            let opts = PipelineOptions::per_statement(depth, scheduling);
+            let opts = PipelineOptions::per_statement(depth, connection.options().scheduling);
             let last_val = Cell::new(None::<i32>);
             let res = connection
                 .pipeline_window(
@@ -518,9 +732,12 @@ mod service_benches {
         let csv_row = match mode {
             Mode::Pool => {
                 let reserve = SCALAR_OPS / usize::try_from(SCALAR_SAMPLE_STRIDE).unwrap_or(1) + 1;
-                let mut sampler = LatencySampler::new(SCALAR_SAMPLE_STRIDE, reserve);
+                let sampler = LatencySampler::new(SCALAR_SAMPLE_STRIDE, reserve);
                 for i in 0..WARMUP_OPS {
-                    let mut lease = pool.acquire().await?;
+                    let mut lease = match pool.try_acquire()? {
+                        Some(l) => l,
+                        None => pool.acquire().await?,
+                    };
                     let (conn, stmt) = lease.connection_and_state();
                     let expected = i32::try_from(i)?;
                     if conn
@@ -535,7 +752,10 @@ mod service_benches {
                 let started = Instant::now();
                 for i in 0..SCALAR_OPS {
                     let t0 = sampler.maybe_start();
-                    let mut lease = pool.acquire().await?;
+                    let mut lease = match pool.try_acquire()? {
+                        Some(l) => l,
+                        None => pool.acquire().await?,
+                    };
                     let (conn, stmt) = lease.connection_and_state();
                     let expected = i32::try_from(i)?;
                     if conn
@@ -575,7 +795,7 @@ mod service_benches {
                     warm_handles.push(compio::runtime::spawn(async move {
                         for iter in 0..4_usize {
                             let val = i32::try_from(task_id.wrapping_add(iter)).unwrap_or(0);
-                            if d.try_submit(val)?.await? != val {
+                            if d.submit(val).await? != val {
                                 return Err("派发响应与请求不符".into());
                             }
                         }
@@ -588,7 +808,7 @@ mod service_benches {
 
                 let total_ops = rounds_per_task.saturating_mul(concurrency);
                 let reserve = total_ops / usize::try_from(SAMPLE_STRIDE).unwrap_or(1) + 1;
-                let sampler = Rc::new(RefCell::new(LatencySampler::new(SAMPLE_STRIDE, reserve)));
+                let sampler = Rc::new(LatencySampler::new(SAMPLE_STRIDE, reserve));
                 // 等待全部协程就位后再开启计时，避免 spawn 与 join 调度开销混入稳态吞吐窗口。
                 let ready_count = Rc::new(Cell::new(0_usize));
                 let go = Rc::new(Cell::new(false));
@@ -627,13 +847,13 @@ mod service_benches {
                         })
                         .await;
                         for iter in 0..rounds_per_task {
-                            let t0 = s.borrow_mut().maybe_start();
+                            let t0 = s.maybe_start();
                             let val = i32::try_from(task_id.wrapping_add(iter)).unwrap_or(0);
-                            if d.try_submit(val)?.await? != val {
+                            if d.submit(val).await? != val {
                                 return Err("派发响应与请求不符".into());
                             }
                             if t0.is_some() {
-                                s.borrow_mut().finish(t0);
+                                s.finish(t0);
                             }
                         }
                         let left = rem_c.get().saturating_sub(1);
@@ -667,7 +887,7 @@ mod service_benches {
                     |end| end.saturating_duration_since(started),
                 );
                 disp.close()?;
-                let summary = sampler.borrow_mut().summary();
+                let summary = sampler.summary();
                 Some(format_csv_row(
                     "dispatcher",
                     transport_name,
@@ -677,7 +897,10 @@ mod service_benches {
                 ))
             }
             Mode::BatchRing => {
-                let mut lease = pool.acquire().await?;
+                let mut lease = match pool.try_acquire()? {
+                    Some(l) => l,
+                    None => pool.acquire().await?,
+                };
                 let (conn, stmt) = lease.connection_and_state();
                 let depth = NonZeroUsize::new(PIPELINE_BATCH).ok_or("无效批上限")?;
                 let ring_cap =
@@ -736,7 +959,7 @@ mod service_benches {
 
                 let total_ops = PIPELINE_ROUNDS.saturating_mul(PIPELINE_BATCH);
                 let reserve = total_ops / usize::try_from(SAMPLE_STRIDE).unwrap_or(1) + 1;
-                let mut sampler = LatencySampler::new(SAMPLE_STRIDE, reserve);
+                let sampler = LatencySampler::new(SAMPLE_STRIDE, reserve);
                 let slot_cap = ring_cap.get().next_power_of_two();
                 let slot_mask = slot_cap - 1;
                 let mut starts: Vec<Option<Instant>> = vec![None; slot_cap];
@@ -775,7 +998,9 @@ mod service_benches {
                                 sampler.finish(slot.take());
                             }
                             if admitted < total_ops {
-                                // 确认 SQ 仍有容量后再推进采样步长，避免异常背压偏移采样节奏。
+                                // 在入环前采样起点（与预填充阶段及 run_sliding_pipeline 口径一致），背压未入环时回退步长计数。
+                                let prev_counter = sampler.counter.get();
+                                let t0 = sampler.maybe_start();
                                 if submitter
                                     .try_push(
                                         u64::try_from(admitted).unwrap_or(0),
@@ -783,11 +1008,12 @@ mod service_benches {
                                     )
                                     .is_ok()
                                 {
-                                    let t0 = sampler.maybe_start();
                                     if let Some(slot) = starts.get_mut(admitted & slot_mask) {
                                         *slot = t0;
                                     }
                                     admitted = admitted.saturating_add(1);
+                                } else {
+                                    sampler.counter.set(prev_counter);
                                 }
                             }
                             PipelineControl::Continue
@@ -827,7 +1053,26 @@ async fn run_single_connection<T: WireTransport>(
 ) -> AppResult {
     match mode {
         Mode::Scalar => bench_scalar(&mut conn, transport_name).await?,
-        Mode::Pipeline => bench_pipeline(&mut conn, transport_name).await?,
+        Mode::TxPipeline => bench_tx_pipeline(&mut conn, transport_name).await?,
+        Mode::Pipeline => {
+            bench_pipeline_mode(
+                &mut conn,
+                transport_name,
+                "pipeline",
+                SyncMode::PerStatement,
+            )
+            .await?;
+        }
+        Mode::PipelineGroup => {
+            bench_pipeline_mode(
+                &mut conn,
+                transport_name,
+                "pipeline_group",
+                SyncMode::GroupStream,
+            )
+            .await?;
+        }
+        Mode::CopyIn => bench_copy_in(&mut conn, transport_name).await?,
         Mode::CopyOut => bench_copy_out(&mut conn, transport_name).await?,
         #[cfg(feature = "service")]
         Mode::Pool | Mode::Dispatcher | Mode::BatchRing => {}
@@ -836,40 +1081,21 @@ async fn run_single_connection<T: WireTransport>(
     Ok(())
 }
 
-/// 在单线程 worker-per-core 基准进程中优先启用 Linux 6.1+ `io_uring` 低锁竞争配置，旧内核自动回退默认配置。
-fn build_bench_runtime() -> io::Result<compio::runtime::Runtime> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut proactor = compio::driver::ProactorBuilder::new();
-        proactor
-            .single_issuer(true)
-            .coop_taskrun(true)
-            .taskrun_flag(true)
-            .defer_taskrun(true);
-        if let Ok(rt) = compio::runtime::RuntimeBuilder::new()
-            .with_proactor(proactor)
-            .build()
-        {
-            return Ok(rt);
-        }
-    }
-    compio::runtime::Runtime::new()
-}
-
-fn main() -> AppResult {
+fn main() -> ExitCode {
     // Cargo 会向自定义基准程序传递 libtest 的 --bench 标记。
     let raw_args: Vec<String> = env::args().skip(1).filter(|arg| arg != "--bench").collect();
     if raw_args.len() == 1 && matches!(raw_args.first().map(String::as_str), Some("-h" | "--help"))
     {
-        writeln!(
+        if let Err(err) = writeln!(
             io::stdout().lock(),
             "用法：cargo bench --locked --bench workload -- [-h | --help | --self-check | [<传输模式> [<工作负载>]]]\n\
-             传输模式：tcp（默认）| tls | unix | tcp_readiness | tls_readiness | unix_readiness\n\
-             工作负载：scalar（默认）| pipeline | copy_out | pool | dispatcher | batch_ring（后三项需启用 service 特性）\n\
-             环境变量：CPG_USER、CPG_DATABASE、CPG_PASSWORD；\
-             TCP/TLS 模式额外读取 CPG_HOST、CPG_PORT（TLS 另需 CPG_TLS_CA_PEM、CPG_TLS_SERVER_NAME），Unix 模式读取 CPG_UNIX_PATH"
-        )?;
-        return Ok(());
+             传输模式：tcp（默认）| tls（须启用 tls 特性）| unix（仅 Unix 平台）\n\
+             工作负载：scalar（默认）| tx_pipeline | pipeline | pipeline_group | copy_in | copy_out | pool | dispatcher | batch_ring（后三项需启用 service 特性）\n\
+             {ENV_VARS_HELP}"
+        ) {
+            return report_error(&err, 1);
+        }
+        return ExitCode::SUCCESS;
     }
     if raw_args.len() > 2
         || raw_args
@@ -877,156 +1103,133 @@ fn main() -> AppResult {
             .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
         || (raw_args.iter().any(|arg| arg == "--self-check") && raw_args.len() > 1)
     {
-        return Err("请单独使用 -h / --help / --self-check，或指定传输模式和一个工作负载。".into());
+        return report_error(
+            &"请单独使用 -h / --help / --self-check，或指定传输模式和一个工作负载",
+            2,
+        );
     }
     let transport = raw_args.first().map(String::as_str);
     let workload = raw_args.get(1).map(String::as_str);
     if transport == Some("--self-check") {
-        return run_self_check();
+        return match run_self_check() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => report_error(&*err, 1),
+        };
     }
 
-    let kind = TransportKind::parse(transport)?;
-    let mode = Mode::parse(workload)?;
-    let runtime = build_bench_runtime()?;
-
-    runtime.block_on(async move {
-        #[cfg(feature = "service")]
-        let is_service = matches!(mode, Mode::Pool | Mode::Dispatcher | Mode::BatchRing);
-        #[cfg(feature = "service")]
-        let high_throughput = matches!(mode, Mode::Pipeline | Mode::Dispatcher | Mode::BatchRing);
+    let kind = match TransportKind::parse(transport) {
+        Ok(kind) => kind,
+        Err(msg) => return report_error(&msg, 2),
+    };
+    let mode = match Mode::parse(workload) {
+        Ok(mode) => mode,
+        Err(ModeParseError::Usage(msg)) => return report_error(&msg, 2),
         #[cfg(not(feature = "service"))]
-        let high_throughput = matches!(mode, Mode::Pipeline);
-        #[cfg(feature = "service")]
-        let single_task = mode != Mode::Dispatcher;
-        #[cfg(not(feature = "service"))]
-        let single_task = true;
-        let tcp_opts = if high_throughput {
-            TcpOptions::high_throughput()
-        } else {
-            TcpOptions::low_latency()
-        };
-        #[cfg(unix)]
-        let unix_send_policy = if high_throughput {
-            compio_postgres::SendPolicy::CoalesceBuffered
-        } else {
-            compio_postgres::SendPolicy::BeforeBufferedRead
-        };
+        Err(ModeParseError::Feature(msg)) => return report_error(&msg, 1),
+    };
 
-        match kind {
-            TransportKind::Tcp => {
-                let mut cfg = support::load_tcp_config(WireLimits::standard(), tcp_opts)?;
-                if single_task {
-                    cfg.options.scheduling = ExecutionScheduling::Uninterrupted;
-                }
-                #[cfg(feature = "service")]
-                if is_service {
-                    return service_benches::run_service_mode_on(mode, "tcp", || {
-                        Connection::connect_tcp(cfg.clone())
-                    })
-                    .await;
-                }
-                run_single_connection(Connection::connect_tcp(cfg).await?, mode, "tcp").await
-            }
-            #[cfg(feature = "tls")]
-            TransportKind::Tls => {
-                let mut cfg = support::load_tls_config(WireLimits::standard(), tcp_opts)?;
-                if single_task {
-                    cfg.options.scheduling = ExecutionScheduling::Uninterrupted;
-                }
-                #[cfg(feature = "service")]
-                if is_service {
-                    return service_benches::run_service_mode_on(mode, "tls", || {
-                        Connection::connect_tls(cfg.clone())
-                    })
-                    .await;
-                }
-                run_single_connection(Connection::connect_tls(cfg).await?, mode, "tls").await
-            }
-            #[cfg(not(feature = "tls"))]
-            TransportKind::Tls => Err("请启用 tls 特性后运行 tls 模式".into()),
+    let result: AppResult = (|| {
+        let runtime = build_runtime()?;
+        runtime.block_on(async move {
+            #[cfg(feature = "service")]
+            let is_service = matches!(mode, Mode::Pool | Mode::Dispatcher | Mode::BatchRing);
+            // 单连接网络套接字（Pipeline / PipelineGroup / BatchRing，C=1）采用 TcpOptions::low_latency()（BeforeBufferedRead），
+            // 避免跨网收包分段边界造成半批合并气泡；多连接共享 worker 的 Dispatcher（C=4）采用 TcpOptions::high_throughput()（CoalesceBuffered）；
+            // 同机 AF_UNIX IPC 往返极短，所有高深度流水线模式（Pipeline / PipelineGroup / Dispatcher / BatchRing）统一采用 UnixOptions::high_throughput()（CoalesceBuffered）。
+            #[cfg(feature = "service")]
+            let tcp_high_throughput = mode == Mode::Dispatcher;
+            #[cfg(not(feature = "service"))]
+            let tcp_high_throughput = false;
+            #[cfg(all(unix, feature = "service"))]
+            let unix_coalesce = matches!(
+                mode,
+                Mode::Pipeline | Mode::PipelineGroup | Mode::Dispatcher | Mode::BatchRing
+            );
+            #[cfg(all(unix, not(feature = "service")))]
+            let unix_coalesce = matches!(mode, Mode::Pipeline | Mode::PipelineGroup);
+            #[cfg(feature = "service")]
+            let scheduling = if mode == Mode::Dispatcher {
+                const DISPATCHER_QUANTUM: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+                ExecutionScheduling::cooperative(DISPATCHER_QUANTUM)
+            } else {
+                ExecutionScheduling::Uninterrupted
+            };
+            #[cfg(not(feature = "service"))]
+            let scheduling = ExecutionScheduling::Uninterrupted;
+            let tcp_opts = if tcp_high_throughput {
+                TcpOptions::high_throughput()
+            } else {
+                TcpOptions::low_latency()
+            };
             #[cfg(unix)]
-            TransportKind::Unix => {
-                let mut cfg = support::load_unix_config(WireLimits::standard(), unix_send_policy)?;
-                if single_task {
-                    cfg.options.scheduling = ExecutionScheduling::Uninterrupted;
+            let unix_opts = if unix_coalesce {
+                UnixOptions::high_throughput()
+            } else {
+                UnixOptions::low_latency()
+            };
+
+            let mut wire = WireLimits::standard();
+            match mode {
+                Mode::CopyIn => {
+                    wire.receive_capacity = 128 * 1024;
+                    wire.max_request_len = 256 * 1024;
                 }
-                #[cfg(feature = "service")]
-                if is_service {
-                    return service_benches::run_service_mode_on(mode, "unix", || {
-                        Connection::connect_unix(cfg.clone())
-                    })
-                    .await;
+                Mode::CopyOut => {
+                    wire.receive_capacity = 256 * 1024;
+                    wire.max_request_len = 256 * 1024;
                 }
-                run_single_connection(Connection::connect_unix(cfg).await?, mode, "unix").await
+                _ => {}
             }
-            #[cfg(unix)]
-            TransportKind::UnixReadiness => {
-                let mut cfg = support::load_unix_config(WireLimits::standard(), unix_send_policy)?;
-                if single_task {
-                    cfg.options.scheduling = ExecutionScheduling::Uninterrupted;
+            match kind {
+                TransportKind::Tcp => {
+                    let mut cfg = load_tcp_config(wire, tcp_opts)?;
+                    cfg.options.scheduling = scheduling;
+                    #[cfg(feature = "service")]
+                    if is_service {
+                        return service_benches::run_service_mode_on(mode, "tcp", || {
+                            Connection::connect_tcp(cfg.clone())
+                        })
+                        .await;
+                    }
+                    run_single_connection(Connection::connect_tcp(cfg).await?, mode, "tcp").await
                 }
-                #[cfg(feature = "service")]
-                if is_service {
-                    return service_benches::run_service_mode_on(mode, "unix_readiness", || {
-                        Connection::connect_unix_readiness(cfg.clone())
-                    })
-                    .await;
+                #[cfg(feature = "tls")]
+                TransportKind::Tls => {
+                    let mut cfg = load_tls_config(wire, tcp_opts)?;
+                    cfg.options.scheduling = scheduling;
+                    #[cfg(feature = "service")]
+                    if is_service {
+                        return service_benches::run_service_mode_on(mode, "tls", || {
+                            Connection::connect_tls(cfg.clone())
+                        })
+                        .await;
+                    }
+                    run_single_connection(Connection::connect_tls(cfg).await?, mode, "tls").await
                 }
-                run_single_connection(
-                    Connection::connect_unix_readiness(cfg).await?,
-                    mode,
-                    "unix_readiness",
-                )
-                .await
+                #[cfg(not(feature = "tls"))]
+                TransportKind::Tls => {
+                    Err("运行 tls 模式需要启用 tls 特性（--features tls）".into())
+                }
+                #[cfg(unix)]
+                TransportKind::Unix => {
+                    let mut cfg = load_unix_config(wire, unix_opts)?;
+                    cfg.options.scheduling = scheduling;
+                    #[cfg(feature = "service")]
+                    if is_service {
+                        return service_benches::run_service_mode_on(mode, "unix", || {
+                            Connection::connect_unix(cfg.clone())
+                        })
+                        .await;
+                    }
+                    run_single_connection(Connection::connect_unix(cfg).await?, mode, "unix").await
+                }
+                #[cfg(not(unix))]
+                TransportKind::Unix => Err("unix 传输模式仅支持 Unix 平台".into()),
             }
-            #[cfg(unix)]
-            TransportKind::TcpReadiness => {
-                let mut cfg = support::load_tcp_config(WireLimits::standard(), tcp_opts)?;
-                if single_task {
-                    cfg.options.scheduling = ExecutionScheduling::Uninterrupted;
-                }
-                #[cfg(feature = "service")]
-                if is_service {
-                    return service_benches::run_service_mode_on(mode, "tcp_readiness", || {
-                        Connection::connect_tcp_readiness(cfg.clone())
-                    })
-                    .await;
-                }
-                run_single_connection(
-                    Connection::connect_tcp_readiness(cfg).await?,
-                    mode,
-                    "tcp_readiness",
-                )
-                .await
-            }
-            #[cfg(all(unix, feature = "tls"))]
-            TransportKind::TlsReadiness => {
-                let mut cfg = support::load_tls_config(WireLimits::standard(), tcp_opts)?;
-                if single_task {
-                    cfg.options.scheduling = ExecutionScheduling::Uninterrupted;
-                }
-                #[cfg(feature = "service")]
-                if is_service {
-                    return service_benches::run_service_mode_on(mode, "tls_readiness", || {
-                        Connection::connect_tls_readiness(cfg.clone())
-                    })
-                    .await;
-                }
-                run_single_connection(
-                    Connection::connect_tls_readiness(cfg).await?,
-                    mode,
-                    "tls_readiness",
-                )
-                .await
-            }
-            #[cfg(not(all(unix, feature = "tls")))]
-            TransportKind::TlsReadiness => {
-                Err("tls_readiness 基准仅支持 Unix 平台并需启用 tls 特性".into())
-            }
-            #[cfg(not(unix))]
-            TransportKind::Unix | TransportKind::UnixReadiness | TransportKind::TcpReadiness => {
-                Err("该基准传输模式仅支持 Unix 平台".into())
-            }
-        }
-    })
+        })
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => report_error(&*err, 1),
+    }
 }

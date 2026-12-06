@@ -1,13 +1,13 @@
 //! PostgreSQL `LISTEN` / `UNLISTEN` 异步通知监听模式。
 //!
 //! - [`Listener::unlisten_all`] 发出原始 `UNLISTEN *`，取消订阅当前连接上的全部通道。
-//! - `CommandComplete` 之后若紧跟服务端 `FATAL` `ErrorResponse`，正确映射为 [`Error::Database`]。
+//! - `CommandComplete` 之后若紧跟服务端 `FATAL` `ErrorResponse`，映射为 [`Error::Database`]。
 
 use crate::{
     Error,
     client::{
-        Connection, Executor, ReuseState, ServerInfo,
-        boundary::{Notification, flush_trailing_sends},
+        Connection, QueryOptions, ReuseState, ServerInfo,
+        boundary::{Notification, flush_trailing_sends, yield_on_transport},
     },
     config::{ConnectionOptions, ListenerLimits},
     error::DatabaseError,
@@ -36,50 +36,6 @@ fn check_backlog(
         .checked_add(extra)
         .filter(|&bytes| bytes <= limits.max_notification_bytes)
         .ok_or_else(|| Error::Limit("listener exceeded max_notification_bytes"))
-}
-
-/// 栈上零分配格式化 `LISTEN`/`UNLISTEN` 带双引号通道名命令（通道名最多 63 字节，转义后总长不超过 137 字节）。
-fn format_channel_command<'a>(
-    prefix: &str,
-    channel: &str,
-    buf: &'a mut [u8; 144],
-) -> Result<&'a str, Error> {
-    if channel.len() > super::MAX_IDENTIFIER_BYTES {
-        return Err(Error::InvalidInput(
-            "notification channel name exceeds 63 bytes",
-        ));
-    }
-    if channel.is_empty() || channel.contains('\0') {
-        return Err(Error::InvalidInput("invalid LISTEN/UNLISTEN channel name"));
-    }
-    let total_len = buf.len();
-    let mut cursor = &mut buf[..];
-    let mut push_bytes = |bytes: &[u8]| -> Result<(), Error> {
-        let Some((dst, rest)) = std::mem::take(&mut cursor).split_at_mut_checked(bytes.len())
-        else {
-            return Err(Error::InvalidInput("channel command exceeds stack buffer"));
-        };
-        dst.copy_from_slice(bytes);
-        cursor = rest;
-        Ok(())
-    };
-    push_bytes(prefix.as_bytes())?;
-    push_bytes(b"\"")?;
-    for (idx, part) in channel.split('"').enumerate() {
-        if idx > 0 {
-            push_bytes(b"\"\"")?;
-        }
-        if !part.is_empty() {
-            push_bytes(part.as_bytes())?;
-        }
-    }
-    push_bytes(b"\"")?;
-    let remaining = cursor.len();
-    let written = total_len.saturating_sub(remaining);
-    let slice = buf
-        .get(..written)
-        .ok_or_else(|| Error::InvalidInput("channel command length overflow"))?;
-    std::str::from_utf8(slice).map_err(|_| Error::InvalidInput("invalid UTF-8 channel command"))
 }
 
 impl<T: WireTransport> Listener<T> {
@@ -119,32 +75,84 @@ impl<T: WireTransport> Listener<T> {
     }
 
     /// 订阅指定通知通道。通道名区分大小写，UTF-8 编码为 1 至 63 字节，不含 NUL。
+    #[inline]
     pub async fn listen(&mut self, channel: &str) -> Result<(), Error> {
+        let options = self.conn.default_query;
+        self.listen_inner::<true>(channel, options).await
+    }
+
+    /// 使用显式 [`QueryOptions`]（控制帧上限与协作调度）订阅指定通知通道。
+    #[inline]
+    pub async fn listen_with(&mut self, channel: &str, options: QueryOptions) -> Result<(), Error> {
+        self.listen_inner::<false>(channel, options).await
+    }
+
+    async fn listen_inner<const PREVALIDATED: bool>(
+        &mut self,
+        channel: &str,
+        options: QueryOptions,
+    ) -> Result<(), Error> {
         self.precheck_ready()?;
-        {
-            let mut buf = [0_u8; 144];
-            let sql = format_channel_command("LISTEN ", channel, &mut buf)?;
-            self.submit_listen_command_unchecked(sql)?;
+        if !PREVALIDATED {
+            options.validate()?;
         }
-        self.finish_listen_command("LISTEN").await
+        self.submit_channel_command(b"LISTEN ", channel)?;
+        self.finish_listen_command("LISTEN", options).await
     }
 
     /// 取消订阅指定通知通道，名称遵循 [`Self::listen`] 的约束。
+    #[inline]
     pub async fn unlisten(&mut self, channel: &str) -> Result<(), Error> {
+        let options = self.conn.default_query;
+        self.unlisten_inner::<true>(channel, options).await
+    }
+
+    /// 使用显式 [`QueryOptions`]（控制帧上限与协作调度）取消订阅指定通知通道。
+    #[inline]
+    pub async fn unlisten_with(
+        &mut self,
+        channel: &str,
+        options: QueryOptions,
+    ) -> Result<(), Error> {
+        self.unlisten_inner::<false>(channel, options).await
+    }
+
+    async fn unlisten_inner<const PREVALIDATED: bool>(
+        &mut self,
+        channel: &str,
+        options: QueryOptions,
+    ) -> Result<(), Error> {
         self.precheck_ready()?;
-        {
-            let mut buf = [0_u8; 144];
-            let sql = format_channel_command("UNLISTEN ", channel, &mut buf)?;
-            self.submit_listen_command_unchecked(sql)?;
+        if !PREVALIDATED {
+            options.validate()?;
         }
-        self.finish_listen_command("UNLISTEN").await
+        self.submit_channel_command(b"UNLISTEN ", channel)?;
+        self.finish_listen_command("UNLISTEN", options).await
     }
 
     /// 取消订阅当前连接上的全部通知通道（发出原始 `UNLISTEN *`）。
+    #[inline]
     pub async fn unlisten_all(&mut self) -> Result<(), Error> {
+        let options = self.conn.default_query;
+        self.unlisten_all_inner::<true>(options).await
+    }
+
+    /// 使用显式 [`QueryOptions`]（控制帧上限与协作调度）取消订阅当前连接上的全部通知通道。
+    #[inline]
+    pub async fn unlisten_all_with(&mut self, options: QueryOptions) -> Result<(), Error> {
+        self.unlisten_all_inner::<false>(options).await
+    }
+
+    async fn unlisten_all_inner<const PREVALIDATED: bool>(
+        &mut self,
+        options: QueryOptions,
+    ) -> Result<(), Error> {
         self.precheck_ready()?;
+        if !PREVALIDATED {
+            options.validate()?;
+        }
         self.submit_listen_command_unchecked("UNLISTEN *")?;
-        self.finish_listen_command("UNLISTEN").await
+        self.finish_listen_command("UNLISTEN", options).await
     }
 
     fn precheck_ready(&self) -> Result<(), Error> {
@@ -159,6 +167,68 @@ impl<T: WireTransport> Listener<T> {
         Ok(())
     }
 
+    /// 单次校验通道名并直接将简单查询 `'Q'` 帧写入传输暂存区，消除栈上暂存缓冲与二次拷贝。
+    fn submit_channel_command(&mut self, prefix: &[u8], channel: &str) -> Result<(), Error> {
+        if channel.len() > super::MAX_IDENTIFIER_BYTES {
+            return Err(Error::InvalidInput(
+                "notification channel name exceeds 63 bytes",
+            ));
+        }
+        let ch_bytes = channel.as_bytes();
+        if ch_bytes.is_empty() || ch_bytes.contains(&0) {
+            return Err(Error::InvalidInput("invalid LISTEN/UNLISTEN channel name"));
+        }
+        let quotes = ch_bytes.iter().filter(|&&b| b == b'"').count();
+        let sql_len = prefix.len() + 1 + ch_bytes.len() + quotes + 1;
+        let frame_len = 6 + sql_len;
+        let payload_len = i32::try_from(5 + sql_len)
+            .map_err(|_| Error::Limit("request exceeds max_request_len"))?;
+
+        let tr = self.conn.transport.as_transport_mut();
+        tr.discard_staged();
+        let raw_max = tr.max_request_len();
+        let (stage, read_offset) = tr.stage_with_read_offset();
+        let max_len = read_offset.saturating_add(raw_max);
+        let saved_len = stage.len();
+        if saved_len
+            .checked_add(frame_len)
+            .is_none_or(|end| end > max_len)
+        {
+            stage.truncate(saved_len);
+            return Err(Error::Limit("request exceeds max_request_len"));
+        }
+        if let Err(err) = stage.try_reserve(frame_len) {
+            stage.truncate(saved_len);
+            return Err(Error::Allocation(err));
+        }
+        stage.push(b'Q');
+        stage.extend_from_slice(&payload_len.to_be_bytes());
+        stage.extend_from_slice(prefix);
+        stage.push(b'"');
+        if quotes == 0 {
+            stage.extend_from_slice(ch_bytes);
+        } else {
+            for (idx, part) in ch_bytes.split(|&b| b == b'"').enumerate() {
+                if idx > 0 {
+                    stage.extend_from_slice(b"\"\"");
+                }
+                if !part.is_empty() {
+                    stage.extend_from_slice(part);
+                }
+            }
+        }
+        stage.extend_from_slice(b"\"\0");
+        if let Err(err) = tr.commit_staged() {
+            tr.discard_staged();
+            return Err(err);
+        }
+        tr.clear_optimistic_recv();
+        self.conn
+            .core
+            .published_simple_query(&mut self.conn.registry);
+        Ok(())
+    }
+
     fn submit_listen_command_unchecked(&mut self, sql: &str) -> Result<(), Error> {
         let tr = self.conn.transport.as_transport_mut();
         self.conn
@@ -166,27 +236,35 @@ impl<T: WireTransport> Listener<T> {
             .submit_simple_query(tr, &mut self.conn.registry, sql)
     }
 
-    async fn finish_listen_command(&mut self, expected_tag: &str) -> Result<(), Error> {
+    async fn finish_listen_command(
+        &mut self,
+        expected_tag: &str,
+        options: QueryOptions,
+    ) -> Result<(), Error> {
         let mut pending = std::mem::DropGuard::new(self, |listener| {
             listener.conn.core.mark_discard_only();
         });
         let listener_limits = pending.conn.options().listener_limits;
-        let mut quantum = ExecutionQuantum::new(pending.conn.default_query.scheduling);
+        let max_controls = options.limits.max_control_messages;
+        let mut quantum = ExecutionQuantum::new(options.scheduling);
         let mut db_error: Option<DatabaseError> = None;
         let mut acknowledged = false;
         let mut controls = 0;
         while pending.conn.core.remaining_boundaries > 0 {
             if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(pending.conn.transport.as_transport().owner())
+                let this = &mut **pending;
+                yield_on_transport(&mut quantum, &mut this.conn.transport, &mut this.conn.core)
                     .await?;
             }
-            let suspended = pending
-                .conn
-                .transport
-                .as_transport_mut()
-                .next_frame_after_owner_check()
-                .await?;
+            let suspended = {
+                let this = &mut **pending;
+                this.conn
+                    .transport
+                    .as_transport_mut()
+                    .next_frame_after_owner_check()
+                    .await
+                    .inspect_err(|_| this.conn.core.mark_broken())?
+            };
             quantum.refill_if(suspended);
             while pending.conn.core.remaining_boundaries > 0 && !quantum.is_exhausted() {
                 let this = &mut **pending;
@@ -309,9 +387,12 @@ impl<T: WireTransport> Listener<T> {
                 quantum.spend_bytes(frame_len);
                 // 异步通知已由上方 check_backlog 按 ListenerLimits 严格计费，其余控制帧计入管理命令预算。
                 if tag != b'A' {
-                    this.conn
-                        .core
-                        .charge_management(&mut controls, tag, had_db_error)?;
+                    this.conn.core.charge_control_limit(
+                        max_controls,
+                        &mut controls,
+                        tag,
+                        had_db_error,
+                    )?;
                 }
             }
         }
@@ -335,8 +416,29 @@ impl<T: WireTransport> Listener<T> {
     }
 
     /// 异步等待下一条 `NotificationResponse` 到达。
+    #[inline]
     pub async fn next_notification(&mut self) -> Result<Notification, Error> {
+        let options = self.conn.default_query;
+        self.next_notification_inner::<true>(options).await
+    }
+
+    /// 使用显式 [`QueryOptions`]（控制帧上限与协作调度）异步等待下一条 `NotificationResponse` 到达。
+    #[inline]
+    pub async fn next_notification_with(
+        &mut self,
+        options: QueryOptions,
+    ) -> Result<Notification, Error> {
+        self.next_notification_inner::<false>(options).await
+    }
+
+    async fn next_notification_inner<const PREVALIDATED: bool>(
+        &mut self,
+        options: QueryOptions,
+    ) -> Result<Notification, Error> {
         self.conn.transport.as_transport().check_owner()?;
+        if !PREVALIDATED {
+            options.validate()?;
+        }
         if let Some(queued) = self.try_next_notification() {
             return Ok(queued);
         }
@@ -349,25 +451,30 @@ impl<T: WireTransport> Listener<T> {
         if self.conn.core.has_pending_exchange() {
             return Err(Error::Busy);
         }
-        let mut quantum = ExecutionQuantum::new(self.conn.default_query.scheduling);
+        let max_controls = options.limits.max_control_messages;
+        let mut controls = 0_usize;
+        let mut quantum = ExecutionQuantum::new(options.scheduling);
         loop {
             if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(self.conn.transport.as_transport().owner())
+                yield_on_transport(&mut quantum, &mut self.conn.transport, &mut self.conn.core)
                     .await?;
             }
             let tr = self.conn.transport.as_transport_mut();
-            let suspended = tr.next_frame_after_owner_check().await?;
+            let suspended = tr
+                .next_frame_after_owner_check()
+                .await
+                .inspect_err(|_| self.conn.core.mark_broken())?;
             quantum.refill_if(suspended);
             enum NextNoteStep {
                 Note(Notification),
-                Continue,
+                Continue(u8),
                 Immediate(Error),
             }
             let (frame_len, outcome) = {
                 let frame = tr
                     .try_current_frame()?
                     .ok_or_else(|| Error::InvalidInput("missing frame in Listener"))?;
+                let tag = frame.tag;
                 let frame_len = frame.payload.len().saturating_add(5);
                 let msg = match parse_backend(frame) {
                     Ok(m) => m,
@@ -404,7 +511,7 @@ impl<T: WireTransport> Listener<T> {
                     }
                     BackendMessage::ParameterStatus { .. } | BackendMessage::NoticeResponse(_) => {
                         match self.conn.core.handle_async_message(&msg) {
-                            Ok(_) => NextNoteStep::Continue,
+                            Ok(_) => NextNoteStep::Continue(tag),
                             Err(err) => {
                                 if self.conn.core.broken {
                                     tr.break_connection();
@@ -425,16 +532,21 @@ impl<T: WireTransport> Listener<T> {
                 };
                 (frame_len, step)
             };
-            let note = match outcome {
+            match outcome {
                 NextNoteStep::Immediate(err) => return Err(err),
-                NextNoteStep::Continue => None,
-                NextNoteStep::Note(note) => Some(note),
-            };
-            self.conn.transport.as_transport_mut().consume_frame()?;
-            quantum.spend_bytes(frame_len);
-            if let Some(note) = note {
-                flush_trailing_sends(&mut self.conn.transport, &mut self.conn.core, None).await?;
-                return Ok(note);
+                NextNoteStep::Continue(tag) => {
+                    self.conn.transport.as_transport_mut().consume_frame()?;
+                    quantum.spend_bytes(frame_len);
+                    self.conn
+                        .core
+                        .charge_control_limit(max_controls, &mut controls, tag, false)?;
+                }
+                NextNoteStep::Note(note) => {
+                    flush_trailing_sends(&mut self.conn.transport, &mut self.conn.core, None)
+                        .await?;
+                    self.conn.transport.as_transport_mut().consume_frame()?;
+                    return Ok(note);
+                }
             }
         }
     }
@@ -445,31 +557,43 @@ impl<T: WireTransport> Listener<T> {
         self.conn.reuse_state()
     }
 
-    /// 返回底层连接当前已知的服务端事务状态。
+    /// 读取底层连接当前的事务状态。
+    #[must_use]
     #[inline]
     pub fn transaction_status(&self) -> TransactionStatus {
         self.conn.transaction_status()
     }
 
     /// 读取当前连接配置选项。
+    #[must_use]
     #[inline]
     pub fn options(&self) -> &ConnectionOptions {
         self.conn.options()
     }
 
+    /// 读取底层连接默认的查询限额、协作调度与错误恢复选项。
+    #[must_use]
+    #[inline]
+    pub fn default_query_options(&self) -> QueryOptions {
+        self.conn.default_query
+    }
+
     /// 返回当前连接上已登记的命名预备语句数量。
+    #[must_use]
     #[inline]
     pub fn prepared_statement_count(&self) -> usize {
         self.conn.prepared_statement_count()
     }
 
     /// 返回当前连接上已登记预备语句占用的元数据估算字节数。
+    #[must_use]
     #[inline]
     pub fn prepared_metadata_bytes(&self) -> usize {
         self.conn.prepared_metadata_bytes()
     }
 
     /// 返回当前连接的发送顺序策略。
+    #[must_use]
     #[inline]
     pub fn send_policy(&self) -> crate::config::SendPolicy {
         self.conn.send_policy()
@@ -488,24 +612,28 @@ impl<T: WireTransport> Listener<T> {
     }
 
     /// 读取服务端版本与启动参数信息。
+    #[must_use]
     #[inline]
     pub fn server_info(&self) -> &ServerInfo {
         self.conn.server_info()
     }
 
     /// 按键名零往返查询已缓存的服务端运行时参数。
+    #[must_use]
     #[inline]
     pub fn parameter_status(&self, name: &str) -> Option<&str> {
         self.conn.parameter_status(name)
     }
 
     /// 返回查询取消句柄（若服务端在握手期下发了 `BackendKeyData`）。
+    #[must_use]
     #[inline]
     pub fn cancel_handle(&self) -> Option<&super::CancelHandle> {
         self.conn.cancel_handle()
     }
 
     /// 返回建连前显式配置了 `SO_RCVBUF`/`SO_SNDBUF` 时的内核回读快照。
+    #[must_use]
     #[inline]
     pub fn socket_buffer_snapshot(&self) -> Option<crate::config::SocketBufferSnapshot> {
         self.conn.socket_buffer_snapshot()
@@ -513,22 +641,27 @@ impl<T: WireTransport> Listener<T> {
 
     /// 返回 TLS 握手协商信息（明文连接返回 `None`）。
     #[cfg(feature = "tls-custom")]
+    #[must_use]
     #[inline]
     pub fn tls_info(&self) -> Option<&crate::transport::tls::TlsInfo> {
         self.conn.tls_info()
     }
 
     /// 优雅关闭监听连接（若底层协议空闲则发送 `Terminate`）。
+    #[inline]
     pub async fn close(self) -> Result<(), Error> {
         self.conn.close().await
     }
 
     /// 立即在本地撤销在途 I/O 并关闭套接字，不发送 `Terminate`。
+    #[inline]
     pub async fn close_local(self) -> Result<(), Error> {
         self.conn.close_local().await
     }
 
     /// 归还底层 [`Connection`] 以恢复普通查询使用。
+    #[must_use]
+    #[inline]
     pub fn into_connection(self) -> Connection<T> {
         self.conn
     }

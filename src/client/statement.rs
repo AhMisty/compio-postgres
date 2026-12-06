@@ -7,21 +7,22 @@
 use std::{mem::DropGuard, sync::Arc};
 
 use crate::{
-    Error,
+    Error, OnError,
     client::boundary::{
-        DrainCompletion, ProtocolCore, drain_management_to_ready, flush_trailing_sends,
-        management_cleanup,
+        DrainCompletion, ManagementDrain, ProtocolCore, drain_management_to_ready,
+        flush_trailing_sends, flush_trailing_sends_with_error, management_cleanup,
+        yield_on_transport,
     },
     config::{QueryLimits, StatementLimits},
     error::DatabaseError,
     result::{ResultFormats, RowLayout},
-    scheduler::{ExecutionQuantum, ExecutionScheduling},
+    scheduler::ExecutionQuantum,
     transport::{DrainAction, WireTransport},
-    types::{Oid, Parameter},
+    types::{Format, Oid, Parameter},
     wire::{
-        BackendMessage, StatementName, encode_close_statement_validated,
-        encode_describe_statement_validated, encode_parse_validated, encode_sync, parse_backend,
-        parse_row_description,
+        BackendMessage, BakedBindTemplate, StatementName, encode_close_statement_validated,
+        encode_describe_statement_validated, encode_parse_validated,
+        encode_prepared_bind_execute_staged, encode_sync, parse_backend, parse_row_description,
     },
 };
 
@@ -34,53 +35,94 @@ pub enum PreparedStatementStorage {
     Unnamed,
 }
 
-/// 预备语句参数类型 OID 紧凑存储：0 或 1 个参数内联，零 `Arc<[Oid]>` 堆分配与指针解引用。
+/// 预备语句参数类型 OID 紧凑存储：0、1 或 2 个非零参数类型 OID 内联存储，零 `Arc<[Oid]>` 堆分配与指针解引用。
 #[derive(Debug, Clone)]
 pub(crate) enum ParamOids {
-    /// 0 或 1 个参数（复用 `Arc<[Oid]>` 非空指针空位与 `Many` 共享 16 字节布局）。
-    Inline { oid: Oid, present: bool },
-    /// 2 个及以上参数（共享不可变 `Arc<[Oid]>`）。
+    /// 0..=2 个非零参数类型 OID（利用 `Arc<[Oid]>` 非空指针生态位与 `Many` 共享 16 字节布局；`Oid(0)` 标记空槽）。
+    Inline([Oid; 2]),
+    /// 3 个及以上参数（或含 `Oid(0)` 的合成描述），共享不可变 `Arc<[Oid]>`。
     Many(Arc<[Oid]>),
 }
 
 impl ParamOids {
-    pub(crate) const EMPTY: Self = Self::Inline {
-        oid: Oid(0),
-        present: false,
-    };
+    pub(crate) const EMPTY: Self = Self::Inline([Oid(0), Oid(0)]);
 
     fn from_desc(desc: crate::wire::ParameterDescription<'_>) -> Result<Self, Error> {
         let mut iter = desc.iter_trusted();
         let Some(first) = iter.next() else {
             return Ok(Self::EMPTY);
         };
-        let Some(second) = iter.next() else {
-            return Ok(Self::Inline {
-                oid: first,
-                present: true,
-            });
-        };
+        if first != Oid(0) {
+            let Some(second) = iter.next() else {
+                return Ok(Self::Inline([first, Oid(0)]));
+            };
+            if second != Oid(0) {
+                let Some(third) = iter.next() else {
+                    return Ok(Self::Inline([first, second]));
+                };
+                let mut oids = Vec::new();
+                oids.try_reserve_exact(desc.len())?;
+                oids.extend_from_slice(&[first, second, third]);
+                oids.extend(iter);
+                return Ok(Self::Many(Arc::from(oids)));
+            }
+            let mut oids = Vec::new();
+            oids.try_reserve_exact(desc.len())?;
+            oids.extend_from_slice(&[first, second]);
+            oids.extend(iter);
+            return Ok(Self::Many(Arc::from(oids)));
+        }
         let mut oids = Vec::new();
         oids.try_reserve_exact(desc.len())?;
         oids.push(first);
-        oids.push(second);
         oids.extend(iter);
         Ok(Self::Many(Arc::from(oids)))
     }
 
-    #[inline]
+    #[inline(always)]
     fn as_slice(&self) -> &[Oid] {
         match self {
-            Self::Inline { present: false, .. } => &[],
-            Self::Inline { oid, present: true } => std::slice::from_ref(oid),
+            Self::Inline(oids) => {
+                let [o0, o1] = *oids;
+                if o0 == Oid(0) {
+                    &[]
+                } else if o1 == Oid(0) {
+                    oids.get(..1).unwrap_or_default()
+                } else {
+                    oids.as_slice()
+                }
+            }
             Self::Many(oids) => oids,
         }
     }
 }
 
-/// 已解析的 PostgreSQL 预备语句句柄（轻量可克隆，零多余模板堆分配）。
+/// 已解析的 PostgreSQL 预备语句句柄（轻量可克隆，3 缓存行 192 字节内联缓存列数、首列标量元数据、前 3 参数 OID 与双层预烘焙线模板）。
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
+    pub(crate) conn_id: u64,
+    pub(crate) id: u64,
+    pub(crate) param_oids: ParamOids,
+    pub(crate) layout: RowLayout,
+    pub(crate) result_formats: ResultFormats,
+    pub(crate) slot_idx: u32,
+    pub(crate) metadata_bytes: u32,
+    pub(crate) first_col_oid: Oid,
+    pub(crate) col_count: u16,
+    pub(crate) name: StatementName,
+    pub(crate) storage: PreparedStatementStorage,
+    pub(crate) has_rows: bool,
+    pub(crate) first_col_format: Format,
+    pub(crate) baked: BakedBindTemplate,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<ParamOids>() == 2 * size_of::<usize>());
+    assert!(size_of::<PreparedStatement>() <= 192);
+};
+
+pub(crate) struct PreparedStatementParts {
     pub(crate) conn_id: u64,
     pub(crate) id: u64,
     pub(crate) slot_idx: u32,
@@ -93,13 +135,52 @@ pub struct PreparedStatement {
     pub(crate) metadata_bytes: usize,
 }
 
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(size_of::<ParamOids>() == 2 * size_of::<usize>());
-    assert!(size_of::<PreparedStatement>() <= 96);
-};
-
 impl PreparedStatement {
+    pub(crate) fn build(parts: PreparedStatementParts) -> Result<Self, Error> {
+        let PreparedStatementParts {
+            conn_id,
+            id,
+            slot_idx,
+            name,
+            storage,
+            param_oids,
+            layout,
+            has_rows,
+            result_formats,
+            metadata_bytes,
+        } = parts;
+        let col_count = u16::try_from(layout.len())
+            .map_err(|_| Error::Limit("statement result column count exceeds u16::MAX"))?;
+        let metadata_bytes = u32::try_from(metadata_bytes)
+            .map_err(|_| Error::Limit("prepared statement metadata exceeds u32::MAX"))?;
+        let (first_col_oid, first_col_format) = match layout.wire_specs().first() {
+            Some(col) => (col.oid, col.format),
+            None => (Oid(0), Format::Binary),
+        };
+        let wire_formats = if has_rows {
+            &result_formats
+        } else {
+            &ResultFormats::TEXT
+        };
+        let baked = BakedBindTemplate::build(&name, param_oids.as_slice(), wire_formats);
+        Ok(Self {
+            conn_id,
+            id,
+            param_oids,
+            layout,
+            result_formats,
+            slot_idx,
+            metadata_bytes,
+            first_col_oid,
+            col_count,
+            name,
+            storage,
+            has_rows,
+            first_col_format,
+            baked,
+        })
+    }
+
     /// 服务端语句名（未命名语句返回 `""`）。
     #[must_use]
     #[inline]
@@ -121,9 +202,15 @@ impl PreparedStatement {
         self.param_oids.as_slice()
     }
 
-    #[inline]
+    /// 内联缓存的结果列数（免除热路径解引用 `Arc<RowLayoutInner>`）。
+    #[inline(always)]
+    pub(crate) fn col_count(&self) -> usize {
+        usize::from(self.col_count)
+    }
+
+    #[inline(always)]
     pub(super) fn check_column_limit(&self, max_columns: usize) -> Result<(), Error> {
-        if self.layout.len() > max_columns {
+        if self.col_count() > max_columns {
             return Err(Error::Limit("statement result exceeds max_columns"));
         }
         Ok(())
@@ -132,53 +219,23 @@ impl PreparedStatement {
     /// Bind 帧不携带参数 OID。编码前逐项核对服务端描述，避免同宽类型被静默重新解释。
     #[inline]
     pub(super) fn validate_parameters(&self, params: &[Parameter<'_>]) -> Result<(), Error> {
-        match &self.param_oids {
-            ParamOids::Inline { present: false, .. } => {
-                if params.is_empty() {
-                    Ok(())
-                } else {
-                    Err(Error::InvalidInput(
-                        "parameter count does not match prepared statement",
-                    ))
-                }
-            }
-            ParamOids::Inline { oid, present: true } => {
-                let [param] = params else {
-                    return Err(Error::InvalidInput(
-                        "parameter count does not match prepared statement",
-                    ));
-                };
-                let actual = param.oid();
-                if actual == *oid {
-                    Ok(())
-                } else {
-                    Err(Error::ParameterType {
-                        position: 1,
-                        expected: *oid,
-                        actual,
-                    })
-                }
-            }
-            ParamOids::Many(expected) => {
-                if params.len() != expected.len() {
-                    return Err(Error::InvalidInput(
-                        "parameter count does not match prepared statement",
-                    ));
-                }
-                for (position, (param, &expected)) in params.iter().zip(expected.iter()).enumerate()
-                {
-                    let actual = param.oid();
-                    if actual != expected {
-                        return Err(Error::ParameterType {
-                            position: position + 1,
-                            expected,
-                            actual,
-                        });
-                    }
-                }
-                Ok(())
+        let expected = self.param_oids.as_slice();
+        if params.len() != expected.len() {
+            return Err(Error::InvalidInput(
+                "parameter count does not match prepared statement",
+            ));
+        }
+        for (position, (param, &expected_oid)) in params.iter().zip(expected.iter()).enumerate() {
+            let actual = param.oid();
+            if actual != expected_oid {
+                return Err(Error::ParameterType {
+                    position: position + 1,
+                    expected: expected_oid,
+                    actual,
+                });
             }
         }
+        Ok(())
     }
 
     /// 语句结果列布局（无结果集语句为空布局）。
@@ -202,11 +259,72 @@ impl PreparedStatement {
         &self.result_formats
     }
 
+    /// 协议报文编码使用的结果格式：无结果列语句统一采用 2 字节全零结果格式头，节省线字节与后端分配。
+    #[inline(always)]
+    pub(crate) const fn wire_result_formats(&self) -> &ResultFormats {
+        if self.has_rows {
+            &self.result_formats
+        } else {
+            &ResultFormats::TEXT
+        }
+    }
+
+    /// 单步合并完成参数校验与 `Bind("", stmt, params) + Execute("", 0) [+ Sync]` 编码：
+    /// 命中 96 字节双层预烘焙模板时免除独立 `validate_parameters` 与包头重组，未命中时无损回退慢路径。
+    #[inline(always)]
+    pub(crate) fn validate_and_encode_staged(
+        &self,
+        out: &mut Vec<u8>,
+        staged_read_offset: Option<usize>,
+        params: &[Parameter<'_>],
+        with_sync: bool,
+        max_bytes: usize,
+    ) -> Result<bool, Error> {
+        if let Some(res) = self.baked.try_encode_staged(
+            out,
+            staged_read_offset,
+            self.param_oids.as_slice(),
+            params,
+            with_sync,
+            max_bytes,
+        ) {
+            return res;
+        }
+        self.validate_parameters(params)?;
+        let before = out.len();
+        let res = encode_prepared_bind_execute_staged(
+            out,
+            staged_read_offset,
+            &self.name,
+            params,
+            self.wire_result_formats(),
+            with_sync,
+            max_bytes,
+        );
+        if res.is_err() {
+            out.truncate(before);
+        }
+        res
+    }
+
+    /// 单发请求合并完成参数校验与 `Bind + Execute (+ Sync)` 编码。
+    #[inline(always)]
+    pub(crate) fn validate_and_encode(
+        &self,
+        out: &mut Vec<u8>,
+        params: &[Parameter<'_>],
+        with_sync: bool,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
+        let _ = self.validate_and_encode_staged(out, None, params, with_sync, max_bytes)?;
+        Ok(())
+    }
+
     /// 返回本语句在连接元数据预算中占用的估算字节数。
     #[must_use]
     #[inline]
-    pub const fn metadata_bytes(&self) -> usize {
-        self.metadata_bytes
+    pub fn metadata_bytes(&self) -> usize {
+        usize::try_from(self.metadata_bytes).unwrap_or(usize::MAX)
     }
 }
 
@@ -396,21 +514,30 @@ impl StatementRegistry {
         Ok(remaining)
     }
 
+    #[cfg(test)]
     pub(crate) fn allocate_id(&mut self) -> Result<u64, Error> {
-        let id = self.next_id;
-        self.next_id = id
-            .checked_add(1)
-            .ok_or_else(|| Error::Limit("statement ID exhausted"))?;
+        let (id, next_id) = self.peek_id()?;
+        self.next_id = next_id;
         Ok(id)
     }
 
-    pub(crate) fn allocate_id_range(&mut self, count: usize) -> Result<u64, Error> {
+    #[inline]
+    fn peek_id(&self) -> Result<(u64, u64), Error> {
+        let id = self.next_id;
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| Error::Limit("statement ID exhausted"))?;
+        Ok((id, next))
+    }
+
+    #[inline]
+    fn peek_id_range(&self, count: usize) -> Result<(u64, u64), Error> {
         let count_u64 = u64::try_from(count).map_err(|_| Error::Limit("statement ID exhausted"))?;
         let start = self.next_id;
-        self.next_id = start
+        let next = start
             .checked_add(count_u64)
             .ok_or_else(|| Error::Limit("statement ID exhausted"))?;
-        Ok(start)
+        Ok((start, next))
     }
 
     #[inline]
@@ -494,7 +621,7 @@ impl StatementRegistry {
 
     #[cold]
     pub(crate) fn clear_all(&mut self) {
-        self.slots.clear();
+        self.slots = Vec::new();
         self.layout_hints = Vec::new();
         self.free_head = None;
         self.active_count = 0;
@@ -502,9 +629,13 @@ impl StatementRegistry {
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
-    /// 释放已缓存的流水线布局提示表，供连接空闲裁剪调用。
+    /// 释放已缓存的流水线布局提示表与全空闲槽位表，供连接空闲裁剪调用。
     pub(crate) fn trim_caches(&mut self) {
         self.layout_hints = Vec::new();
+        if self.active_count == 0 {
+            self.slots = Vec::new();
+            self.free_head = None;
+        }
     }
 }
 
@@ -539,12 +670,11 @@ pub(crate) struct PrepareRequest<'s, 'p> {
     pub(crate) param_types: &'p [Oid],
     pub(crate) storage: PreparedStatementStorage,
     pub(crate) result_formats: ResultFormats,
-    pub(crate) query_limits: QueryLimits,
-    pub(crate) scheduling: ExecutionScheduling,
+    pub(crate) options: crate::QueryOptions,
 }
 
 /// 预备单条语句（`Parse` + `Describe('S')` + `Sync`）。
-pub(crate) async fn prepare_single<T: WireTransport>(
+pub(crate) async fn prepare_single<const PREVALIDATED: bool, T: WireTransport>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
@@ -555,9 +685,11 @@ pub(crate) async fn prepare_single<T: WireTransport>(
         param_types,
         storage,
         result_formats,
-        query_limits,
-        scheduling,
+        options,
     } = req;
+    let query_limits = options.limits;
+    let scheduling = options.scheduling;
+    let on_error = options.on_error;
     transport.as_transport().check_owner()?;
     let tr = transport.as_transport_mut();
     if core.broken || core.discard_only || tr.is_broken() {
@@ -565,6 +697,9 @@ pub(crate) async fn prepare_single<T: WireTransport>(
     }
     if core.has_pending_exchange() {
         return Err(Error::Busy);
+    }
+    if !PREVALIDATED {
+        query_limits.validate()?;
     }
     core.sync_statements(registry);
 
@@ -580,34 +715,44 @@ pub(crate) async fn prepare_single<T: WireTransport>(
     let mut column_budget =
         layout_budget(remaining_meta_budget, &result_formats, param_types.len())?;
 
-    let id = registry.allocate_id()?;
+    let (id, next_id) = registry.peek_id()?;
     let name = match storage {
         PreparedStatementStorage::Named => StatementName::numbered(id),
         PreparedStatementStorage::Unnamed => StatementName::UNNAMED,
     };
 
-    let max_req = tr.max_request_len();
     tr.discard_staged();
-    let prep_res =
-        encode_parse_validated(tr.stage_mut(), name.as_bytes(), sql, param_types, max_req)
-            .and_then(|()| {
-                encode_describe_statement_validated(tr.stage_mut(), name.as_bytes(), max_req)
-            })
-            .and_then(|()| encode_sync(tr.stage_mut(), max_req))
-            .and_then(|()| tr.commit_staged().map(|_| ()));
+    let raw_max = tr.max_request_len();
+    let prep_res = {
+        let (stage, read_offset) = tr.stage_with_read_offset();
+        let max_req = read_offset.saturating_add(raw_max);
+        encode_parse_validated(stage, name.as_bytes(), sql, param_types, max_req)
+            .and_then(|()| encode_describe_statement_validated(stage, name.as_bytes(), max_req))
+            .and_then(|()| encode_sync(stage, max_req))
+    }
+    .and_then(|()| tr.commit_staged().map(|_| ()));
     if let Err(err) = prep_res {
         tr.discard_staged();
         return Err(err);
     }
+    registry.next_id = next_id;
     if storage == PreparedStatementStorage::Unnamed {
         registry.invalidate_unnamed();
     }
+    tr.clear_optimistic_recv();
     core.submitted_prepares(1);
 
-    // 取消等待后，命名语句是否已在服务端创建将无法确定。只有明确完成注册或清理才可复用。
+    // 取消等待后，命名语句是否已在服务端创建将无法确定，须标记丢弃；
+    // 无名语句无孤儿句柄风险，按 on_error 标记丢弃或记录恢复排空限额。
     let mut pending = DropGuard::new(core, |core| {
         if storage == PreparedStatementStorage::Named {
             core.mark_discard_only();
+        } else if core.remaining_boundaries > 0 && !core.broken && !core.discard_only {
+            if on_error == OnError::Discard {
+                core.mark_discard_only();
+            } else {
+                core.record_recovery_limits(query_limits);
+            }
         }
     });
     let core = &mut **pending;
@@ -628,14 +773,13 @@ pub(crate) async fn prepare_single<T: WireTransport>(
 
     while core.remaining_boundaries > 0 {
         if quantum.is_exhausted() {
-            quantum
-                .yield_on_worker(transport.as_transport().owner())
-                .await?;
+            yield_on_transport(&mut quantum, transport, core).await?;
         }
         let suspended = transport
             .as_transport_mut()
             .next_frame_after_owner_check()
-            .await?;
+            .await
+            .inspect_err(|_| core.mark_broken())?;
         quantum.refill_if(suspended);
 
         if core.remaining_boundaries > 0 {
@@ -745,7 +889,12 @@ pub(crate) async fn prepare_single<T: WireTransport>(
                 };
 
                 quantum.spend_bytes(frame_len);
-                if let Err(err) = core.charge_management(&mut controls, tag, had_db_error) {
+                if let Err(err) = core.charge_control_limit(
+                    query_limits.max_control_messages,
+                    &mut controls,
+                    tag,
+                    had_db_error,
+                ) {
                     stop = PrepareStop::Immediate(err);
                     return DrainAction::ConsumeAndStop;
                 }
@@ -773,35 +922,58 @@ pub(crate) async fn prepare_single<T: WireTransport>(
                 }
                 PrepareStop::Immediate(err) => return Err(err),
                 PrepareStop::Local(err) => {
-                    // 先排空剩余响应以保持连接洁净，若已 ParseComplete 命名语句则同步在服务端关闭防泄漏。
-                    if core.remaining_boundaries > 0 {
-                        let management = core.management_drain(controls, db_error.is_some());
-                        if let Err(cleanup) = Box::pin(drain_management_to_ready(
-                            transport,
-                            core,
-                            query_limits,
-                            &mut quantum,
-                            None,
-                            management,
-                        ))
-                        .await
-                        {
+                    match on_error {
+                        OnError::Discard => {
                             core.mark_discard_only();
-                            return Err(management_cleanup(err, cleanup));
                         }
-                    }
-                    if parsed
-                        && storage == PreparedStatementStorage::Named
-                        && let Err(cleanup) = Box::pin(close_named_statements_raw(
-                            transport,
-                            core,
-                            &[name],
-                            scheduling,
-                        ))
-                        .await
-                    {
-                        core.mark_discard_only();
-                        return Err(management_cleanup(err, cleanup));
+                        OnError::RecoverExplicitly => {
+                            if parsed && storage == PreparedStatementStorage::Named {
+                                stage_single_prepare_close_for_recovery(
+                                    transport,
+                                    core,
+                                    name,
+                                    query_limits,
+                                );
+                            } else if core.remaining_boundaries > 0 {
+                                core.record_recovery_limits(query_limits);
+                            }
+                        }
+                        OnError::DrainToReady => {
+                            // 先排空剩余响应以保持连接洁净，若已 ParseComplete 命名语句则同步在服务端关闭防泄漏。
+                            if core.remaining_boundaries > 0 {
+                                let management = ManagementDrain {
+                                    limit: query_limits.max_control_messages,
+                                    spent: controls,
+                                    seen_nonfatal_error: db_error.is_some(),
+                                };
+                                if let Err(cleanup) = Box::pin(drain_management_to_ready(
+                                    transport,
+                                    core,
+                                    query_limits,
+                                    &mut quantum,
+                                    None,
+                                    management,
+                                ))
+                                .await
+                                {
+                                    core.mark_discard_only();
+                                    return Err(management_cleanup(err, cleanup));
+                                }
+                            }
+                            if parsed
+                                && storage == PreparedStatementStorage::Named
+                                && let Err(cleanup) = Box::pin(close_named_statements_raw(
+                                    transport,
+                                    core,
+                                    std::iter::once(name),
+                                    options,
+                                ))
+                                .await
+                            {
+                                core.mark_discard_only();
+                                return Err(management_cleanup(err, cleanup));
+                            }
+                        }
                     }
                     let _ = DropGuard::dismiss(pending);
                     return Err(err);
@@ -811,30 +983,53 @@ pub(crate) async fn prepare_single<T: WireTransport>(
     }
 
     if let Some(dbe) = db_error {
-        // 若 Parse 已成功而 Describe('S') 返回非致命错误，主动关闭服务端孤儿命名语句以防泄漏。
+        let primary = Error::Database(dbe);
+        // 若 Parse 已成功而 Describe('S') 返回非致命错误，按 on_error 关闭或挂起回收服务端孤儿命名语句以防泄漏。
         if parsed && storage == PreparedStatementStorage::Named {
-            if let Err(cleanup) = Box::pin(close_named_statements_raw(
-                transport,
-                core,
-                &[name],
-                scheduling,
-            ))
-            .await
-            {
-                core.mark_discard_only();
-                return Err(management_cleanup(Error::Database(dbe), cleanup));
+            match on_error {
+                OnError::Discard => {
+                    core.mark_discard_only();
+                }
+                OnError::RecoverExplicitly => {
+                    stage_named_statement_closes_for_recovery(
+                        transport,
+                        core,
+                        std::iter::once(name),
+                        query_limits,
+                    );
+                }
+                OnError::DrainToReady => {
+                    if let Err(cleanup) = Box::pin(close_named_statements_raw(
+                        transport,
+                        core,
+                        std::iter::once(name),
+                        options,
+                    ))
+                    .await
+                    {
+                        core.mark_discard_only();
+                        return Err(management_cleanup(primary, cleanup));
+                    }
+                }
             }
-        } else if transport.as_transport().has_unsent()
-            && let Err(cleanup) = transport
-                .as_transport_mut()
-                .flush_sends_after_owner_check()
-                .await
-        {
-            core.mark_discard_only();
-            return Err(management_cleanup(Error::Database(dbe), cleanup));
+        } else if transport.as_transport().has_unsent() {
+            match on_error {
+                OnError::Discard => core.mark_discard_only(),
+                OnError::RecoverExplicitly => core.record_recovery_limits(query_limits),
+                OnError::DrainToReady => {
+                    if let Err(cleanup) = transport
+                        .as_transport_mut()
+                        .flush_sends_after_owner_check()
+                        .await
+                    {
+                        core.mark_discard_only();
+                        return Err(management_cleanup(primary, cleanup));
+                    }
+                }
+            }
         }
         let _ = DropGuard::dismiss(pending);
-        return Err(Error::Database(dbe));
+        return Err(primary);
     }
     if !parsed {
         core.mark_broken();
@@ -855,21 +1050,74 @@ pub(crate) async fn prepare_single<T: WireTransport>(
     let metadata_bytes = remaining_meta_budget
         .saturating_sub(column_budget)
         .saturating_add(layout.metadata_bytes());
+    let mut stmt = match PreparedStatement::build(PreparedStatementParts {
+        conn_id: registry.conn_id,
+        id,
+        slot_idx: 0,
+        name,
+        storage,
+        param_oids,
+        layout,
+        has_rows,
+        result_formats,
+        metadata_bytes,
+    }) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            if storage == PreparedStatementStorage::Named {
+                match on_error {
+                    OnError::Discard => core.mark_discard_only(),
+                    OnError::RecoverExplicitly => stage_named_statement_closes_for_recovery(
+                        transport,
+                        core,
+                        std::iter::once(name),
+                        query_limits,
+                    ),
+                    OnError::DrainToReady => {
+                        if let Err(cleanup) = Box::pin(close_named_statements_raw(
+                            transport,
+                            core,
+                            std::iter::once(name),
+                            options,
+                        ))
+                        .await
+                        {
+                            core.mark_discard_only();
+                            return Err(management_cleanup(err, cleanup));
+                        }
+                    }
+                }
+            }
+            let _ = DropGuard::dismiss(pending);
+            return Err(err);
+        }
+    };
 
     let slot_idx = if storage == PreparedStatementStorage::Named {
         match registry.register(id, metadata_bytes) {
             Ok(idx) => idx,
             Err(err) => {
-                if let Err(cleanup) = Box::pin(close_named_statements_raw(
-                    transport,
-                    core,
-                    &[name],
-                    scheduling,
-                ))
-                .await
-                {
-                    core.mark_discard_only();
-                    return Err(management_cleanup(err, cleanup));
+                match on_error {
+                    OnError::Discard => core.mark_discard_only(),
+                    OnError::RecoverExplicitly => stage_named_statement_closes_for_recovery(
+                        transport,
+                        core,
+                        std::iter::once(name),
+                        query_limits,
+                    ),
+                    OnError::DrainToReady => {
+                        if let Err(cleanup) = Box::pin(close_named_statements_raw(
+                            transport,
+                            core,
+                            std::iter::once(name),
+                            options,
+                        ))
+                        .await
+                        {
+                            core.mark_discard_only();
+                            return Err(management_cleanup(err, cleanup));
+                        }
+                    }
                 }
                 let _ = DropGuard::dismiss(pending);
                 return Err(err);
@@ -879,74 +1127,218 @@ pub(crate) async fn prepare_single<T: WireTransport>(
         registry.unnamed = Some((id, metadata_bytes));
         0
     };
+    stmt.slot_idx = slot_idx;
 
     let _ = DropGuard::dismiss(pending);
-    Ok(PreparedStatement {
-        conn_id: registry.conn_id,
-        id,
-        slot_idx,
-        name,
-        storage,
-        param_oids,
-        layout,
-        has_rows,
-        result_formats,
-        metadata_bytes,
-    })
+    Ok(stmt)
+}
+
+fn encode_statement_closes_step<T, I>(transport: &mut T, names: I) -> Result<usize, Error>
+where
+    T: WireTransport,
+    I: Iterator<Item = StatementName>,
+{
+    let tr = transport.as_transport_mut();
+    tr.discard_staged();
+    let raw_max = tr.max_request_len();
+    let (stage, read_offset) = tr.stage_with_read_offset();
+    let max_req = read_offset.saturating_add(raw_max);
+    let mut count = 0_usize;
+    for name in names {
+        encode_close_statement_validated(stage, name.as_bytes(), max_req)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    encode_sync(stage, max_req)?;
+    Ok(count)
+}
+
+fn try_stage_statement_closes<T, I>(transport: &mut T, names: I) -> Result<usize, Error>
+where
+    T: WireTransport,
+    I: Iterator<Item = StatementName> + Clone,
+{
+    let first_attempt = encode_statement_closes_step(transport, names.clone()).and_then(|count| {
+        if count > 0 {
+            transport.as_transport_mut().commit_staged()?;
+        }
+        Ok(count)
+    });
+    match first_attempt {
+        Ok(count) => {
+            if count > 0 {
+                transport.as_transport_mut().clear_optimistic_recv();
+            }
+            Ok(count)
+        }
+        Err(Error::Limit(_)) if transport.as_transport().has_committed_tail() => {
+            let tr = transport.as_transport_mut();
+            tr.discard_staged();
+            tr.tx_mut().seal_committed_tail()?;
+            let retry = encode_statement_closes_step(transport, names).and_then(|count| {
+                if count > 0 {
+                    transport.as_transport_mut().commit_staged()?;
+                }
+                Ok(count)
+            });
+            match retry {
+                Ok(count) => {
+                    if count > 0 {
+                        transport.as_transport_mut().clear_optimistic_recv();
+                    }
+                    Ok(count)
+                }
+                Err(err) => {
+                    transport.as_transport_mut().discard_staged();
+                    Err(err)
+                }
+            }
+        }
+        Err(err) => {
+            transport.as_transport_mut().discard_staged();
+            Err(err)
+        }
+    }
+}
+
+async fn stage_and_commit_statement_closes<T, I>(
+    transport: &mut T,
+    names: I,
+) -> Result<usize, Error>
+where
+    T: WireTransport,
+    I: Iterator<Item = StatementName> + Clone,
+{
+    match try_stage_statement_closes(transport, names.clone()) {
+        Ok(count) => Ok(count),
+        Err(Error::Busy | Error::Limit(_)) if transport.as_transport().has_tx_unsent() => {
+            let tr = transport.as_transport_mut();
+            tr.discard_staged();
+            tr.flush_sends_after_owner_check().await?;
+            try_stage_statement_closes(transport, names)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cold]
+fn stage_single_prepare_close_for_recovery<T: WireTransport>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    name: StatementName,
+    limits: QueryLimits,
+) {
+    if try_stage_statement_closes(transport, std::iter::once(name)).is_ok() {
+        core.submitted_prepare_cleanup_close();
+        let mut recovery = limits;
+        recovery.max_control_messages = recovery.max_control_messages.saturating_mul(2).max(2);
+        core.record_recovery_limits(recovery);
+    } else {
+        core.mark_discard_only();
+    }
+}
+
+#[cold]
+fn stage_named_statement_closes_for_recovery<T, I>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    names: I,
+    limits: QueryLimits,
+) where
+    T: WireTransport,
+    I: IntoIterator<Item = StatementName>,
+    I::IntoIter: Clone,
+{
+    match try_stage_statement_closes(transport, names.into_iter()) {
+        Ok(0) => {}
+        Ok(count) => {
+            core.submitted_closes(count);
+            let mut recovery = limits;
+            recovery.max_control_messages = recovery
+                .max_control_messages
+                .saturating_mul(count)
+                .max(count);
+            core.record_recovery_limits(recovery);
+        }
+        Err(_) => {
+            core.mark_discard_only();
+        }
+    }
 }
 
 /// 关闭因本地限额或批预备失败而在服务端残留的命名语句，避免连接上泄漏孤儿语句。
 #[cold]
-async fn close_named_statements_raw<T: WireTransport>(
+async fn close_named_statements_raw<T, I>(
     transport: &mut T,
     core: &mut ProtocolCore,
-    names: &[StatementName],
-    scheduling: ExecutionScheduling,
-) -> Result<(), Error> {
-    if names.is_empty() {
+    names: I,
+    options: crate::QueryOptions,
+) -> Result<(), Error>
+where
+    T: WireTransport,
+    I: IntoIterator<Item = StatementName>,
+    I::IntoIter: Clone,
+{
+    let iter = names.into_iter();
+    if iter.clone().next().is_none() {
         return Ok(());
     }
-    let tr = transport.as_transport_mut();
+    let tr = transport.as_transport();
     if core.broken || core.discard_only || tr.is_broken() {
         return Err(Error::Broken);
     }
-    let max_req = tr.max_request_len();
-    tr.discard_staged();
-    for name in names {
-        if let Err(err) = encode_close_statement_validated(tr.stage_mut(), name.as_bytes(), max_req)
-        {
-            tr.discard_staged();
-            return Err(err);
-        }
-    }
-    if let Err(err) =
-        encode_sync(tr.stage_mut(), max_req).and_then(|()| tr.commit_staged().map(|_| ()))
-    {
-        tr.discard_staged();
-        return Err(err);
-    }
-    await_statement_closes(transport, core, names.len(), scheduling).await
+    let count = stage_and_commit_statement_closes(transport, iter).await?;
+    await_statement_closes(transport, core, count, options).await
 }
 
 async fn await_statement_closes<T: WireTransport>(
     transport: &mut T,
     core: &mut ProtocolCore,
     count: usize,
-    scheduling: ExecutionScheduling,
+    options: crate::QueryOptions,
 ) -> Result<(), Error> {
     core.submitted_closes(count);
-    let mut quantum = ExecutionQuantum::new(scheduling);
+    let on_error = options.on_error;
+    let limits = options.limits;
+    let mut guard = DropGuard::new(core, |core| {
+        if core.remaining_boundaries > 0 && !core.broken && !core.discard_only {
+            if on_error == OnError::Discard {
+                core.mark_discard_only();
+            } else {
+                let mut recovery = limits;
+                recovery.max_control_messages = recovery
+                    .max_control_messages
+                    .saturating_mul(count)
+                    .max(count);
+                core.record_recovery_limits(recovery);
+            }
+        }
+    });
+    let mut quantum = ExecutionQuantum::new(options.scheduling);
     let mut completion = DrainCompletion::default();
-    let management = core.management_drain(0, false);
-    drain_management_to_ready(
+    let management = ManagementDrain {
+        limit: limits.max_control_messages,
+        spent: 0,
+        seen_nonfatal_error: false,
+    };
+    let res = drain_management_to_ready(
         transport,
-        core,
-        QueryLimits::short_queries(),
+        &mut guard,
+        limits,
         &mut quantum,
         Some(&mut completion),
         management,
     )
-    .await?;
+    .await;
+    if let Err(err) = res {
+        if on_error == OnError::Discard {
+            guard.mark_discard_only();
+        }
+        return Err(err);
+    }
+    drop(guard);
     if let Some(error) = completion.error {
         return Err(Error::Database(error));
     }
@@ -956,14 +1348,16 @@ async fn await_statement_closes<T: WireTransport>(
 /// 单次提交批量流水线预备多条命名语句（每条附带独立 `Sync` 隔离单条 SQL 错误；发送前校验总语句与元数据预算）。
 ///
 /// 全批验证通过后才原子提交进本地注册表；若任一条失败，自动关闭同批已在服务端创建成功的命名语句，避免孤儿语句泄漏。
-pub(crate) async fn prepare_batch<T: WireTransport>(
+pub(crate) async fn prepare_batch<const PREVALIDATED: bool, T: WireTransport>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     specs: &[PrepareSpec<'_>],
-    query_limits: QueryLimits,
-    scheduling: ExecutionScheduling,
+    options: crate::QueryOptions,
 ) -> Result<Vec<PreparedStatement>, Error> {
+    let query_limits = options.limits;
+    let scheduling = options.scheduling;
+    let on_error = options.on_error;
     transport.as_transport().check_owner()?;
     let tr = transport.as_transport_mut();
     if core.broken || core.discard_only || tr.is_broken() {
@@ -971,6 +1365,9 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
     }
     if core.has_pending_exchange() {
         return Err(Error::Busy);
+    }
+    if !PREVALIDATED {
+        query_limits.validate()?;
     }
     core.sync_statements(registry);
     if specs.is_empty() {
@@ -986,34 +1383,35 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
 
     let mut results: Vec<PreparedStatement> = Vec::new();
     results.try_reserve_exact(specs.len())?;
-    let start_id = registry.allocate_id_range(specs.len())?;
-    let max_req = tr.max_request_len();
+    let (start_id, next_id) = registry.peek_id_range(specs.len())?;
     tr.discard_staged();
-
-    for (idx, spec) in specs.iter().enumerate() {
-        let id = start_id.saturating_add(u64::try_from(idx).unwrap_or(0));
-        let name = StatementName::numbered(id);
-        let enc_res = encode_parse_validated(
-            tr.stage_mut(),
-            name.as_bytes(),
-            spec.sql,
-            spec.param_types,
-            max_req,
-        )
-        .and_then(|()| {
-            encode_describe_statement_validated(tr.stage_mut(), name.as_bytes(), max_req)
-        })
-        .and_then(|()| encode_sync(tr.stage_mut(), max_req));
-        if let Err(err) = enc_res {
-            tr.discard_staged();
-            return Err(err);
+    let raw_max = tr.max_request_len();
+    let batch_enc_res = {
+        let (stage, read_offset) = tr.stage_with_read_offset();
+        let max_req = read_offset.saturating_add(raw_max);
+        let mut res = Ok(());
+        for (idx, spec) in specs.iter().enumerate() {
+            let id = start_id.saturating_add(u64::try_from(idx).unwrap_or(0));
+            let name = StatementName::numbered(id);
+            res =
+                encode_parse_validated(stage, name.as_bytes(), spec.sql, spec.param_types, max_req)
+                    .and_then(|()| {
+                        encode_describe_statement_validated(stage, name.as_bytes(), max_req)
+                    })
+                    .and_then(|()| encode_sync(stage, max_req));
+            if res.is_err() {
+                break;
+            }
         }
+        res
     }
-
-    if let Err(err) = tr.commit_staged() {
+    .and_then(|()| tr.commit_staged().map(|_| ()));
+    if let Err(err) = batch_enc_res {
         tr.discard_staged();
         return Err(err);
     }
+    registry.next_id = next_id;
+    tr.clear_optimistic_recv();
     core.submitted_prepares(specs.len());
     let mut pending = DropGuard::new(core, ProtocolCore::mark_discard_only);
     let core = &mut **pending;
@@ -1045,16 +1443,15 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
         let target_remaining = core.remaining_boundaries.saturating_sub(1);
         while core.remaining_boundaries > target_remaining {
             if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(transport.as_transport().owner())
-                    .await?;
+                yield_on_transport(&mut quantum, transport, core).await?;
             }
             let suspended = transport
                 .as_transport_mut()
                 .next_frame_after_owner_check()
-                .await?;
+                .await
+                .inspect_err(|_| core.mark_broken())?;
             quantum.refill_if(suspended);
-            if core.remaining_boundaries > target_remaining && !quantum.is_exhausted() {
+            if core.remaining_boundaries > target_remaining {
                 let mut stop = BatchStop::None;
                 let drain_res = transport.as_transport_mut().drain_buffered_frames(|frame| {
                     let tag = frame.tag;
@@ -1169,8 +1566,12 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
                     }
 
                     quantum.spend_bytes(frame_len);
-                    if let Err(err) = core.charge_management(&mut controls, tag, had_nonfatal_error)
-                    {
+                    if let Err(err) = core.charge_control_limit(
+                        query_limits.max_control_messages,
+                        &mut controls,
+                        tag,
+                        had_nonfatal_error,
+                    ) {
                         stop = BatchStop::Immediate(err);
                         return DrainAction::ConsumeAndStop;
                     }
@@ -1198,6 +1599,11 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
         }
 
         if let Some(err) = item_err {
+            if on_error == OnError::Discard {
+                core.mark_discard_only();
+                let _ = DropGuard::dismiss(pending);
+                return Err(first_error.unwrap_or(err));
+            }
             if parsed {
                 unregistered_to_close.try_reserve(1)?;
                 unregistered_to_close.push(name);
@@ -1230,8 +1636,7 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
         let meta = remaining_meta
             .saturating_sub(column_budget)
             .saturating_add(layout.metadata_bytes());
-        remaining_meta = remaining_meta.saturating_sub(meta);
-        results.push(PreparedStatement {
+        match PreparedStatement::build(PreparedStatementParts {
             conn_id: registry.conn_id,
             id,
             slot_idx: 0,
@@ -1242,7 +1647,24 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
             has_rows,
             result_formats: spec_formats.clone(),
             metadata_bytes: meta,
-        });
+        }) {
+            Ok(stmt) => {
+                remaining_meta = remaining_meta.saturating_sub(meta);
+                results.push(stmt);
+            }
+            Err(err) => {
+                if on_error == OnError::Discard {
+                    core.mark_discard_only();
+                    let _ = DropGuard::dismiss(pending);
+                    return Err(first_error.unwrap_or(err));
+                }
+                unregistered_to_close.try_reserve(1)?;
+                unregistered_to_close.push(name);
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
     }
 
     if first_error.is_none()
@@ -1252,58 +1674,78 @@ pub(crate) async fn prepare_batch<T: WireTransport>(
     }
 
     if let Some(err) = first_error {
-        let mut names_to_close = Vec::new();
-        let total_close = results.len().saturating_add(unregistered_to_close.len());
-        if names_to_close.try_reserve_exact(total_close).is_ok() {
-            for stmt in &results {
-                names_to_close.push(stmt.name);
-            }
-            names_to_close.extend_from_slice(&unregistered_to_close);
-            if !names_to_close.is_empty() {
-                if let Err(cleanup) = Box::pin(close_named_statements_raw(
-                    transport,
-                    core,
-                    &names_to_close,
-                    scheduling,
-                ))
-                .await
-                {
-                    core.mark_discard_only();
-                    return Err(management_cleanup(err, cleanup));
-                }
-            } else if transport.as_transport().has_unsent()
-                && let Err(cleanup) = transport
-                    .as_transport_mut()
-                    .flush_sends_after_owner_check()
-                    .await
-            {
+        match on_error {
+            OnError::Discard => {
                 core.mark_discard_only();
-                return Err(management_cleanup(err, cleanup));
+                let _ = DropGuard::dismiss(pending);
+                return Err(err);
             }
-        } else {
-            core.mark_discard_only();
+            OnError::RecoverExplicitly => {
+                let total_close = results.len().saturating_add(unregistered_to_close.len());
+                if total_close > 0 {
+                    let names_iter = results
+                        .iter()
+                        .map(|s| s.name)
+                        .chain(unregistered_to_close.iter().copied());
+                    stage_named_statement_closes_for_recovery(
+                        transport,
+                        core,
+                        names_iter,
+                        query_limits,
+                    );
+                } else if core.remaining_boundaries > 0 || transport.as_transport().has_unsent() {
+                    core.record_recovery_limits(query_limits);
+                }
+                let _ = DropGuard::dismiss(pending);
+                return Err(err);
+            }
+            OnError::DrainToReady => {
+                let total_close = results.len().saturating_add(unregistered_to_close.len());
+                if total_close > 0 {
+                    let names_iter = results
+                        .iter()
+                        .map(|s| s.name)
+                        .chain(unregistered_to_close.iter().copied());
+                    if let Err(cleanup) = Box::pin(close_named_statements_raw(
+                        transport, core, names_iter, options,
+                    ))
+                    .await
+                    {
+                        core.mark_discard_only();
+                        return Err(management_cleanup(err, cleanup));
+                    }
+                } else {
+                    let err = flush_trailing_sends_with_error(transport, core, err).await;
+                    let _ = DropGuard::dismiss(pending);
+                    return Err(err);
+                }
+                let _ = DropGuard::dismiss(pending);
+                return Err(err);
+            }
         }
-        let _ = DropGuard::dismiss(pending);
-        return Err(err);
     }
 
     flush_trailing_sends(transport, core, None).await?;
     // 全部预备与预算校验通过后再原子提交注册表，彻底消除失败批次导致的注册表脏写与回滚。
     for stmt in &mut results {
-        stmt.slot_idx = registry.register(stmt.id, stmt.metadata_bytes)?;
+        stmt.slot_idx = registry.register(stmt.id, stmt.metadata_bytes())?;
     }
     let _ = DropGuard::dismiss(pending);
     Ok(results)
 }
 
 /// 关闭单条或多条命名预备语句（在 `FailedTransaction` 下同样合法执行，连接与事务保持对称）。
-pub(crate) async fn close_statements<T: WireTransport>(
+pub(crate) async fn close_statements<const PREVALIDATED: bool, T, S>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
-    statements: &[&PreparedStatement],
-    scheduling: ExecutionScheduling,
-) -> Result<(), Error> {
+    statements: &[S],
+    options: crate::QueryOptions,
+) -> Result<(), Error>
+where
+    T: WireTransport,
+    S: std::borrow::Borrow<PreparedStatement>,
+{
     transport.as_transport().check_owner()?;
     let tr = transport.as_transport_mut();
     if core.broken || core.discard_only || tr.is_broken() {
@@ -1312,39 +1754,32 @@ pub(crate) async fn close_statements<T: WireTransport>(
     if core.has_pending_exchange() {
         return Err(Error::Busy);
     }
+    if !PREVALIDATED {
+        options.validate()?;
+    }
     core.sync_statements(registry);
     if statements.is_empty() {
         return Ok(());
     }
 
-    for stmt in statements {
-        registry.check_owner(stmt)?;
+    for item in statements {
+        registry.check_owner(item.borrow())?;
     }
 
-    let max_req = tr.max_request_len();
-    tr.discard_staged();
-    for stmt in statements {
-        if let Err(err) =
-            encode_close_statement_validated(tr.stage_mut(), stmt.name.as_bytes(), max_req)
-        {
-            tr.discard_staged();
-            return Err(err);
-        }
-    }
-    if let Err(err) =
-        encode_sync(tr.stage_mut(), max_req).and_then(|()| tr.commit_staged().map(|_| ()))
-    {
-        tr.discard_staged();
-        return Err(err);
-    }
+    let count = stage_and_commit_statement_closes(
+        transport,
+        statements.iter().map(|item| item.borrow().name),
+    )
+    .await?;
     // Close 已经进入发送队列。即使等待响应的 Future 被取消，也不能再次使用这些句柄。
-    for stmt in statements {
+    for item in statements {
+        let stmt = item.borrow();
         match stmt.storage {
             PreparedStatementStorage::Named => registry.remove(stmt.slot_idx, stmt.id),
             PreparedStatementStorage::Unnamed => registry.invalidate_unnamed(),
         }
     }
-    await_statement_closes(transport, core, statements.len(), scheduling).await
+    await_statement_closes(transport, core, count, options).await
 }
 
 #[cfg(test)]

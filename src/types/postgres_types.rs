@@ -5,7 +5,7 @@ use bytes::BytesMut;
 
 use super::{CodecError, EncodedValue, Format, Oid, RawValue, check_storage_length};
 
-/// 使用 `postgres-types::FromSql` 解码原始列值（支持文本与二进制格式中的 SQL NULL）。
+/// 使用 `postgres-types::FromSql` 解码原始列值（`FromSql` 仅定义二进制非空载荷解码，SQL NULL 同时支持文本与二进制格式）。
 #[inline]
 pub fn decode_postgres<'a, T: FromSql<'a>>(
     ty: &Type,
@@ -18,7 +18,13 @@ pub fn decode_postgres<'a, T: FromSql<'a>>(
         });
     }
     match value.bytes {
-        None => T::from_sql_null(ty).map_err(CodecError::Conversion),
+        None => T::from_sql_null(ty).map_err(|err| {
+            if err.is::<::postgres_types::WasNull>() {
+                CodecError::UnexpectedNull
+            } else {
+                CodecError::Conversion(err)
+            }
+        }),
         Some(bytes) => {
             if value.format != Format::Binary {
                 return Err(CodecError::WrongType {
@@ -49,8 +55,12 @@ pub fn encode_postgres<T: ToSql>(
             format,
         });
     }
-    // 先零分配构造空缓冲，使 `IsNull::Yes`（如 `Option::None`）不产生任何堆分配。
-    let mut buf = BytesMut::new();
+    // `max_bytes >= 64` 时延迟至非空编码阶段按需分配，令 SQL NULL 零堆分配；小预算时按 `max_bytes` 预留避免默认块分配超限。
+    let mut buf = if max_bytes >= 64 {
+        BytesMut::new()
+    } else {
+        BytesMut::with_capacity(max_bytes)
+    };
     match value.to_sql(ty, &mut buf).map_err(CodecError::Conversion)? {
         IsNull::Yes => Ok(EncodedValue::null(Oid(ty.oid()), format)),
         IsNull::No => {

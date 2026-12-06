@@ -1,7 +1,10 @@
-// 验证 Go 客户端对 PostgreSQL Unix 域套接字路径与端口的解析规则。
+// 验证 Go 客户端对 PostgreSQL Unix 域套接字路径、端口与命令行帮助参数的解析规则。
 package main
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func TestParseUnixEndpoint(t *testing.T) {
 	dir, port, err := parseUnixEndpoint("/var/run/postgresql/.s.PGSQL.55432")
@@ -32,5 +35,37 @@ func TestParseUnixEndpoint(t *testing.T) {
 		if _, _, err := parseUnixEndpoint(bad); err == nil {
 			t.Fatalf("非法路径 %q 应当被拒绝", bad)
 		}
+	}
+}
+
+func TestCheckCLIHelpOrArity(t *testing.T) {
+	wantUsage := "用法：compare-pgx [-h | --help | <连接数> <每连接在途> <测量秒数> [预热秒数]]；环境变量见 bench-compare/README.md\n"
+
+	for _, flag := range []string{"-h", "--help"} {
+		var stdout, stderr bytes.Buffer
+		code, handled := checkCLIHelpOrArity([]string{"compare-pgx", flag}, &stdout, &stderr)
+		if !handled || code != 0 || stdout.String() != wantUsage || stderr.Len() != 0 {
+			t.Fatalf("独立 %s 处理不符：handled=%v code=%d stdout=%q stderr=%q", flag, handled, code, stdout.String(), stderr.String())
+		}
+	}
+
+	for _, bad := range [][]string{
+		{"compare-pgx"},
+		{"compare-pgx", "-h", "1", "1", "1"},
+		{"compare-pgx", "1", "1", "--help"},
+		{"compare-pgx", "1", "1", "1", "0", "--help"},
+		{"compare-pgx", "1", "1", "1", "0", "9"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code, handled := checkCLIHelpOrArity(bad, &stdout, &stderr)
+		if !handled || code != 2 || stdout.Len() != 0 || stderr.String() != wantUsage {
+			t.Fatalf("错误参数 %v 处理不符：handled=%v code=%d stdout=%q stderr=%q", bad, handled, code, stdout.String(), stderr.String())
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code, handled := checkCLIHelpOrArity([]string{"compare-pgx", "1", "1", "5"}, &stdout, &stderr)
+	if handled || code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("合法四参数不应提前拦截：handled=%v code=%d", handled, code)
 	}
 }

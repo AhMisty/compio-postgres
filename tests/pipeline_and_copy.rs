@@ -1,4 +1,5 @@
 //! 双环流水线引擎（合并暂存、停止接纳与组模式错误恢复）、`OwnedBatch` 复用与 `COPY IN/OUT` 契约测试。
+#![forbid(unsafe_code)]
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -747,7 +748,11 @@ fn buffered_streams_require_the_owner_and_early_copy_finish_reports_server_outco
 fn copy_in_send_stream_coalesces_ready_chunks_and_flushes_on_pending() {
     use std::{
         pin::pin,
-        task::{Context, Poll},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Waker},
     };
 
     use futures_core::Stream;
@@ -759,6 +764,8 @@ fn copy_in_send_stream_coalesces_ready_chunks_and_flushes_on_pending() {
 
     struct ScriptedStream {
         steps: std::collections::VecDeque<Step>,
+        released: Arc<AtomicBool>,
+        parked_waker: Arc<Mutex<Option<Waker>>>,
     }
 
     impl Stream for ScriptedStream {
@@ -772,21 +779,58 @@ fn copy_in_send_stream_coalesces_ready_chunks_and_flushes_on_pending() {
                 None => Poll::Ready(None),
                 Some(Step::Ready(bytes)) => Poll::Ready(Some(Ok(bytes))),
                 Some(Step::PendingOnce) => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
+                    if !self.released.load(Ordering::Acquire) {
+                        self.steps.push_front(Step::PendingOnce);
+                        *self.parked_waker.lock().unwrap() = Some(cx.waker().clone());
+                        if !self.released.load(Ordering::Acquire) {
+                            return Poll::Pending;
+                        }
+                        let _ = self.steps.pop_front();
+                    }
+                    self.poll_next(cx)
                 }
             }
         }
     }
 
     run_local(async {
-        let peer = MockPeer::start(|sock| {
+        let released = Arc::new(AtomicBool::new(false));
+        let parked_waker = Arc::new(Mutex::new(None::<Waker>));
+        let peer_released = Arc::clone(&released);
+        let peer_waker = Arc::clone(&parked_waker);
+
+        let peer = MockPeer::start(move |sock| {
             complete_pg19_startup(sock)?;
             assert_eq!(read_frontend_msg(sock)?.0, b'Q');
             sock.write_all(&msg_copy_in_response(0, &[0]))?;
 
             let mut received = Vec::new();
             let mut frames = 0_usize;
+            // 先读齐前 3 块合并与 Pending 刷发出的 "aaabbbccc"，再唤醒挂起的上游流放行 "ddd" 与 "eee"。
+            while frames < 3 {
+                let (tag, payload) = read_frontend_msg(sock)?;
+                assert_eq!(tag, b'd');
+                frames += 1;
+                received.extend_from_slice(&payload);
+            }
+            assert_eq!(received, b"aaabbbccc");
+            peer_released.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + support::IO_DEADLINE;
+            loop {
+                let maybe_waker = peer_waker.lock().unwrap().take();
+                if let Some(waker) = maybe_waker {
+                    waker.wake();
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "等待 ScriptedStream 挂起存入 Waker 超时",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
             loop {
                 let (tag, payload) = read_frontend_msg(sock)?;
                 match tag {
@@ -823,10 +867,11 @@ fn copy_in_send_stream_coalesces_ready_chunks_and_flushes_on_pending() {
                 Step::Ready(b"bbb"),
                 Step::Ready(b"ccc"),
                 Step::PendingOnce,
-                Step::PendingOnce,
                 Step::Ready(b"ddd"),
                 Step::Ready(b"eee"),
             ]),
+            released,
+            parked_waker,
         });
         let sent = copy.send_stream(stream).await.unwrap();
         assert_eq!(sent, 15);
@@ -1249,7 +1294,7 @@ fn copy_out_recover_explicitly_limit_and_large_copy_data_drain() {
 
 /// 流水线接纳、排空与流式 COPY 的边界条件。
 /// 1. `PipelineStage::push` 单条请求独立超过 `max_request_len` 时，不得先发布此前已暂存的合法请求；
-/// 2. 供应方调用 `stage.push()` 后返回 `Pending`/`Exhausted` 必须拒绝为 `Error::InvalidInput`（双模式）；
+/// 2. 供应方调用 `stage.push()` 后返回 `Pending`/`Exhausted` 必须拒绝为 `Error::InvalidInput`（全部三种同步模式）；
 /// 3. 流水线中止排空多在途成员时按在途成员数缩放排空行/字节预算，避免合法大窗误毒化；
 /// 4. 协作自让出后 `pipeline_window` 立即补满窗口深度；
 /// 5. `CopyIn::send_stream` 正确处理 `Pending` 后已提交尾部、`abort()`/`finish()` 尾清理以及协作调度刷新。
@@ -1315,8 +1360,12 @@ fn pipeline_and_copy_in_stream_boundaries() {
         peer.join();
     });
 
-    // 2. 供应方调用 stage.push() 后误返回 Pending/Exhausted 必须在 PerStatement 与 Group 两种模式下拒绝。
-    for use_group in [false, true] {
+    // 2. 供应方调用 stage.push() 后误返回 Pending 或 Exhausted 必须在全部同步模式下拒绝并保持连接空闲。
+    for mode in [
+        SyncMode::PerStatement,
+        SyncMode::Group,
+        SyncMode::GroupStream,
+    ] {
         run_local(async move {
             let peer = MockPeer::start(|sock| {
                 complete_pg19_startup(sock)?;
@@ -1335,31 +1384,34 @@ fn pipeline_and_copy_in_stream_boundaries() {
 
             let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
             let stmt = conn.prepare("SELECT $1::int4").await.unwrap();
-            let opts = if use_group {
-                PipelineOptions::group(
-                    NonZeroUsize::new(2).unwrap(),
-                    ExecutionScheduling::Uninterrupted,
-                )
-            } else {
-                PipelineOptions::per_statement(
-                    NonZeroUsize::new(2).unwrap(),
-                    ExecutionScheduling::Uninterrupted,
-                )
+            let depth = NonZeroUsize::new(2).unwrap();
+            let opts = match mode {
+                SyncMode::PerStatement => {
+                    PipelineOptions::per_statement(depth, ExecutionScheduling::Uninterrupted)
+                }
+                SyncMode::Group => {
+                    PipelineOptions::group(depth, ExecutionScheduling::Uninterrupted)
+                }
+                SyncMode::GroupStream => {
+                    PipelineOptions::group_stream(depth, ExecutionScheduling::Uninterrupted)
+                }
             };
-            let err = conn
-                .pipeline_window(
-                    opts,
-                    |stage| {
-                        let _ = stage.push(&stmt, &[Parameter::from(1_i32)])?;
-                        Ok(PipelineSupply::Pending)
-                    },
-                    |_i, _r| Ok(PipelineControl::Continue),
-                    |_i, _e| Ok(PipelineControl::Continue),
-                )
-                .await
-                .unwrap_err();
-            assert!(matches!(err, Error::InvalidInput(_)));
-            assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+            for bad_supply in [PipelineSupply::Pending, PipelineSupply::Exhausted] {
+                let err = conn
+                    .pipeline_window(
+                        opts,
+                        |stage| {
+                            let _ = stage.push(&stmt, &[Parameter::from(1_i32)])?;
+                            Ok(bad_supply)
+                        },
+                        |_i, _r| Ok(PipelineControl::Continue),
+                        |_i, _e| Ok(PipelineControl::Continue),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::InvalidInput(_)));
+                assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+            }
             conn.close().await.unwrap();
             peer.join();
         });
@@ -1560,7 +1612,7 @@ fn pipeline_and_copy_in_stream_boundaries() {
 
         let mut conn_opts = support::test_connection_options(WireLimits::standard());
         conn_opts.scheduling = ExecutionScheduling::cooperative(NonZeroUsize::new(1).unwrap());
-        let cfg = compio_postgres::TcpConfig::plaintext(
+        let cfg = compio_postgres::TcpConfig::new(
             peer.endpoint,
             "test_user",
             "test_db",
@@ -2976,7 +3028,7 @@ fn copy_buffer_drop_cleanup_and_pipeline_stage_inversion_contracts() {
         Err(Error::Limit(_))
     ));
 
-    // 2. 活跃 CopyIn 句柄未经 finish/fail 直接 drop 必须标记 DiscardOnly。
+    // 2. 活跃 CopyIn 句柄未经 finish/abort 直接 drop 必须标记 DiscardOnly。
     run_local(async {
         let peer = MockPeer::start(|sock| {
             complete_pg19_startup(sock)?;
@@ -3029,7 +3081,7 @@ fn copy_buffer_drop_cleanup_and_pipeline_stage_inversion_contracts() {
         peer.join();
     });
 
-    // 4. PipelineStage::push 协议倒置：未调用 push 却返回 Submitted，以及调用 push 后却返回 Exhausted。
+    // 4. PipelineStage::push 协议倒置：未调用 push 却返回 Submitted 必须在发包前拒绝并保持连接空闲。
     run_local(async {
         let peer = MockPeer::start(|sock| {
             complete_pg19_startup(sock)?;
@@ -3049,7 +3101,7 @@ fn copy_buffer_drop_cleanup_and_pipeline_stage_inversion_contracts() {
             Ok(())
         });
         let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
-        let stmt = conn.prepare("SELECT $1::int4 AS v").await.unwrap();
+        let _stmt = conn.prepare("SELECT $1::int4 AS v").await.unwrap();
         let opts = PipelineOptions::per_statement(
             NonZeroUsize::new(4).unwrap(),
             ExecutionScheduling::Uninterrupted,
@@ -3064,21 +3116,6 @@ fn copy_buffer_drop_cleanup_and_pipeline_stage_inversion_contracts() {
             .await
             .unwrap_err();
         assert!(matches!(err1, Error::InvalidInput(_)));
-        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
-
-        let err2 = conn
-            .pipeline_window(
-                opts,
-                |stage| {
-                    let _ = stage.push(&stmt, &[Parameter::from(1_i32)])?;
-                    Ok(PipelineSupply::Exhausted)
-                },
-                |_, _| Ok(PipelineControl::Continue),
-                |_, _| Ok(PipelineControl::Continue),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err2, Error::InvalidInput(_)));
         assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
         conn.close().await.unwrap();
         peer.join();
@@ -3190,18 +3227,16 @@ fn copy_in_finish_flushes_unsent_copy_done_after_early_server_rejection() {
             complete_pg19_startup(sock)?;
             let (tag, _) = read_frontend_msg(sock)?;
             assert_eq!(tag, b'Q');
-            // 服务端先下发 CopyInResponse，随后模拟在收到 CopyData 后立刻拒绝并提前返回 ErrorResponse + ReadyForQuery。
-            sock.write_all(&msg_copy_in_response(0, &[0]))?;
-            let (tag, _) = read_frontend_msg(sock)?;
-            assert_eq!(tag, b'd');
+            // 单次合并回写 CopyInResponse + ErrorResponse + ReadyForQuery，使客户端在握手接收时即将其缓入用户态 RxBuffer。
             sock.write_all(
                 &[
+                    msg_copy_in_response(0, &[0]),
                     msg_error("ERROR", "23505", "duplicate key during copy"),
                     msg_ready(b'I'),
                 ]
                 .concat(),
             )?;
-            // 客户端在 CoalesceBuffered 下先读到 ErrorResponse+ReadyForQuery，但 finish() 必须刷出尾部 CopyDone。
+            // 客户端在 CoalesceBuffered 下直接命中用户态 RxBuffer 中的 ErrorResponse+ReadyForQuery，finish() 仍必须刷出尾部 CopyDone。
             let (tag, _) = read_frontend_msg(sock)?;
             assert_eq!(tag, b'c');
             // 紧随其后的正常查询与优雅关闭必须成功。
@@ -3217,13 +3252,10 @@ fn copy_in_finish_flushes_unsent_copy_done_after_early_server_rejection() {
             TcpOptions::new(TcpNoDelay::Enabled, SendPolicy::CoalesceBuffered),
         );
         let mut conn = Connection::connect_tcp(cfg).await.unwrap();
-        let mut upload = conn
+        let upload = conn
             .copy_in("COPY items FROM STDIN", CopyInLimits::standard())
             .await
             .unwrap();
-        upload.send(b"1\n").await.unwrap();
-        // 给服务端回发 ErrorResponse + ReadyForQuery 留出短暂入缓冲机会，再提交 CopyDone 并调用 finish()。
-        compio::time::sleep(std::time::Duration::from_millis(20)).await;
         let err = upload.finish().await.unwrap_err();
         assert!(matches!(err, Error::Database(ref dbe) if dbe.code() == "23505"));
         assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
@@ -3349,7 +3381,7 @@ fn coalesce_buffered_pipeline_pushes_refill_batch_before_draining_remaining_rx()
 }
 
 #[test]
-fn copy_in_send_all_and_finish_with_auto_chunks_and_coalesces_copy_done() {
+fn copy_in_send_all_and_send_and_finish_auto_chunks() {
     run_local(async {
         let peer = MockPeer::start(|sock| {
             complete_pg19_startup(sock)?;
@@ -3367,7 +3399,7 @@ fn copy_in_send_all_and_finish_with_auto_chunks_and_coalesces_copy_done() {
                         received.extend_from_slice(&payload);
                     }
                     b'c' => break,
-                    other => panic!("unexpected COPY IN tag: {}", char::from(other)),
+                    other => panic!("未预期的 COPY IN 帧标签：{}", char::from(other)),
                 }
             }
             assert_eq!(received, b"0123456789abcdefghijXYZ\n");
@@ -3385,11 +3417,1581 @@ fn copy_in_send_all_and_finish_with_auto_chunks_and_coalesces_copy_done() {
         let mut copy = conn.copy_in("COPY items FROM STDIN", limits).await.unwrap();
         let n = copy.send_all(b"0123456789a").await.unwrap();
         assert_eq!(n, 11);
-        let done = copy.finish_with(b"bcdefghijXYZ\n").await.unwrap();
+        let done = copy.send_and_finish(b"bcdefghijXYZ\n").await.unwrap();
         assert_eq!(done.rows, 3);
         assert_eq!(done.bytes, 24);
         assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
         conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+fn copy_out_coalesce_buffered_early_error_flushes_request_and_keeps_idle() {
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            // 先接收热身查询 "SELECT 0"，并将 COPY OUT 的提前 ErrorResponse + ReadyForQuery('I') 单次合并回写，
+            // 使客户端在热身接收后即在用户态 RxBuffer 中持有下一轮的提前报错响应。
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(
+                &[
+                    msg_command_complete("SELECT 0"),
+                    msg_ready(b'I'),
+                    msg_error("ERROR", "42P01", "relation missing"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(&[msg_command_complete("SELECT 1"), msg_ready(b'I')].concat())?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let cfg = peer.config_with(
+            WireLimits::standard(),
+            TcpOptions::new(TcpNoDelay::Enabled, SendPolicy::CoalesceBuffered),
+        );
+        let mut conn = Connection::connect_tcp(cfg).await.unwrap();
+        let warm = conn.simple_execute("SELECT 0").await.unwrap();
+        assert_eq!(warm.rows_affected, Some(0));
+        let Err(err) = conn
+            .copy_out("COPY missing_tbl TO STDOUT", CopyOutLimits::standard())
+            .await
+        else {
+            panic!("预期 COPY OUT 返回 42P01 数据库错误");
+        };
+        assert!(matches!(err, Error::Database(ref dbe) if dbe.code() == "42P01"));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        let done = conn.simple_execute("SELECT 1").await.unwrap();
+        assert_eq!(done.rows_affected, Some(1));
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+fn prepared_copy_in_and_out_extended_protocol_and_error_recovery() {
+    run_local(async {
+        let big_payload = vec![b'x'; 80 * 1024];
+        let expected_len = big_payload.len();
+        let peer = MockPeer::start(move |sock| {
+            complete_pg19_startup(sock)?;
+
+            // 1. 预备 COPY items FROM STDIN 语句（Parse + Describe + Sync）。
+            assert_eq!(read_frontend_msg(sock)?.0, b'P');
+            assert_eq!(read_frontend_msg(sock)?.0, b'D');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[]),
+                    support::msg_no_data(),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 2. 预备 COPY items TO STDOUT 语句（Parse + Describe + Sync）。
+            assert_eq!(read_frontend_msg(sock)?.0, b'P');
+            assert_eq!(read_frontend_msg(sock)?.0, b'D');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[]),
+                    support::msg_no_data(),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 3. copy_in_prepared + send_and_finish(80 KiB)：验证在 max_packet_bytes 预算内单帧直写，且紧跟 CopyDone + Sync。
+            assert_eq!(read_frontend_msg(sock)?.0, b'B');
+            assert_eq!(read_frontend_msg(sock)?.0, b'E');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(&[msg_bind_complete(), msg_copy_in_response(0, &[0])].concat())?;
+            let (tag_d, data_payload) = read_frontend_msg(sock)?;
+            assert_eq!(tag_d, b'd');
+            assert_eq!(data_payload.len(), expected_len);
+            assert_eq!(read_frontend_msg(sock)?.0, b'c');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(&[msg_command_complete("COPY 1000"), msg_ready(b'I')].concat())?;
+
+            // 4. copy_in_prepared + abort：验证发出 CopyFail + Sync 并恢复空闲。
+            assert_eq!(read_frontend_msg(sock)?.0, b'B');
+            assert_eq!(read_frontend_msg(sock)?.0, b'E');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(&[msg_bind_complete(), msg_copy_in_response(0, &[0])].concat())?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'f');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(
+                &[
+                    msg_error("ERROR", "57014", "COPY canceled"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 5. copy_out_prepared：验证 Bind + Execute + Sync 启动并消费全部帧。
+            assert_eq!(read_frontend_msg(sock)?.0, b'B');
+            assert_eq!(read_frontend_msg(sock)?.0, b'E');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_copy_out_response(0, &[0]),
+                    msg_copy_data(b"1\ta\n"),
+                    msg_copy_data(b"2\tb\n"),
+                    msg_copy_done(),
+                    msg_command_complete("COPY 2"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let wire = WireLimits {
+            max_request_len: 256 * 1024,
+            ..WireLimits::standard()
+        };
+        let cfg = peer.config_with(
+            wire,
+            TcpOptions::new(TcpNoDelay::Enabled, SendPolicy::BeforeBufferedRead),
+        );
+        let mut conn = Connection::connect_tcp(cfg).await.unwrap();
+        let stmt_in = conn
+            .prepare_with(
+                "COPY items FROM STDIN",
+                &[],
+                compio_postgres::PreparedStatementStorage::Named,
+                compio_postgres::ResultFormats::TEXT,
+            )
+            .await
+            .unwrap();
+        let stmt_out = conn
+            .prepare_with(
+                "COPY items TO STDOUT",
+                &[],
+                compio_postgres::PreparedStatementStorage::Named,
+                compio_postgres::ResultFormats::TEXT,
+            )
+            .await
+            .unwrap();
+
+        let copy_in = conn
+            .copy_in_prepared(&stmt_in, CopyInLimits::standard())
+            .await
+            .unwrap();
+        let done_in = copy_in.send_and_finish(&big_payload).await.unwrap();
+        assert_eq!(done_in.rows, 1000);
+        assert_eq!(done_in.bytes, big_payload.len());
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        let copy_abort = conn
+            .copy_in_prepared(&stmt_in, CopyInLimits::standard())
+            .await
+            .unwrap();
+        copy_abort.abort("cancel test").await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        let copy_out = conn
+            .copy_out_prepared(&stmt_out, CopyOutLimits::standard())
+            .await
+            .unwrap();
+        let mut out_bytes = Vec::new();
+        let done_out = copy_out.collect_into(&mut out_bytes).await.unwrap();
+        assert_eq!(done_out.rows, 2);
+        assert_eq!(out_bytes, b"1\ta\n2\tb\n");
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+fn copy_in_send_buffer_reuses_capacity_and_prepared_with_options_honors_control_budget() {
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            for _ in 0..2 {
+                assert_eq!(read_frontend_msg(sock)?.0, b'P');
+                assert_eq!(read_frontend_msg(sock)?.0, b'D');
+                assert_eq!(read_frontend_msg(sock)?.0, b'S');
+                sock.write_all(
+                    &[
+                        msg_parse_complete(),
+                        msg_param_desc(&[]),
+                        support::msg_no_data(),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )?;
+            }
+
+            // 1. copy_in_prepared_with + 连续 3 次 send_buffer 复用同一 CopyDataBuffer。
+            assert_eq!(read_frontend_msg(sock)?.0, b'B');
+            assert_eq!(read_frontend_msg(sock)?.0, b'E');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(&[msg_bind_complete(), msg_copy_in_response(0, &[0])].concat())?;
+            for expected in [b"r1\n".as_slice(), b"r2\n", b"r3\n"] {
+                let (tag, body) = read_frontend_msg(sock)?;
+                assert_eq!(tag, b'd');
+                assert_eq!(body, expected);
+            }
+            assert_eq!(read_frontend_msg(sock)?.0, b'c');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(&[msg_command_complete("COPY 3"), msg_ready(b'I')].concat())?;
+
+            // 2. copy_out_prepared_with：下载期间收到 3 条 NoticeResponse，按单次 QueryOptions 放宽的 max_control_messages 计费。
+            assert_eq!(read_frontend_msg(sock)?.0, b'B');
+            assert_eq!(read_frontend_msg(sock)?.0, b'E');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            let notice = backend_frame(b'N', b"SNOTICE\0CV0000\0Mprogress\0\0");
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_copy_out_response(0, &[0]),
+                    notice.clone(),
+                    msg_copy_data(b"a\n"),
+                    notice.clone(),
+                    notice,
+                    msg_copy_done(),
+                    msg_command_complete("COPY 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 3. close_statements 批量发送 2 条 Close 与 1 条尾部 Sync。
+            assert_eq!(read_frontend_msg(sock)?.0, b'C');
+            assert_eq!(read_frontend_msg(sock)?.0, b'C');
+            assert_eq!(read_frontend_msg(sock)?.0, b'S');
+            sock.write_all(
+                &[
+                    support::msg_close_complete(),
+                    support::msg_close_complete(),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let mut cfg = peer.config();
+        // 将连接默认控制帧上限压低至 3（仅够 prepare），验证 copy_out_prepared_with 使用单次传入的更高上限。
+        cfg.options.query_limits.max_control_messages = 3;
+        let mut conn = Connection::connect_tcp(cfg).await.unwrap();
+        let stmt_in = conn
+            .prepare_with(
+                "COPY items FROM STDIN",
+                &[],
+                compio_postgres::PreparedStatementStorage::Named,
+                compio_postgres::ResultFormats::TEXT,
+            )
+            .await
+            .unwrap();
+        let stmt_out = conn
+            .prepare_with(
+                "COPY items TO STDOUT",
+                &[],
+                compio_postgres::PreparedStatementStorage::Named,
+                compio_postgres::ResultFormats::TEXT,
+            )
+            .await
+            .unwrap();
+
+        let mut bumped = conn.default_query_options();
+        bumped.limits.max_control_messages = 16;
+        bumped.scheduling = ExecutionScheduling::Uninterrupted;
+
+        let mut buf = CopyDataBuffer::with_capacity(64, 1024).unwrap();
+        let mut copy_in = conn
+            .copy_in_prepared_with(&stmt_in, CopyInLimits::standard(), bumped)
+            .await
+            .unwrap();
+        for chunk in [b"r1\n".as_slice(), b"r2\n", b"r3\n"] {
+            buf.clear();
+            buf.extend_from_slice(chunk).unwrap();
+            assert_eq!(copy_in.send_buffer(&mut buf).await.unwrap(), chunk.len());
+            assert!(buf.is_empty());
+        }
+        let done_in = copy_in.finish().await.unwrap();
+        assert_eq!(done_in.rows, 3);
+        assert_eq!(done_in.bytes, 9);
+
+        let copy_out = conn
+            .copy_out_prepared_with(&stmt_out, CopyOutLimits::standard(), bumped)
+            .await
+            .unwrap();
+        let mut out = Vec::with_capacity(16);
+        let done_out = copy_out.collect_into(&mut out).await.unwrap();
+        assert_eq!(done_out.rows, 1);
+        assert_eq!(out, b"a\n");
+
+        conn.close_statements(&[stmt_in, stmt_out]).await.unwrap();
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+fn recycled_pipeline_collect_into_enforces_updated_max_result_bytes_and_preserves_batches_across_errors()
+ {
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("payload", Oid::BYTEA, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            let payload_64 = [b'x'; 64];
+            // 第 1 轮：12 条全部成功（每条 64 字节）。
+            for _ in 0..12 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+            }
+            let mut r1 = Vec::new();
+            for _ in 0..12 {
+                r1.extend_from_slice(&msg_bind_complete());
+                r1.extend_from_slice(&msg_data_row(&[Some(&payload_64)]));
+                r1.extend_from_slice(&msg_command_complete("SELECT 1"));
+                r1.extend_from_slice(&msg_ready(b'I'));
+            }
+            sock.write_all(&r1)?;
+
+            // 第 2 轮：前 10 条返回非致命 SQL 错误，后 2 条返回成功，验证连续错误成员不丢弃可复用的 OwnedBatch。
+            for _ in 0..12 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+            }
+            let mut r2 = Vec::new();
+            for idx in 0..12 {
+                r2.extend_from_slice(&msg_bind_complete());
+                if idx < 10 {
+                    r2.extend_from_slice(&msg_error("ERROR", "22012", "div zero"));
+                } else {
+                    r2.extend_from_slice(&msg_data_row(&[Some(&payload_64)]));
+                    r2.extend_from_slice(&msg_command_complete("SELECT 1"));
+                }
+                r2.extend_from_slice(&msg_ready(b'I'));
+            }
+            sock.write_all(&r2)?;
+
+            // 第 3 轮：收紧单成员上限至 8 字节，必须触发 Limit 并按 DrainToReady 排空。
+            for expected in *b"BES" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_data_row(&[Some(&payload_64)]),
+                    msg_command_complete("SELECT 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 第 4a 轮：以 8 字节上限执行零行结果，使 out 中保留 max_bytes = 8 的复用 OwnedBatch。
+            for expected in *b"BES" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_command_complete("SELECT 0"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 第 4b 轮：复用该小上限 OwnedBatch 并将单成员上限放宽至 4096 字节，必须成功接纳 64 字节载荷。
+            for expected in *b"BES" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_data_row(&[Some(&payload_64)]),
+                    msg_command_complete("SELECT 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt = conn.prepare("SELECT $1").await.unwrap();
+        let p = [Parameter::from(1_i32)];
+        let reqs_12 = [PipelineRequest::new(&stmt, &p); 12];
+        let opts = PipelineOptions::per_statement(
+            NonZeroUsize::new(16).unwrap(),
+            ExecutionScheduling::Uninterrupted,
+        );
+
+        let mut out = Vec::new();
+        conn.pipeline_collect_into(&reqs_12, opts, 4096, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 12);
+
+        conn.pipeline_collect_into(&reqs_12, opts, 4096, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 12);
+        assert!(matches!(out[0], PipelineItemOutcome::DatabaseError(_)));
+        assert!(matches!(out[9], PipelineItemOutcome::DatabaseError(_)));
+        assert!(matches!(&out[10], PipelineItemOutcome::Success { rows, .. } if rows.len() == 1));
+        assert!(matches!(&out[11], PipelineItemOutcome::Success { rows, .. } if rows.len() == 1));
+
+        // 第 3 轮：先放回一条大上限复用的 Success，再以更严格上限 8 字节运行单条请求，必须拦截而非沿用旧上限。
+        out.swap(0, 11);
+        out.truncate(1);
+        let reqs_1 = [PipelineRequest::new(&stmt, &p)];
+        let tight_err = conn
+            .pipeline_collect_into(&reqs_1, opts, 8, &mut out)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(tight_err, Error::Limit(_)),
+            "复用批次收紧上限后必须拦截超限行，实际为 {tight_err:?}"
+        );
+        assert!(out.is_empty());
+
+        // 第 4 轮：先以 8 字节小上限跑零行查询在 out 中留下 max_bytes=8 的 OwnedBatch，
+        // 再以 4096 字节大上限原地复用该批次接纳 64 字节载荷，验证 reconfigure_for_reuse 真正放宽上限。
+        conn.pipeline_collect_into(&reqs_1, opts, 8, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            PipelineItemOutcome::Success { rows, .. } => {
+                assert!(rows.is_empty());
+                assert_eq!(rows.max_bytes(), 8);
+            }
+            other => panic!("预期零行 Success，实际 {other:?}"),
+        }
+        conn.pipeline_collect_into(&reqs_1, opts, 4096, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            PipelineItemOutcome::Success { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows.max_bytes(), 4096);
+            }
+            other => panic!("预期放宽上限后的单行 Success，实际 {other:?}"),
+        }
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证：
+/// 1. `CopyIn` 在启动阶段（`CopyInResponse` 前）与完成阶段（`CopyDone` 后）遇到非致命 SQL `ErrorResponse` 时，
+///    由于服务端已在同包发出 `ReadyForQuery('Z')`，无论 `OnError::{Discard, RecoverExplicitly, DrainToReady}` 均消费 `'Z'` 并保持 `ProtocolIdle`；
+/// 2. `AllocationPolicy::Fixed` 的预分配 `OwnedBatch` 在复用时若 `reserved_bytes() > max_bytes`，必须返回 `Error::Limit` 且不释放调用方固定内存；
+/// 3. `CopyIn::is_finished()` 与 `CopyOut::is_finished()` 对称反映流完结状态，预备 `CopyIn` 上传中途提前报错自动补发 `Sync`，且事务内对称支持 `copy_in_prepared[_with]` 与 `copy_out_prepared[_with]`。
+#[test]
+fn copy_in_startup_and_done_errors_fixed_batch_reuse_and_is_finished_contracts() {
+    use compio_postgres::{QueryLimits, QueryOptions};
+
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+
+            // 预备 COPY FROM STDIN、COPY TO STDOUT 与 SELECT 三条语句。
+            for _ in 0..2 {
+                for expected in *b"PDS" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_parse_complete(),
+                        msg_param_desc(&[]),
+                        backend_frame(b'n', b""),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )?;
+            }
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 1. 三种 OnError 下各自验证简单协议与预备协议的启动期错误（42P01）+ CopyDone 后约束错误（23505）。
+            for _ in 0..3 {
+                // 简单协议启动失败：Q -> Error + Ready('I')
+                assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+                sock.write_all(
+                    &[msg_error("ERROR", "42P01", "no table"), msg_ready(b'I')].concat(),
+                )?;
+
+                // 预备协议启动失败：B E S -> BindComplete + Error + Ready('I')
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_bind_complete(),
+                        msg_error("ERROR", "42P01", "no table"),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )?;
+
+                // 预备协议 CopyDone 后唯一约束失败：B E S -> BindComplete + CopyInResponse；d + c + S -> Error + Ready('I')
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(&[msg_bind_complete(), msg_copy_in_response(0, &[0])].concat())?;
+                assert_eq!(read_frontend_msg(sock)?.0, b'd');
+                assert_eq!(read_frontend_msg(sock)?.0, b'c');
+                assert_eq!(read_frontend_msg(sock)?.0, b'S');
+                sock.write_all(
+                    &[msg_error("ERROR", "23505", "dup key"), msg_ready(b'I')].concat(),
+                )?;
+            }
+
+            // 1b. 预备 CopyIn 上传中途收到服务端提前 ErrorResponse（DrainToReady 与 RecoverExplicitly）：
+            // 客户端发现缓冲 ErrorResponse 后标记 is_finished() == true 并补发 'S'，对端收到 'd' + 'S' 后回发 Ready('I')。
+            for _ in 0..2 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_bind_complete(),
+                        msg_copy_in_response(0, &[0]),
+                        msg_error("ERROR", "23505", "mid upload dup"),
+                    ]
+                    .concat(),
+                )?;
+                assert_eq!(read_frontend_msg(sock)?.0, b'd');
+                assert_eq!(read_frontend_msg(sock)?.0, b'S');
+                sock.write_all(&msg_ready(b'I'))?;
+            }
+
+            // 1c. 事务内 tx.copy_in_prepared[_with] 与 tx.copy_out_prepared[_with]。
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(&[msg_command_complete("BEGIN"), msg_ready(b'T')].concat())?;
+            for _ in 0..2 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(&[msg_bind_complete(), msg_copy_in_response(0, &[0])].concat())?;
+                assert_eq!(read_frontend_msg(sock)?.0, b'd');
+                assert_eq!(read_frontend_msg(sock)?.0, b'c');
+                assert_eq!(read_frontend_msg(sock)?.0, b'S');
+                sock.write_all(&[msg_command_complete("COPY 1"), msg_ready(b'T')].concat())?;
+            }
+            for _ in 0..2 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_bind_complete(),
+                        msg_copy_out_response(0, &[0]),
+                        msg_copy_data(b"tx_out\n"),
+                        msg_copy_done(),
+                        msg_command_complete("COPY 1"),
+                        msg_ready(b'T'),
+                    ]
+                    .concat(),
+                )?;
+            }
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(&[msg_command_complete("COMMIT"), msg_ready(b'I')].concat())?;
+
+            // 2. CopyOut::is_finished 从 false 过渡到 true。
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(
+                &[
+                    msg_copy_out_response(0, &[0]),
+                    msg_copy_data(b"a\n"),
+                    msg_copy_done(),
+                    msg_command_complete("COPY 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 3. Fixed OwnedBatch 收紧预算拦截（DrainToReady 排空该轮）与 Grow OwnedBatch 放宽预算成功各执行 1 条流水线。
+            for _ in 0..2 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_bind_complete(),
+                        msg_data_row(&[Some(&7_i32.to_be_bytes())]),
+                        msg_command_complete("SELECT 1"),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )?;
+            }
+
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let copy_stmt = conn.prepare("COPY t FROM STDIN").await.unwrap();
+        let copy_out_stmt = conn.prepare("COPY t TO STDOUT").await.unwrap();
+        let sel_stmt = conn.prepare("SELECT 7::int4 AS v").await.unwrap();
+
+        for on_error in [
+            OnError::Discard,
+            OnError::RecoverExplicitly,
+            OnError::DrainToReady,
+        ] {
+            let q_opts = QueryOptions::new(
+                QueryLimits::short_queries(),
+                ExecutionScheduling::Uninterrupted,
+                on_error,
+            );
+            let e1 = conn
+                .copy_in_with("COPY missing FROM STDIN", CopyInLimits::standard(), q_opts)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(e1.sqlstate(), Some("42P01"));
+            assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+            let e2 = conn
+                .copy_in_prepared_with(&copy_stmt, CopyInLimits::standard(), q_opts)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(e2.sqlstate(), Some("42P01"));
+            assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+            let mut cin = conn
+                .copy_in_prepared_with(&copy_stmt, CopyInLimits::standard(), q_opts)
+                .await
+                .unwrap();
+            assert!(!cin.is_finished());
+            cin.send_all(b"1\n").await.unwrap();
+            assert!(!cin.is_finished());
+            let e3 = cin.finish().await.unwrap_err();
+            assert_eq!(e3.sqlstate(), Some("23505"));
+            assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        }
+
+        for on_error in [OnError::DrainToReady, OnError::RecoverExplicitly] {
+            let q_opts = QueryOptions::new(
+                QueryLimits::short_queries(),
+                ExecutionScheduling::Uninterrupted,
+                on_error,
+            );
+            let mut cin = conn
+                .copy_in_prepared_with(&copy_stmt, CopyInLimits::standard(), q_opts)
+                .await
+                .unwrap();
+            assert!(!cin.is_finished());
+            let mid_err = cin.send(b"1\n").await.unwrap_err();
+            assert_eq!(mid_err.sqlstate(), Some("23505"));
+            assert!(cin.is_finished());
+            assert!(matches!(
+                cin.send(b"2\n").await,
+                Err(Error::InvalidInput(_))
+            ));
+            drop(cin);
+            if on_error == OnError::RecoverExplicitly {
+                assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+                conn.recover_to_ready().await.unwrap();
+            }
+            assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        }
+
+        {
+            let tx_opts = QueryOptions::new(
+                QueryLimits::short_queries(),
+                ExecutionScheduling::Uninterrupted,
+                OnError::DrainToReady,
+            );
+            let mut tx = conn.begin().await.unwrap();
+            let cin1 = tx
+                .copy_in_prepared(&copy_stmt, CopyInLimits::standard())
+                .await
+                .unwrap();
+            assert!(!cin1.is_finished());
+            let done1 = cin1.send_and_finish(b"tx1\n").await.unwrap();
+            assert_eq!(done1.rows, 1);
+
+            let cin2 = tx
+                .copy_in_prepared_with(&copy_stmt, CopyInLimits::standard(), tx_opts)
+                .await
+                .unwrap();
+            let done2 = cin2.send_and_finish(b"tx2\n").await.unwrap();
+            assert_eq!(done2.rows, 1);
+
+            let cout1 = tx
+                .copy_out_prepared(&copy_out_stmt, CopyOutLimits::standard())
+                .await
+                .unwrap();
+            let (out1, c1) = cout1.collect().await.unwrap();
+            assert_eq!(out1, b"tx_out\n");
+            assert_eq!(c1.rows, 1);
+
+            let cout2 = tx
+                .copy_out_prepared_with(&copy_out_stmt, CopyOutLimits::standard(), tx_opts)
+                .await
+                .unwrap();
+            let (out2, c2) = cout2.collect().await.unwrap();
+            assert_eq!(out2, b"tx_out\n");
+            assert_eq!(c2.rows, 1);
+
+            tx.commit().await.unwrap();
+            assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        }
+
+        let mut cout = conn
+            .copy_out("COPY t TO STDOUT", CopyOutLimits::standard())
+            .await
+            .unwrap();
+        assert!(!cout.is_finished());
+        assert_eq!(cout.next_chunk().await.unwrap(), Some(&b"a\n"[..]));
+        assert!(!cout.is_finished());
+        assert_eq!(cout.next_chunk().await.unwrap(), None);
+        assert!(cout.is_finished());
+        drop(cout);
+
+        // AllocationPolicy::Fixed 预分配批次在收紧 max_bytes 时返回 Error::Limit。
+        let empty_comp = compio_postgres::QueryCompletion {
+            tag: None,
+            rows_affected: None,
+            rows_returned: 0,
+        };
+        let fixed = OwnedBatch::with_capacity(1024, 2, 64, AllocationPolicy::Fixed).unwrap();
+        let mut out = vec![PipelineItemOutcome::Success {
+            rows: fixed,
+            completion: empty_comp.clone(),
+        }];
+        let pipe_opts =
+            PipelineOptions::per_statement(NonZeroUsize::MIN, ExecutionScheduling::Uninterrupted);
+        let reqs = [PipelineRequest::new(&sel_stmt, &[])];
+        let limit_err = conn
+            .pipeline_collect_into(&reqs, pipe_opts, 16, &mut out)
+            .await
+            .unwrap_err();
+        assert!(matches!(limit_err, Error::Limit(_)));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        assert!(matches!(
+            OwnedBatch::with_capacity(16, 2, 64, AllocationPolicy::Fixed),
+            Err(Error::Limit(_))
+        ));
+        let mut grow_reused = vec![PipelineItemOutcome::Success {
+            rows: OwnedBatch::with_capacity(1024, 2, 64, AllocationPolicy::Grow).unwrap(),
+            completion: empty_comp,
+        }];
+        conn.pipeline_collect_into(&reqs, pipe_opts, 1024, &mut grow_reused)
+            .await
+            .unwrap();
+        assert_eq!(grow_reused.len(), 1);
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证：
+/// 1. `pipeline_window` 在 `.await` 中途被丢弃时记录按在途数放大后的恢复限额，使 `conn.recover_to_ready()` 能排空多成员响应；
+/// 2. `PipelineOptions` 搭配 `OnError::Discard` 在回调报错与中途丢弃时立即标记连接为 `ReuseState::DiscardOnly`。
+#[test]
+fn pipeline_window_discard_policy_and_mid_await_drop_scaled_recovery_limits() {
+    use std::sync::mpsc::sync_channel;
+
+    use compio_postgres::QueryLimits;
+
+    run_local(async {
+        let (tx_read4, rx_read4) = sync_channel::<()>(1);
+        let (tx_reply4, rx_reply4) = sync_channel::<()>(1);
+
+        let peer = MockPeer::start(move |sock| {
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 1. 读取 4 条在途 BES，通知客户端后等待客户端丢弃 pipeline_window Future，再回发共 8 行 + 8 条控制帧的批量响应。
+            for _ in 0..4 {
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+            }
+            tx_read4.send(()).map_err(std::io::Error::other)?;
+            rx_reply4
+                .recv_timeout(support::IO_DEADLINE)
+                .map_err(std::io::Error::other)?;
+            let mut reply4 = Vec::new();
+            for i in 0..4_i32 {
+                reply4.extend_from_slice(&msg_bind_complete());
+                reply4.extend_from_slice(&msg_data_row(&[Some(&i.to_be_bytes())]));
+                reply4.extend_from_slice(&msg_data_row(&[Some(&(i + 100).to_be_bytes())]));
+                reply4.extend_from_slice(&msg_command_complete("SELECT 2"));
+                reply4.extend_from_slice(&msg_ready(b'I'));
+            }
+            sock.write_all(&reply4)?;
+
+            // 2. 排空恢复后正常点查 1 次。
+            for expected in *b"BES" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_data_row(&[Some(&77_i32.to_be_bytes())]),
+                    msg_command_complete("SELECT 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 3. OnError::Discard 回调报错：不发起额外同步，直接本地关闭。
+            for expected in *b"BES" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_data_row(&[Some(&88_i32.to_be_bytes())]),
+                    msg_command_complete("SELECT 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+            Ok(())
+        });
+
+        // 连接默认 QueryLimits 极小（max_rows=1, max_control_messages=3），单靠默认限额无法排空 4 条多行响应。
+        let mut cfg = peer.config();
+        cfg.options.query_limits = QueryLimits {
+            max_rows: 1,
+            max_columns: 8,
+            max_row_bytes: 256,
+            max_control_messages: 3,
+        };
+        let mut conn = Connection::connect_tcp(cfg).await.unwrap();
+        let stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+
+        let member_limits = QueryLimits {
+            max_rows: 2,
+            max_columns: 8,
+            max_row_bytes: 1024,
+            max_control_messages: 4,
+        };
+        let scaled_opts = PipelineOptions::per_statement(
+            NonZeroUsize::new(4).unwrap(),
+            ExecutionScheduling::Uninterrupted,
+        )
+        .with_member_limits(member_limits)
+        .with_on_error(OnError::RecoverExplicitly);
+
+        {
+            let mut sent = 0_i32;
+            let mut fut = std::pin::pin!(conn.pipeline_window(
+                scaled_opts,
+                |stage| {
+                    if sent >= 4 {
+                        return Ok(PipelineSupply::Exhausted);
+                    }
+                    let v = sent;
+                    sent += 1;
+                    stage.push(&stmt, &[Parameter::from(v)])
+                },
+                |_, _| Ok(PipelineControl::Continue),
+                |_, _| Ok(PipelineControl::Continue),
+            ));
+            let deadline = std::time::Instant::now() + support::IO_DEADLINE;
+            loop {
+                let step =
+                    compio::time::timeout(std::time::Duration::from_millis(2), fut.as_mut()).await;
+                assert!(
+                    step.is_err(),
+                    "模拟对端未回包前 pipeline_window 必须保持 Pending"
+                );
+                if rx_read4.try_recv().is_ok() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "等待模拟对端读取 4 条流水线请求超时"
+                );
+            }
+        }
+        assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+        tx_reply4.send(()).unwrap();
+        // 不传放宽 QueryOptions，直接验证连接记录的按在途数缩放恢复限额生效。
+        conn.recover_to_ready().await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        let got: i32 = conn
+            .query_one(&stmt, &[Parameter::from(77_i32)])
+            .await
+            .unwrap();
+        assert_eq!(got, 77);
+
+        // 验证 OnError::Discard 在流水线回调报错时直接标记 DiscardOnly。
+        let discard_opts =
+            PipelineOptions::per_statement(NonZeroUsize::MIN, ExecutionScheduling::Uninterrupted)
+                .with_member_limits(member_limits)
+                .with_on_error(OnError::Discard);
+        let mut issued = false;
+        let err = conn
+            .pipeline_window(
+                discard_opts,
+                |stage| {
+                    if issued {
+                        return Ok(PipelineSupply::Exhausted);
+                    }
+                    issued = true;
+                    stage.push(&stmt, &[Parameter::from(88_i32)])
+                },
+                |_, _| Err(Error::InvalidInput("discard_pipe")),
+                |_, _| Ok(PipelineControl::Continue),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput("discard_pipe")));
+        assert_eq!(conn.reuse_state(), ReuseState::DiscardOnly);
+        conn.close_local().await.unwrap();
+        peer.join();
+    });
+
+    // 4. OnError::Discard 下首次轮询发出 BES 挂起后直接 drop(fut) 立即将连接标为 ReuseState::DiscardOnly。
+    run_local(async {
+        let (tx_read, rx_read) = sync_channel::<()>(1);
+        let (tx_done, rx_done) = sync_channel::<()>(1);
+        let peer = MockPeer::start(move |sock| {
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            for expected in *b"BES" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            tx_read.send(()).map_err(std::io::Error::other)?;
+            rx_done
+                .recv_timeout(support::IO_DEADLINE)
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+        let discard_opts =
+            PipelineOptions::per_statement(NonZeroUsize::MIN, ExecutionScheduling::Uninterrupted)
+                .with_on_error(OnError::Discard);
+        {
+            let mut sent = false;
+            let mut fut = std::pin::pin!(conn.pipeline_window(
+                discard_opts,
+                |stage| {
+                    if sent {
+                        return Ok(PipelineSupply::Exhausted);
+                    }
+                    sent = true;
+                    stage.push(&stmt, &[Parameter::from(99_i32)])
+                },
+                |_, _| Ok(PipelineControl::Continue),
+                |_, _| Ok(PipelineControl::Continue),
+            ));
+            let deadline = std::time::Instant::now() + support::IO_DEADLINE;
+            loop {
+                let step =
+                    compio::time::timeout(std::time::Duration::from_millis(2), fut.as_mut()).await;
+                assert!(
+                    step.is_err(),
+                    "对端未回包前 pipeline_window 必须保持 Pending"
+                );
+                if rx_read.try_recv().is_ok() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "等待模拟对端读取 BES 请求超时"
+                );
+            }
+        }
+        assert_eq!(conn.reuse_state(), ReuseState::DiscardOnly);
+        assert!(matches!(conn.recover_to_ready().await, Err(Error::Broken)));
+        tx_done.send(()).unwrap();
+        conn.close_local().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证 `CopyOut::info()` 读取格式元数据以及超过 32 列内联上限（33 列）的 `CopyColumnFormats` 堆表示。
+#[test]
+fn copy_out_info_and_33_column_heap_copy_column_formats() {
+    run_local(async {
+        let col_codes: Vec<i16> = (0..33)
+            .map(|idx| if idx % 2 == 0 { 0_i16 } else { 1_i16 })
+            .collect();
+        let peer_codes = col_codes.clone();
+
+        let peer = MockPeer::start(move |sock| {
+            complete_pg19_startup(sock)?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(
+                &[
+                    msg_copy_out_response(1, &peer_codes),
+                    msg_copy_data(b"payload-33"),
+                    msg_copy_done(),
+                    msg_command_complete("COPY 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(&msg_copy_in_response(1, &peer_codes))?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'd');
+            assert_eq!(read_frontend_msg(sock)?.0, b'c');
+            sock.write_all(&[msg_command_complete("COPY 1"), msg_ready(b'I')].concat())?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let expected_formats: Vec<Format> = (0..33)
+            .map(|idx| {
+                if idx % 2 == 0 {
+                    Format::Text
+                } else {
+                    Format::Binary
+                }
+            })
+            .collect();
+
+        let cout = conn
+            .copy_out(
+                "COPY wide33 TO STDOUT (FORMAT binary)",
+                CopyOutLimits::standard(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cout.info().overall_format, Format::Binary);
+        assert_eq!(cout.info().column_formats.len(), 33);
+        assert!(!cout.info().column_formats.is_empty());
+        assert_eq!(
+            cout.info().column_formats.as_slice(),
+            expected_formats.as_slice()
+        );
+        let (bytes, done) = cout.collect().await.unwrap();
+        assert_eq!(bytes, b"payload-33");
+        assert_eq!(done.rows, 1);
+
+        let cin = conn
+            .copy_in(
+                "COPY wide33 FROM STDIN (FORMAT binary)",
+                CopyInLimits::standard(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cin.info().overall_format, Format::Binary);
+        assert_eq!(cin.info().column_formats.len(), 33);
+        assert_eq!(cin.info().column_formats, expected_formats);
+        let in_done = cin.send_and_finish(b"row\n").await.unwrap();
+        assert_eq!(in_done.rows, 1);
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证 `max_inflight = 65`（超出 64 槽内联在途环并切换为 128 槽堆分配环形槽表）在异构列布局与跨 `127 -> 0` 回绕边界连续流水线下的顺序交付。
+#[test]
+fn pipeline_window_65_inflight_heap_ring_wraparound() {
+    const INFLIGHT: usize = 65;
+    const TOTAL: usize = 160;
+
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            let read_bes = |s: &mut std::net::TcpStream| -> std::io::Result<i32> {
+                let (b_tag, b_payload) = read_frontend_msg(s)?;
+                assert_eq!(b_tag, b'B');
+                let start = b_payload.len() - 8;
+                let v = i32::from_be_bytes(b_payload[start..start + 4].try_into().unwrap());
+                assert_eq!(read_frontend_msg(s)?.0, b'E');
+                assert_eq!(read_frontend_msg(s)?.0, b'S');
+                Ok(v)
+            };
+            let write_reply = |s: &mut std::net::TcpStream, v: i32| -> std::io::Result<()> {
+                let row = if v % 2 == 0 {
+                    msg_data_row(&[Some(&v.to_be_bytes())])
+                } else {
+                    let v2 = v + 1000;
+                    msg_data_row(&[Some(&v.to_be_bytes()), Some(&v2.to_be_bytes())])
+                };
+                s.write_all(
+                    &[
+                        msg_bind_complete(),
+                        row,
+                        msg_command_complete("SELECT 1"),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )
+            };
+
+            complete_pg19_startup(sock)?;
+            // 预备单列与双列两条异构布局语句，迫使在途环切换进入 ActiveUniform::Mixed 并真实读写堆环槽位。
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[
+                        ("v1", Oid::INT4, Format::Binary),
+                        ("v2", Oid::INT4, Format::Binary),
+                    ]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            // 首轮先收满 65 条在途 BES 再开始回包，确保满窗填充 128 槽堆环并在后续滑动中跨越 127 -> 0 边界。
+            let mut pending = std::collections::VecDeque::with_capacity(INFLIGHT);
+            for _ in 0..INFLIGHT {
+                pending.push_back(read_bes(sock)?);
+            }
+            for _ in INFLIGHT..TOTAL {
+                let v = pending.pop_front().unwrap();
+                write_reply(sock, v)?;
+                pending.push_back(read_bes(sock)?);
+            }
+            while let Some(v) = pending.pop_front() {
+                write_reply(sock, v)?;
+            }
+
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt1 = conn.prepare("SELECT $1::int4").await.unwrap();
+        let stmt2 = conn
+            .prepare("SELECT $1::int4, ($1 + 1000)::int4")
+            .await
+            .unwrap();
+        let opts = PipelineOptions::per_statement(
+            NonZeroUsize::new(INFLIGHT).unwrap(),
+            ExecutionScheduling::Uninterrupted,
+        );
+
+        let mut next = 0_usize;
+        let mut rows_out = Vec::with_capacity(TOTAL);
+        conn.pipeline_window(
+            opts,
+            |stage| {
+                if next >= TOTAL {
+                    return Ok(PipelineSupply::Exhausted);
+                }
+                let val = i32::try_from(next).unwrap();
+                let stmt = if next.is_multiple_of(2) {
+                    &stmt1
+                } else {
+                    &stmt2
+                };
+                next += 1;
+                stage.push(stmt, &[Parameter::from(val)])
+            },
+            |idx, row| {
+                let c0 = row.get::<i32>(0)?;
+                let c1 = if idx % 2 == 0 {
+                    assert_eq!(row.len(), 1);
+                    None
+                } else {
+                    assert_eq!(row.len(), 2);
+                    Some(row.get::<i32>(1)?)
+                };
+                rows_out.push((idx, c0, c1));
+                Ok(PipelineControl::Continue)
+            },
+            |_, ev| {
+                assert!(matches!(ev, PipelineMemberEvent::Completed(_)));
+                Ok(PipelineControl::Continue)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rows_out.len(), TOTAL);
+        for (expected_idx, &(got_idx, got_c0, got_c1)) in rows_out.iter().enumerate() {
+            let expected_val = i32::try_from(expected_idx).unwrap();
+            assert_eq!(got_idx, expected_idx);
+            assert_eq!(got_c0, expected_val);
+            if expected_idx % 2 == 0 {
+                assert_eq!(got_c1, None);
+            } else {
+                assert_eq!(got_c1, Some(expected_val + 1000));
+            }
+        }
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证简单协议与预备协议 `copy_in[_with]` / `copy_out[_with]` / `copy_in_prepared[_with]` / `copy_out_prepared[_with]`
+/// 遇到非 `COPY` 语句（`SET`、空 SQL `""`、`SELECT 1` `RowDescription`）及反向 `COPY` 语句时统一返回 `Err(Error::InvalidInput)`，
+/// 并严格遵循 `OnError::{DrainToReady, RecoverExplicitly}`（对不可排空的 `CopyInResponse` 则标记 `DiscardOnly`）。
+#[test]
+fn copy_in_and_copy_out_reject_non_copy_and_reverse_direction_across_protocols() {
+    use compio_postgres::{PreparedStatementStorage, QueryLimits, QueryOptions, ResultFormats};
+
+    run_local(async {
+        let select_reply = [
+            msg_row_desc(&[("v", Oid::INT4, Format::Text)]),
+            msg_data_row(&[Some(b"1")]),
+            msg_command_complete("SELECT 1"),
+            msg_ready(b'I'),
+        ]
+        .concat();
+        let copy_out_stream = [
+            msg_copy_out_response(0, &[0]),
+            msg_copy_data(b"r1\n"),
+            msg_copy_done(),
+            msg_command_complete("COPY 1"),
+            msg_ready(b'I'),
+        ]
+        .concat();
+        let empty_reply = [backend_frame(b'I', b""), msg_ready(b'I')].concat();
+        let set_reply = [msg_command_complete("SET"), msg_ready(b'I')].concat();
+
+        let peer = MockPeer::start_multi(3, move |idx, sock| {
+            complete_pg19_startup(sock)?;
+            if idx == 0 {
+                // 连接 0：覆盖全部可排空/零残留场景（SET、空 SQL、SELECT 1、预备非 COPY、copy_in 误传 COPY TO STDOUT）。
+                // 预备 3 条语句：SELECT 1（有列）、SET（NoData）、COPY TO STDOUT（NoData）。
+                for has_cols in [true, false, false] {
+                    for expected in *b"PDS" {
+                        assert_eq!(read_frontend_msg(sock)?.0, expected);
+                    }
+                    let desc = if has_cols {
+                        msg_row_desc(&[("v", Oid::INT4, Format::Binary)])
+                    } else {
+                        backend_frame(b'n', b"")
+                    };
+                    sock.write_all(
+                        &[
+                            msg_parse_complete(),
+                            msg_param_desc(&[]),
+                            desc,
+                            msg_ready(b'I'),
+                        ]
+                        .concat(),
+                    )?;
+                }
+
+                // 1) copy_in("SET ...") 与 copy_out("SET ...")
+                for _ in 0..2 {
+                    assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+                    sock.write_all(&set_reply)?;
+                }
+                // 2) copy_in("") 与 copy_out("")
+                for _ in 0..2 {
+                    assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+                    sock.write_all(&empty_reply)?;
+                }
+                // 3) copy_in("SELECT 1") 与 copy_out("SELECT 1") 在 DrainToReady 与 RecoverExplicitly 下的 4 次调用
+                for _ in 0..4 {
+                    assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+                    sock.write_all(&select_reply)?;
+                }
+                // 4) copy_in_prepared(&stmt_set) 与 copy_out_prepared(&stmt_set)
+                for _ in 0..2 {
+                    for expected in *b"BES" {
+                        assert_eq!(read_frontend_msg(sock)?.0, expected);
+                    }
+                    sock.write_all(&[msg_bind_complete(), set_reply.clone()].concat())?;
+                }
+                // 5) 反向 COPY：copy_in("COPY t TO STDOUT") 与 copy_in_prepared(&stmt_copy_out)（DrainToReady 与 RecoverExplicitly）
+                assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+                sock.write_all(&copy_out_stream)?;
+                for _ in 0..2 {
+                    for expected in *b"BES" {
+                        assert_eq!(read_frontend_msg(sock)?.0, expected);
+                    }
+                    sock.write_all(&[msg_bind_complete(), copy_out_stream.clone()].concat())?;
+                }
+
+                // 验证连接全程完好可继续执行正常查询。
+                assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+                sock.write_all(&[msg_command_complete("SELECT 1"), msg_ready(b'I')].concat())?;
+                assert_eq!(read_frontend_msg(sock)?.0, b'X');
+                Ok(())
+            } else if idx == 1 {
+                // 连接 1：简单协议 copy_out("COPY t FROM STDIN") 收到 CopyInResponse（不可排空 -> DiscardOnly）。
+                assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+                sock.write_all(&msg_copy_in_response(0, &[0]))?;
+                Ok(())
+            } else {
+                // 连接 2：预备协议 copy_out_prepared(&stmt_copy_in) 收到 CopyInResponse（不可排空 -> DiscardOnly）。
+                for expected in *b"PDS" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(
+                    &[
+                        msg_parse_complete(),
+                        msg_param_desc(&[]),
+                        backend_frame(b'n', b""),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )?;
+                for expected in *b"BES" {
+                    assert_eq!(read_frontend_msg(sock)?.0, expected);
+                }
+                sock.write_all(&[msg_bind_complete(), msg_copy_in_response(0, &[0])].concat())?;
+                Ok(())
+            }
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt_sel = conn.prepare("SELECT 1::int4").await.unwrap();
+        let stmt_set = conn
+            .prepare_with(
+                "SET application_name = 'cpg'",
+                &[],
+                PreparedStatementStorage::Named,
+                ResultFormats::TEXT,
+            )
+            .await
+            .unwrap();
+        let stmt_copy_out = conn
+            .prepare_with(
+                "COPY t TO STDOUT",
+                &[],
+                PreparedStatementStorage::Named,
+                ResultFormats::TEXT,
+            )
+            .await
+            .unwrap();
+
+        // 有结果列预备语句在发包前即同步拒绝，零网络发包。
+        assert!(matches!(
+            conn.copy_in_prepared(&stmt_sel, CopyInLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            conn.copy_out_prepared(&stmt_sel, CopyOutLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        // 1) SET 命令
+        assert!(matches!(
+            conn.copy_in("SET application_name = 'cpg_in'", CopyInLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        assert!(matches!(
+            conn.copy_out(
+                "SET application_name = 'cpg_out'",
+                CopyOutLimits::standard()
+            )
+            .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        // 2) 空 SQL ""
+        assert!(matches!(
+            conn.copy_in("", CopyInLimits::standard()).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        assert!(matches!(
+            conn.copy_out("", CopyOutLimits::standard()).await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        // 3) SELECT 1（RowDescription）在 DrainToReady 与 RecoverExplicitly 下的恢复
+        let drain_opts = QueryOptions::new(
+            QueryLimits::short_queries(),
+            ExecutionScheduling::Uninterrupted,
+            OnError::DrainToReady,
+        );
+        let explicit_opts = QueryOptions::new(
+            QueryLimits::short_queries(),
+            ExecutionScheduling::Uninterrupted,
+            OnError::RecoverExplicitly,
+        );
+        assert!(matches!(
+            conn.copy_in_with("SELECT 1", CopyInLimits::standard(), drain_opts)
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        assert!(matches!(
+            conn.copy_out_with("SELECT 1", CopyOutLimits::standard(), drain_opts)
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        assert!(matches!(
+            conn.copy_in_with("SELECT 1", CopyInLimits::standard(), explicit_opts)
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+        conn.recover_to_ready().await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        assert!(matches!(
+            conn.copy_out_with("SELECT 1", CopyOutLimits::standard(), explicit_opts)
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+        conn.recover_to_ready().await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        // 4) 预备非 COPY 无行语句
+        assert!(matches!(
+            conn.copy_in_prepared(&stmt_set, CopyInLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        assert!(matches!(
+            conn.copy_out_prepared(&stmt_set, CopyOutLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        // 5) 反向 COPY（copy_in / copy_in_prepared 收到 CopyOutResponse）
+        assert!(matches!(
+            conn.copy_in("COPY t TO STDOUT", CopyInLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        assert!(matches!(
+            conn.copy_in_prepared_with(&stmt_copy_out, CopyInLimits::standard(), drain_opts)
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        assert!(matches!(
+            conn.copy_in_prepared_with(&stmt_copy_out, CopyInLimits::standard(), explicit_opts)
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+        conn.recover_to_ready().await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        let done = conn.simple_execute("SELECT 1").await.unwrap();
+        assert_eq!(done.rows_affected, Some(1));
+        conn.close().await.unwrap();
+
+        // 6) 反向 COPY（copy_out / copy_out_prepared 收到 CopyInResponse -> InvalidInput + DiscardOnly）
+        let mut conn_rev_simple = Connection::connect_tcp(peer.config()).await.unwrap();
+        assert!(matches!(
+            conn_rev_simple
+                .copy_out("COPY t FROM STDIN", CopyOutLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn_rev_simple.reuse_state(), ReuseState::DiscardOnly);
+        conn_rev_simple.close_local().await.unwrap();
+
+        let mut conn_rev_prep = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt_copy_in = conn_rev_prep
+            .prepare_with(
+                "COPY t FROM STDIN",
+                &[],
+                PreparedStatementStorage::Named,
+                ResultFormats::TEXT,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            conn_rev_prep
+                .copy_out_prepared(&stmt_copy_in, CopyOutLimits::standard())
+                .await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(conn_rev_prep.reuse_state(), ReuseState::DiscardOnly);
+        conn_rev_prep.close_local().await.unwrap();
+
         peer.join();
     });
 }

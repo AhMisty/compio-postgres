@@ -22,7 +22,7 @@ use std::{
 
 use crate::{
     Error,
-    client::{Connection, Executor, ReuseState},
+    client::{Connection, ReuseState},
     service::{
         QueueLimits, RejectReason, Rejected,
         pool::{LocalPoolBackend, PoolLease, SessionHygiene},
@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// 批式派发器限额配置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DispatchLimits {
     /// 排队队列容量与字节上限。
     pub queue: QueueLimits,
@@ -61,10 +61,7 @@ impl DispatchLimits {
             .and_then(NonZeroUsize::new)
             .ok_or_else(|| Error::Limit("dispatcher reply slot capacity overflow"))?;
         let limits = Self {
-            queue: QueueLimits {
-                max_items: queue_items.get(),
-                max_bytes: queue_bytes.get(),
-            },
+            queue: QueueLimits::new(queue_items, queue_bytes),
             max_reply_slots: total_slots,
             max_batch_size,
             max_workers,
@@ -93,7 +90,7 @@ impl DispatchLimits {
 }
 
 /// 派发器实时占用统计。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DispatchOccupancy {
     /// 当前在侵入式 FIFO 中排队等待的请求数。
     pub queued_items: usize,
@@ -149,6 +146,71 @@ impl<E: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Err
     }
 }
 
+impl<E> From<!> for DispatchError<E> {
+    #[inline]
+    fn from(never: !) -> Self {
+        match never {}
+    }
+}
+
+/// [`BatchDispatcher::submit`] 异步提交或执行阶段的统一错误类型（接纳拒绝时完整归还原请求）。
+pub enum SubmitError<Req, E = Error> {
+    /// 请求在入队接纳阶段被同步拒绝，原样退回请求载荷与拒绝原因。
+    Rejected(Rejected<Req>),
+    /// 请求已进入派发器，但在排队或业务执行阶段失败。
+    Dispatch(DispatchError<E>),
+}
+
+impl<Req, E: fmt::Debug> fmt::Debug for SubmitError<Req, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(rejected) => f.debug_tuple("Rejected").field(rejected).finish(),
+            Self::Dispatch(err) => f.debug_tuple("Dispatch").field(err).finish(),
+        }
+    }
+}
+
+impl<Req, E: fmt::Display> fmt::Display for SubmitError<Req, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(rejected) => rejected.fmt(f),
+            Self::Dispatch(err) => err.fmt(f),
+        }
+    }
+}
+
+impl<Req: 'static, E: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Error
+    for SubmitError<Req, E>
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rejected(rejected) => Some(rejected),
+            Self::Dispatch(err) => Some(err),
+        }
+    }
+}
+
+impl<Req, E> From<!> for SubmitError<Req, E> {
+    #[inline]
+    fn from(never: !) -> Self {
+        match never {}
+    }
+}
+
+impl<Req, E> From<Rejected<Req>> for SubmitError<Req, E> {
+    #[inline]
+    fn from(rejected: Rejected<Req>) -> Self {
+        Self::Rejected(rejected)
+    }
+}
+
+impl<Req, E> From<DispatchError<E>> for SubmitError<Req, E> {
+    #[inline]
+    fn from(err: DispatchError<E>) -> Self {
+        Self::Dispatch(err)
+    }
+}
+
 type SlotReply<Resp, E> = Result<Resp, DispatchError<E>>;
 type SharedState<Req, Resp, E> = Rc<DispatcherShared<Req, Resp, E>>;
 type InFlightSlots = Box<[Cell<(u32, u32)>]>;
@@ -161,13 +223,16 @@ type DeliverOutcome<Resp, E> = (Option<Waker>, Option<SlotReply<Resp, E>>);
 /// 内部以定长 2 的幂环形槽表记录当前在途请求的 `(slot_idx, generation)`：
 /// - 在 [`crate::Executor::pipeline_window`] 的请求源回调中调用 [`Self::try_pull`]，为当前连接补充请求。
 /// - 在成员完成回调中调用 [`Self::deliver`]，写回回复槽并唤醒等待方。
-pub struct BatchDeliverer<Req, Resp, E> {
+pub struct BatchDeliverer<Req, Resp, E = Error> {
     shared: SharedState<Req, Resp, E>,
+    worker_slot: Option<usize>,
     max_batch_size: NonZeroUsize,
     in_flight_slots: InFlightSlots,
     pulled_count: Cell<usize>,
     delivered_head: Cell<usize>,
     in_flight_count: Cell<usize>,
+    out_of_order_count: Cell<usize>,
+    attempted_pull: Cell<bool>,
 }
 
 impl<Req, Resp, E> fmt::Debug for BatchDeliverer<Req, Resp, E> {
@@ -182,18 +247,21 @@ impl<Req, Resp, E> fmt::Debug for BatchDeliverer<Req, Resp, E> {
 
 impl<Req, Resp, E> BatchDeliverer<Req, Resp, E> {
     /// 单连接允许的最大并发在途批深度（适合直接传入 [`crate::PipelineOptions::per_statement`]）。
+    #[must_use]
     #[inline]
     pub const fn max_batch_size(&self) -> NonZeroUsize {
         self.max_batch_size
     }
 
     /// 当前尚未交付的在途请求数。
+    #[must_use]
     #[inline]
     pub fn in_flight_len(&self) -> usize {
         self.in_flight_count.get()
     }
 
     /// 本轮已拉取的累计请求条数。
+    #[must_use]
     #[inline]
     pub fn pulled_count(&self) -> usize {
         self.pulled_count.get()
@@ -206,6 +274,7 @@ impl<Req, Resp, E> BatchDeliverer<Req, Resp, E> {
     /// 单轮已拉取 `usize::MAX` 项时停止接纳，后续请求留在队列，供下轮从零开始编号。
     #[inline]
     pub fn try_pull(&self) -> Option<Req> {
+        self.attempted_pull.set(true);
         let in_flight = self.in_flight_count.get();
         let pulled = self.pulled_count.get();
         if pulled == usize::MAX
@@ -221,39 +290,47 @@ impl<Req, Resp, E> BatchDeliverer<Req, Resp, E> {
             if inner.queued_items == 0 {
                 return None;
             }
-            // 全局公平均衡：按当前全部活跃 worker 与池内可立即并行租借的空闲热连接总数均分活跃总需求
-            //（在途 + 排队 + 刚被唤醒待取结果的回复槽）。
-            // - 仅有一条可用连接时 `participants <= 1`，不限流当前唯一活跃 worker；
-            // - 多连接并行且总并发低于 `C * max_batch_size` 时，防止先醒来的连接独占队列导致其余连接空窗退租或队列极化；
-            // - 过载或高并发场景下 `fair_cap` 自然饱和到 `max_batch_size`，保持满窗流水线吞吐。
-            let idle_workers = inner.spawned_workers.saturating_sub(inner.active_workers);
-            let idle_available = idle_workers.min(self.shared.ready_conns_hint.get());
-            let participants = inner.active_workers.saturating_add(idle_available);
-            if participants > 1 && in_flight > 0 {
-                let total_demand = inner
-                    .in_flight_items
-                    .saturating_add(inner.queued_items)
-                    .saturating_add(inner.woken_ready_items);
-                // 入口已确保 `in_flight < self.max_batch_size.get()`，
-                // 故 `in_flight * participants >= total_demand` 与 `in_flight >= total_demand.div_ceil(participants).min(max_batch_size)` 严格等价，免去热路径整数除法。
-                if in_flight.saturating_mul(participants) >= total_demand {
-                    let need_wake = idle_available > 0 && self.shared.idle_unnotified.get() > 0;
-                    drop(inner);
-                    if need_wake {
-                        self.shared.wake_one_idle_worker();
+            let idle_available = if self.shared.idle_workers.len() != 1
+                && (inner.active_workers > 1 || inner.spawned_workers > 1)
+            {
+                // 全局公平均衡：按当前全部活跃 worker 与池内可立即并行租借的空闲热连接总数均分活跃总需求
+                //（在途 + 排队 + 刚被唤醒待取结果的回复槽）。
+                // - 仅有一条可用连接时 `participants <= 1`，走零开销单连接直通快路径；
+                // - 多连接并行且总并发低于 `C * max_batch_size` 时，防止先醒来的连接独占队列导致其余连接空窗退租或队列极化；
+                // - 过载或高并发场景下 `fair_cap` 自然饱和到 `max_batch_size`，保持满窗流水线吞吐。
+                let idle_workers = inner.spawned_workers.saturating_sub(inner.active_workers);
+                let idle_avail = idle_workers.min(self.shared.ready_conns_hint.get());
+                let participants = inner.active_workers.saturating_add(idle_avail);
+                if participants > 1 && in_flight > 0 {
+                    let total_demand = inner
+                        .in_flight_items
+                        .saturating_add(inner.queued_items)
+                        .saturating_add(inner.woken_ready_items);
+                    // 入口已确保 `in_flight < self.max_batch_size.get()`，
+                    // 故 `in_flight * participants >= total_demand` 与 `in_flight >= total_demand.div_ceil(participants).min(max_batch_size)` 严格等价，免去热路径整数除法。
+                    if in_flight.saturating_mul(participants) >= total_demand {
+                        let need_wake = idle_avail > 0 && self.shared.idle_unnotified.get() > 0;
+                        drop(inner);
+                        if need_wake {
+                            self.shared.wake_one_idle_worker();
+                        }
+                        return None;
                     }
-                    return None;
                 }
-            }
+                idle_avail
+            } else {
+                0
+            };
             let item = inner.pop_one_queued(&self.shared.queued_items);
-            let wake = item.is_some()
+            self.shared.queued_bytes.set(inner.queued_bytes);
+            let wake = idle_available > 0
+                && item.is_some()
                 && inner.queued_items > 0
-                && idle_available > 0
                 && self.shared.idle_unnotified.get() > 0;
             let emptied = item.is_some() && inner.queued_items == 0;
             (item, wake, emptied)
         };
-        if emptied {
+        if emptied && self.shared.lease_waiters.get() > 0 {
             self.shared.wake_lease_waiters();
         }
         if wake_peer {
@@ -297,7 +374,9 @@ impl<Req, Resp, E> BatchDeliverer<Req, Resp, E> {
 
         let (wake, deferred_drop) = {
             let mut inner = self.shared.inner.borrow_mut();
-            inner.deliver_slot(slot_idx, generation, reply)
+            let out = inner.deliver_slot(slot_idx, generation, reply);
+            self.shared.used_slots.set(inner.used_slots);
+            out
         };
         drop(deferred_drop);
         if let Some(waker) = wake {
@@ -334,38 +413,57 @@ impl<Req, Resp, E> BatchDeliverer<Req, Resp, E> {
     fn advance_delivered_head(&self, delivered_index: usize) {
         let mut head = self.delivered_head.get();
         if delivered_index != head {
+            self.out_of_order_count
+                .set(self.out_of_order_count.get().saturating_add(1));
             return;
         }
-        let pulled = self.pulled_count.get();
-        let ring_mask = self.in_flight_slots.len().wrapping_sub(1);
         head = head.saturating_add(1);
-        while head < pulled {
-            let pos = head & ring_mask;
-            if self
-                .in_flight_slots
-                .get(pos)
-                .is_some_and(|cell| cell.get().1 == 0)
-            {
-                head = head.saturating_add(1);
-            } else {
-                break;
+        let mut ooo = self.out_of_order_count.get();
+        if ooo > 0 {
+            let pulled = self.pulled_count.get();
+            let ring_mask = self.in_flight_slots.len().wrapping_sub(1);
+            while ooo > 0 && head < pulled {
+                let pos = head & ring_mask;
+                if self
+                    .in_flight_slots
+                    .get(pos)
+                    .is_some_and(|cell| cell.get().1 == 0)
+                {
+                    head = head.saturating_add(1);
+                    ooo -= 1;
+                } else {
+                    break;
+                }
             }
+            self.out_of_order_count.set(ooo);
         }
         self.delivered_head.set(head);
     }
 
-    /// 批次结束时将未交付项标为缺少答复，并将定长在途表归还 worker。
-    fn finish_and_recycle(mut self) -> (InFlightSlots, usize) {
+    /// 批次结束时将未交付项标为缺少答复并原地重置计数器，供常驻 worker 零克隆连续复用在途环。
+    #[inline]
+    fn finish_round(&self) -> (usize, bool) {
         self.finish_remaining(|| DispatchError::MissingReply);
-        let pulled = self.pulled_count.get();
-        let slots = std::mem::take(&mut self.in_flight_slots);
-        (slots, pulled)
+        let pulled = self.pulled_count.replace(0);
+        self.delivered_head.set(0);
+        self.in_flight_count.set(0);
+        self.out_of_order_count.set(0);
+        let attempted = self.attempted_pull.replace(false);
+        (pulled, attempted)
     }
 }
 
 impl<Req, Resp, E> Drop for BatchDeliverer<Req, Resp, E> {
     fn drop(&mut self) {
         self.finish_remaining(|| DispatchError::MissingReply);
+        if !self.in_flight_slots.is_empty()
+            && let Some(slot_id) = self.worker_slot
+            && let Some(worker) = self.shared.idle_workers.get(slot_id)
+        {
+            worker
+                .in_flight_slots
+                .set(std::mem::take(&mut self.in_flight_slots));
+        }
     }
 }
 
@@ -396,12 +494,9 @@ pub trait BatchOperation<T: WireTransport, S>: fmt::Debug + Clone + 'static {
 // 侵入式双向链表 Slab FIFO 内部实现（O(1) 入队 / 出队 / 任意中段取消）
 // ============================================================================
 
-const WAKER_ARMED_BIT: u32 = 1 << 31;
-const GENERATION_MASK: u32 = !WAKER_ARMED_BIT;
-
 #[inline]
 const fn next_generation(generation: u32) -> u32 {
-    let next = generation.wrapping_add(1) & GENERATION_MASK;
+    let next = generation.wrapping_add(1);
     if next == 0 { 1 } else { next }
 }
 
@@ -446,18 +541,37 @@ enum SlotState<Req, Resp, E> {
 struct WorkerWaiter {
     parked_at: Cell<Option<NonZeroUsize>>,
     stack_id: Cell<usize>,
-    waker: RefCell<Option<Waker>>,
+    waker: Cell<Option<Waker>>,
+    in_flight_slots: Cell<InFlightSlots>,
+}
+
+impl WorkerWaiter {
+    #[inline]
+    fn update_waker(&self, waker: &Waker) {
+        let prev = self.waker.take();
+        if prev.as_ref().is_some_and(|saved| saved.will_wake(waker)) {
+            self.waker.set(prev);
+        } else {
+            self.waker.set(Some(waker.clone()));
+            drop(prev);
+        }
+    }
 }
 
 struct DispatcherShared<Req, Resp, E> {
     owner: IoOwner,
+    limits: DispatchLimits,
     inner: RefCell<DispatcherInner<Req, Resp, E>>,
     idle_workers: Box<[WorkerWaiter]>,
     idle_unnotified: Cell<usize>,
     lease_waiters: Cell<usize>,
     handles: Cell<usize>,
-    /// 当前排队请求数镜像，直接以 `Cell` 维护以消除空队列 `try_pull` 与 worker 休眠判断的 `RefCell` 借用。
+    /// 当前排队请求数镜像，直接以 `Cell` 维护以消除空队列 `try_pull` 与 `admit_request` 预检的 `RefCell` 借用。
     queued_items: Cell<usize>,
+    /// 当前排队字节数镜像，直接以 `Cell` 维护以消除 `admit_request` 克隆 `Waker` 前的 `RefCell` 借用。
+    queued_bytes: Cell<usize>,
+    /// 当前已占用回复槽数镜像，直接以 `Cell` 维护以消除 `admit_request` 克隆 `Waker` 前的 `RefCell` 借用。
+    used_slots: Cell<usize>,
     /// 最近观测到的连接池就绪热连接数，直接以 `Cell` 维护以避免热路径重复借用 `inner`。
     ready_conns_hint: Cell<usize>,
     /// 关闭标志位，直接以 `Cell` 维护以消除 `try_submit` 入口额外 `RefCell` 借用。
@@ -475,13 +589,17 @@ impl<Req, Resp, E> DispatcherShared<Req, Resp, E> {
                 if stop_if_worker_spawned && inner.spawned_workers > 0 {
                     break;
                 }
-                inner
-                    .pop_one_queued(&self.queued_items)
-                    .map(|(request, index, generation)| {
-                        // pop_one_queued 弹出的槽位均处于未取消的 Queued 态，deliver_slot 不会返回待释放的旧 reply。
-                        let (wake, _) = inner.deliver_slot(index, generation, Err(error()));
-                        (request, wake)
-                    })
+                let out =
+                    inner
+                        .pop_one_queued(&self.queued_items)
+                        .map(|(request, index, generation)| {
+                            // pop_one_queued 弹出的槽位均处于未取消的 Queued 态，deliver_slot 不会返回待释放的旧 reply。
+                            let (wake, _) = inner.deliver_slot(index, generation, Err(error()));
+                            (request, wake)
+                        });
+                self.queued_bytes.set(inner.queued_bytes);
+                self.used_slots.set(inner.used_slots);
+                out
             };
             let Some((request, wake)) = popped else {
                 break;
@@ -501,8 +619,7 @@ impl<Req, Resp, E> DispatcherShared<Req, Resp, E> {
         self.idle_unnotified.set(0);
         for worker in &self.idle_workers {
             worker.parked_at.set(None);
-            let waker = worker.waker.borrow_mut().take();
-            if let Some(waker) = waker {
+            if let Some(waker) = worker.waker.take() {
                 waker.wake();
             }
         }
@@ -522,16 +639,7 @@ impl<Req, Resp, E> DispatcherShared<Req, Resp, E> {
             worker.parked_at.set(NonZeroUsize::new(next));
             self.idle_unnotified.set(next);
         }
-        let needs_replace = worker
-            .waker
-            .borrow()
-            .as_ref()
-            .is_none_or(|saved| !saved.will_wake(waker));
-        if needs_replace {
-            let cloned = waker.clone();
-            let previous = worker.waker.borrow_mut().replace(cloned);
-            drop(previous);
-        }
+        worker.update_waker(waker);
     }
 
     /// 虚假唤醒或析构可撤回任意休眠槽；以栈顶填补空位并同步其反向位置。
@@ -574,8 +682,7 @@ impl<Req, Resp, E> DispatcherShared<Req, Resp, E> {
         };
         worker.parked_at.set(None);
         self.idle_unnotified.set(last);
-        let wake = worker.waker.borrow_mut().take();
-        if let Some(waker) = wake {
+        if let Some(waker) = worker.waker.take() {
             #[cfg(feature = "diagnostics")]
             crate::diagnostics::dispatcher_worker_wake();
             waker.wake();
@@ -604,16 +711,16 @@ impl<Req, Resp, E> DispatcherShared<Req, Resp, E> {
         !self.closed.get() && self.queued_items.get() != 0
     }
 
+    #[cold]
     fn wake_lease_waiters(&self) {
         if self.lease_waiters.get() == 0 {
             return;
         }
         for worker in &self.idle_workers {
-            if worker.parked_at.get().is_none() {
-                let wake = worker.waker.borrow_mut().take();
-                if let Some(waker) = wake {
-                    waker.wake();
-                }
+            if worker.parked_at.get().is_none()
+                && let Some(waker) = worker.waker.take()
+            {
+                waker.wake();
             }
         }
     }
@@ -622,11 +729,13 @@ impl<Req, Resp, E> DispatcherShared<Req, Resp, E> {
         let (deferred, emptied) = {
             let mut inner = self.inner.borrow_mut();
             let deferred = inner.cancel_slot(index, generation, &self.queued_items);
+            self.queued_bytes.set(inner.queued_bytes);
+            self.used_slots.set(inner.used_slots);
             let emptied = deferred.0.is_some() && inner.queued_items == 0;
             (deferred, emptied)
         };
         drop(deferred);
-        if emptied {
+        if emptied && self.lease_waiters.get() > 0 {
             self.wake_lease_waiters();
         }
     }
@@ -634,8 +743,7 @@ impl<Req, Resp, E> DispatcherShared<Req, Resp, E> {
     fn retire_worker(&self, worker_id: usize) {
         self.unpark(worker_id);
         if let Some(worker) = self.idle_workers.get(worker_id) {
-            let waker = worker.waker.borrow_mut().take();
-            drop(waker);
+            drop(worker.waker.take());
         }
         let (queued, last) = {
             let mut inner = self.inner.borrow_mut();
@@ -731,11 +839,24 @@ impl<Req, Resp, E> DispatcherInner<Req, Resp, E> {
     }
 
     /// O(1) 将新请求压入 Slab 与侵入式链表尾。失败时原样退回请求，确保不在借用内析构。
+    #[cfg(test)]
     #[inline]
     fn enqueue(
         &mut self,
         req: Req,
         bytes: usize,
+        queued_mirror: &Cell<usize>,
+    ) -> EnqueueOutcome<Req> {
+        self.enqueue_with_waker(req, bytes, &mut None, queued_mirror)
+    }
+
+    /// O(1) 将新请求压入 Slab 与侵入式链表尾，并在容量校验通过后移入预先克隆好的调用方 `Waker`（借用内零克隆、零析构）。
+    #[inline]
+    fn enqueue_with_waker(
+        &mut self,
+        req: Req,
+        bytes: usize,
+        pending_waker: &mut Option<Waker>,
         queued_mirror: &Cell<usize>,
     ) -> EnqueueOutcome<Req> {
         if self.queued_items >= self.limits.queue.max_items {
@@ -777,6 +898,8 @@ impl<Req, Resp, E> DispatcherInner<Req, Resp, E> {
         let generation = slot.generation;
         self.free_head = next_free;
         self.used_slots = self.used_slots.saturating_add(1);
+        debug_assert!(slot.waker.is_none());
+        slot.waker = pending_waker.take();
 
         let prev_tail = self.sq_tail;
         slot.state = SlotState::Queued {
@@ -950,6 +1073,7 @@ impl<Req, Resp, E> DispatcherInner<Req, Resp, E> {
                 }
             }
             SlotState::Ready(_) | SlotState::ReadyWoken(_) => {
+                let waker = slot.waker.take();
                 slot.generation = next_generation(generation);
                 let body = std::mem::replace(
                     &mut slot.state,
@@ -960,12 +1084,12 @@ impl<Req, Resp, E> DispatcherInner<Req, Resp, E> {
                 self.free_head = encode_slot(idx);
                 self.used_slots = self.used_slots.saturating_sub(1);
                 match body {
-                    SlotState::Ready(result) => (None, Some(result), None),
+                    SlotState::Ready(result) => (None, Some(result), waker),
                     SlotState::ReadyWoken(result) => {
                         self.woken_ready_items = self.woken_ready_items.saturating_sub(1);
-                        (None, Some(result), None)
+                        (None, Some(result), waker)
                     }
-                    _ => (None, None, None),
+                    _ => (None, None, waker),
                 }
             }
             SlotState::Free { .. } | SlotState::InFlightCancelled => (None, None, None),
@@ -1013,14 +1137,15 @@ impl<Req, Resp, E> DispatcherInner<Req, Resp, E> {
                 if slot
                     .waker
                     .as_ref()
-                    .is_none_or(|saved| !saved.will_wake(waker))
+                    .is_some_and(|saved| saved.will_wake(waker))
                 {
-                    if replacement.is_none() {
-                        return ReplyPoll::CloneWaker;
-                    }
-                    std::mem::swap(&mut slot.waker, replacement);
+                    ReplyPoll::Pending
+                } else if let Some(new_waker) = replacement.take() {
+                    *replacement = slot.waker.replace(new_waker);
+                    ReplyPoll::Pending
+                } else {
+                    ReplyPoll::CloneWaker
                 }
-                ReplyPoll::Pending
             }
             SlotState::Free { .. } | SlotState::InFlightCancelled => {
                 ReplyPoll::Ready(Err(DispatchError::MissingReply))
@@ -1095,11 +1220,14 @@ where
     O: BatchOperation<T, S>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BatchDispatcher")
-            .field("pool", &self.pool)
-            .field("operation", &self.operation)
-            .field("occupancy", &self.occupancy())
-            .finish()
+        let mut s = f.debug_struct("BatchDispatcher");
+        s.field("pool", &self.pool)
+            .field("operation", &self.operation);
+        if let Ok(inner) = self.shared.inner.try_borrow() {
+            s.field("occupancy", &inner.occupancy()).finish()
+        } else {
+            s.finish_non_exhaustive()
+        }
     }
 }
 
@@ -1110,7 +1238,7 @@ where
     P: LocalPoolBackend<T, S>,
     O: BatchOperation<T, S>,
 {
-    /// 构造批式派发器并在构造期一次性预留定长侵入式回复槽表与 worker 休眠槽表。
+    /// 构造批式派发器并在构造期一次性预留定长侵入式回复槽表、worker 休眠槽表及各 worker 的在途环形表。
     pub fn try_new(pool: P, operation: O, limits: DispatchLimits) -> Result<Self, Error> {
         let owner = IoOwner::current_bound()?;
         pool.check_owner()?;
@@ -1125,13 +1253,25 @@ where
                 "BatchDispatcher requires pool capacity >= 1",
             ));
         }
+        let max_batch_size = limits.max_batch_size.min(limits.max_reply_slots);
+        let ring_cap =
+            max_batch_size
+                .get()
+                .checked_next_power_of_two()
+                .ok_or(Error::InvalidInput(
+                    "BatchDispatcher max_batch_size exceeds power-of-two capacity",
+                ))?;
         let mut idle_workers = Vec::new();
         idle_workers.try_reserve_exact(worker_cap)?;
         for worker_id in 0..worker_cap {
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(ring_cap)?;
+            slots.resize_with(ring_cap, || Cell::new((0_u32, 0_u32)));
             idle_workers.push(WorkerWaiter {
                 parked_at: Cell::new(None),
                 stack_id: Cell::new(worker_id),
-                waker: RefCell::new(None),
+                waker: Cell::new(None),
+                in_flight_slots: Cell::new(slots.into_boxed_slice()),
             });
         }
         Ok(Self {
@@ -1139,12 +1279,15 @@ where
             operation,
             shared: Rc::new(DispatcherShared {
                 owner,
+                limits,
                 inner: RefCell::new(inner),
                 idle_workers: idle_workers.into_boxed_slice(),
                 idle_unnotified: Cell::new(0),
                 lease_waiters: Cell::new(0),
                 handles: Cell::new(1),
                 queued_items: Cell::new(0),
+                queued_bytes: Cell::new(0),
+                used_slots: Cell::new(0),
                 ready_conns_hint: Cell::new(0),
                 closed: Cell::new(false),
             }),
@@ -1153,18 +1296,25 @@ where
     }
 
     /// 返回当前排队、回复槽与 worker 占用统计。
+    #[must_use]
     #[inline]
     pub fn occupancy(&self) -> DispatchOccupancy {
         self.shared.inner.borrow().occupancy()
     }
 
-    /// 同步尝试接纳请求。成功时立即入队，必要时在所属 worker 唤醒或启动派发任务。
-    /// 拒绝时将原请求与原因交还调用方；成功返回的 [`ReplyFuture`] 只用于等待该次答复。
+    /// 返回派发器是否已关闭。
+    #[must_use]
     #[inline]
-    pub fn try_submit(
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.get()
+    }
+
+    #[inline]
+    fn admit_request(
         &self,
         request: O::Request,
-    ) -> SubmitResult<O::Request, O::Response, O::Error> {
+        waker: Option<&Waker>,
+    ) -> Result<(u32, u32), Rejected<O::Request>> {
         if self.shared.owner.check().is_err() {
             return Err(Rejected {
                 reason: RejectReason::WrongRuntime,
@@ -1184,53 +1334,132 @@ where
                 item: request,
             });
         }
-        let (slot_idx, generation, need_wake, spawn_slot, refresh_hint) = {
-            let mut inner = self.shared.inner.borrow_mut();
-            let (slot_idx, generation) =
-                inner.enqueue(request, bytes, &self.shared.queued_items)?;
-            let need_wake = self.shared.idle_unnotified.get() > 0;
-            let spawn_slot = if !need_wake
-                && let Some(free) = self.shared.idle_workers.get(inner.spawned_workers)
+        // 仅在需要挂起等待且当前容量允许入队时克隆 Waker：直接读取无借用 Cell 镜像完成过载预检，彻底消除首次只读 RefCell::borrow()。
+        let mut pending_waker = if let Some(w) = waker {
+            if self.shared.queued_items.get() >= self.shared.limits.queue.max_items {
+                return Err(Rejected {
+                    reason: RejectReason::QueueFull,
+                    item: request,
+                });
+            }
+            if self
+                .shared
+                .queued_bytes
+                .get()
+                .checked_add(bytes)
+                .is_none_or(|b| b > self.shared.limits.queue.max_bytes)
             {
-                inner.spawned_workers = inner.spawned_workers.saturating_add(1);
-                Some(free.stack_id.get())
-            } else {
-                None
+                return Err(Rejected {
+                    reason: RejectReason::BytesExceeded,
+                    item: request,
+                });
+            }
+            if self.shared.used_slots.get() >= self.shared.limits.max_reply_slots.get() {
+                return Err(Rejected {
+                    reason: RejectReason::CompletionBackpressure,
+                    item: request,
+                });
+            }
+            let cloned = w.clone();
+            if self.shared.closed.get() {
+                drop(cloned);
+                return Err(Rejected {
+                    reason: RejectReason::Closed,
+                    item: request,
+                });
+            }
+            Some(cloned)
+        } else {
+            None
+        };
+        let enqueue_res = {
+            let mut inner = self.shared.inner.borrow_mut();
+            let res = match inner.enqueue_with_waker(
+                request,
+                bytes,
+                &mut pending_waker,
+                &self.shared.queued_items,
+            ) {
+                Ok((slot_idx, generation)) => {
+                    let need_wake = self.shared.idle_unnotified.get() > 0;
+                    let spawn_slot = if !need_wake
+                        && let Some(free) = self.shared.idle_workers.get(inner.spawned_workers)
+                    {
+                        inner.spawned_workers = inner.spawned_workers.saturating_add(1);
+                        Some(free.stack_id.get())
+                    } else {
+                        None
+                    };
+                    let worker_cap = self.shared.idle_workers.len();
+                    let refresh_hint = worker_cap > 1 && inner.active_workers < worker_cap;
+                    Ok((slot_idx, generation, need_wake, spawn_slot, refresh_hint))
+                }
+                Err(rejected) => Err(rejected),
             };
-            let worker_cap = self.shared.idle_workers.len();
-            let refresh_hint = worker_cap > 1 && inner.active_workers < worker_cap;
-            (slot_idx, generation, need_wake, spawn_slot, refresh_hint)
+            self.shared.queued_bytes.set(inner.queued_bytes);
+            self.shared.used_slots.set(inner.used_slots);
+            res
         };
-        let reply = ReplyFuture {
-            shared: Some(Rc::clone(&self.shared)),
-            slot_idx,
-            generation,
-        };
+        drop(pending_waker);
+        let (slot_idx, generation, need_wake, spawn_slot, refresh_hint) = enqueue_res?;
+        if !need_wake && spawn_slot.is_none() && !refresh_hint {
+            return Ok((slot_idx, generation));
+        }
         let reserved = spawn_slot.map(|id| {
             DropGuard::new((Rc::clone(&self.shared), id), |(shared, id)| {
                 shared.retire_worker(id);
             })
+        });
+        let slot_guard = DropGuard::new(&self.shared, |shared| {
+            shared.cancel(slot_idx, generation);
         });
         // 自定义池可在占用查询期间关闭派发器；直接用 Cell 更新提示免除额外 inner 借用。
         if refresh_hint {
             self.shared
                 .ready_conns_hint
                 .set(self.pool.ready_connections());
-            if self.shared.closed.get() {
-                return Ok(reply);
+        }
+        if !self.shared.closed.get() {
+            if need_wake {
+                self.shared.wake_one_idle_worker();
+            } else if let Some(reserved) = reserved {
+                let pool = self.pool.clone();
+                let op = self.operation.clone();
+                compio::runtime::spawn(async move {
+                    run_worker(pool, op, &reserved.0, reserved.1).await;
+                })
+                .detach();
             }
         }
-        if need_wake {
-            self.shared.wake_one_idle_worker();
-        } else if let Some(reserved) = reserved {
-            let pool = self.pool.clone();
-            let op = self.operation.clone();
-            compio::runtime::spawn(
-                async move { run_worker(pool, op, &reserved.0, reserved.1).await },
-            )
-            .detach();
+        let _ = DropGuard::dismiss(slot_guard);
+        Ok((slot_idx, generation))
+    }
+
+    /// 同步尝试接纳请求。成功时立即入队，必要时在所属 worker 唤醒或启动派发任务。
+    /// 拒绝时将原请求与原因交还调用方；成功返回的 [`ReplyFuture`] 只用于等待该次答复。
+    #[inline]
+    pub fn try_submit(
+        &self,
+        request: O::Request,
+    ) -> SubmitResult<O::Request, O::Response, O::Error> {
+        let (slot_idx, generation) = self.admit_request(request, None)?;
+        Ok(ReplyFuture {
+            shared: Some(Rc::clone(&self.shared)),
+            slot_idx,
+            generation,
+        })
+    }
+
+    /// 借用当前派发器提交单条请求并等待答复（零 `Rc` 引用计数克隆，首轮 `poll` 单次借用合并入队与 `Waker` 登记）。
+    ///
+    /// 入队阶段因队满、字节超限、背压、已关闭或跨 runtime 被拒时，通过 [`SubmitError::Rejected`] 无损退回原始请求载荷；
+    /// 挂起等待期间若该 Future 被丢弃，排队请求按 O(1) 从侵入式 FIFO 撤回，已在途请求的结果在抵达时安全丢弃。
+    #[inline]
+    pub const fn submit(&self, request: O::Request) -> SubmitFuture<'_, T, S, P, O> {
+        SubmitFuture {
+            dispatcher: self,
+            state: SubmitFutureState::PendingEnqueue(request),
         }
-        Ok(reply)
     }
 
     /// 校验归属 runtime 后关闭派发器并唤醒等待者。最后一个派发器句柄析构时也会执行关闭。
@@ -1245,9 +1474,140 @@ where
 /// 同步接纳结果。成功值是等待答复的句柄，失败值包含可重试的原请求。
 pub type SubmitResult<Req, Resp, E = Error> = Result<ReplyFuture<Req, Resp, E>, Rejected<Req>>;
 
+enum SubmitFutureState<Req> {
+    PendingEnqueue(Req),
+    InSlot { slot_idx: u32, generation: u32 },
+    Done,
+}
+
+/// [`BatchDispatcher::submit`] 返回的零 `Rc` 克隆借用答复 Future。
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct SubmitFuture<'a, T, S, P, O>
+where
+    T: WireTransport,
+    S: 'static,
+    P: LocalPoolBackend<T, S>,
+    O: BatchOperation<T, S>,
+{
+    dispatcher: &'a BatchDispatcher<T, S, P, O>,
+    state: SubmitFutureState<O::Request>,
+}
+
+impl<T, S, P, O> Unpin for SubmitFuture<'_, T, S, P, O>
+where
+    T: WireTransport,
+    S: 'static,
+    P: LocalPoolBackend<T, S>,
+    O: BatchOperation<T, S>,
+{
+}
+
+impl<T, S, P, O> fmt::Debug for SubmitFuture<'_, T, S, P, O>
+where
+    T: WireTransport,
+    S: 'static,
+    P: LocalPoolBackend<T, S>,
+    O: BatchOperation<T, S>,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitFuture").finish_non_exhaustive()
+    }
+}
+
+impl<T, S, P, O> Future for SubmitFuture<'_, T, S, P, O>
+where
+    T: WireTransport,
+    S: 'static,
+    P: LocalPoolBackend<T, S>,
+    O: BatchOperation<T, S>,
+{
+    type Output = Result<O::Response, SubmitError<O::Request, O::Error>>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let d = this.dispatcher;
+        if matches!(this.state, SubmitFutureState::PendingEnqueue(_)) {
+            let SubmitFutureState::PendingEnqueue(request) =
+                std::mem::replace(&mut this.state, SubmitFutureState::Done)
+            else {
+                return Poll::Ready(Err(SubmitError::Dispatch(DispatchError::MissingReply)));
+            };
+            let (slot_idx, generation) = match d.admit_request(request, Some(cx.waker())) {
+                Ok(pair) => pair,
+                Err(rejected) => return Poll::Ready(Err(SubmitError::Rejected(rejected))),
+            };
+            this.state = SubmitFutureState::InSlot {
+                slot_idx,
+                generation,
+            };
+            if !d.shared.closed.get() {
+                return Poll::Pending;
+            }
+            // 自定义池或克隆钩子在入队后同步关闭了派发器：立即向下轮询槽位直接取回 Closed 错误。
+        }
+
+        let SubmitFutureState::InSlot {
+            slot_idx,
+            generation,
+        } = this.state
+        else {
+            return Poll::Ready(Err(SubmitError::Dispatch(DispatchError::MissingReply)));
+        };
+        if d.shared.owner.check().is_err() {
+            d.shared.cancel(slot_idx, generation);
+            this.state = SubmitFutureState::Done;
+            return Poll::Ready(Err(SubmitError::Dispatch(DispatchError::WrongRuntime)));
+        }
+        let mut replacement = None;
+        loop {
+            let outcome = {
+                let mut inner = d.shared.inner.borrow_mut();
+                let out = inner.poll_slot(slot_idx, generation, cx.waker(), &mut replacement);
+                if matches!(out, ReplyPoll::Ready(_)) {
+                    d.shared.used_slots.set(inner.used_slots);
+                }
+                out
+            };
+            match outcome {
+                ReplyPoll::CloneWaker => replacement = Some(cx.waker().clone()),
+                ReplyPoll::Pending => {
+                    drop(replacement);
+                    return Poll::Pending;
+                }
+                ReplyPoll::Ready(result) => {
+                    this.state = SubmitFutureState::Done;
+                    drop(replacement);
+                    return Poll::Ready(result.map_err(SubmitError::Dispatch));
+                }
+            }
+        }
+    }
+}
+
+impl<T, S, P, O> Drop for SubmitFuture<'_, T, S, P, O>
+where
+    T: WireTransport,
+    S: 'static,
+    P: LocalPoolBackend<T, S>,
+    O: BatchOperation<T, S>,
+{
+    #[inline]
+    fn drop(&mut self) {
+        if let SubmitFutureState::InSlot {
+            slot_idx,
+            generation,
+        } = self.state
+        {
+            self.dispatcher.shared.cancel(slot_idx, generation);
+        }
+    }
+}
+
 /// 已接纳请求的答复句柄。丢弃时撤回仍在队列中的请求；
 /// 已经交给业务操作的请求可继续执行，其结果由派发器回收。
-pub struct ReplyFuture<Req, Resp, E> {
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct ReplyFuture<Req, Resp, E = Error> {
     shared: Option<SharedState<Req, Resp, E>>,
     slot_idx: u32,
     generation: u32,
@@ -1268,32 +1628,25 @@ impl<Req, Resp, E> Future for ReplyFuture<Req, Resp, E> {
         let Some(shared) = &this.shared else {
             return Poll::Ready(Err(DispatchError::MissingReply));
         };
-        let raw_gen = this.generation & GENERATION_MASK;
+        let raw_gen = this.generation;
         if shared.owner.check().is_err() {
             shared.cancel(this.slot_idx, raw_gen);
             this.shared = None;
             return Poll::Ready(Err(DispatchError::WrongRuntime));
         }
-        // 首次轮询（未标记已登记且派发器未关闭）预先在借用外克隆一次 Waker，
-        // 单次 borrow_mut + poll_slot 即完成登记，避免首轮两次 RefCell 借用；
-        // 唤醒后再次轮询（armed == true）直接单次借用取回结果，零 Waker 克隆。
-        let armed = (this.generation & WAKER_ARMED_BIT) != 0;
-        let mut replacement = if armed || shared.closed.get() {
-            None
-        } else {
-            Some(cx.waker().clone())
-        };
+        let mut replacement = None;
         loop {
-            let outcome = shared.inner.borrow_mut().poll_slot(
-                this.slot_idx,
-                raw_gen,
-                cx.waker(),
-                &mut replacement,
-            );
+            let outcome = {
+                let mut inner = shared.inner.borrow_mut();
+                let out = inner.poll_slot(this.slot_idx, raw_gen, cx.waker(), &mut replacement);
+                if matches!(out, ReplyPoll::Ready(_)) {
+                    shared.used_slots.set(inner.used_slots);
+                }
+                out
+            };
             match outcome {
                 ReplyPoll::CloneWaker => replacement = Some(cx.waker().clone()),
                 ReplyPoll::Pending => {
-                    this.generation = raw_gen | WAKER_ARMED_BIT;
                     drop(replacement);
                     return Poll::Pending;
                 }
@@ -1311,9 +1664,20 @@ impl<Req, Resp, E> Drop for ReplyFuture<Req, Resp, E> {
     #[inline]
     fn drop(&mut self) {
         if let Some(shared) = &self.shared {
-            shared.cancel(self.slot_idx, self.generation & GENERATION_MASK);
+            shared.cancel(self.slot_idx, self.generation);
         }
     }
+}
+
+/// 归还已解除异常守卫的租约：复核连接处于协议空闲态后标记洁净归还，否则隔离销毁。
+#[inline]
+fn release_held_lease<T: WireTransport, S, L: PoolLease<T, S>>(mut lease: L) {
+    let hygiene = if lease.connection_and_state().0.reuse_state() == ReuseState::ProtocolIdle {
+        SessionHygiene::Verified
+    } else {
+        SessionHygiene::Quarantine
+    };
+    lease.release(hygiene);
 }
 
 /// 单个常驻连接 worker 协程：保持租约以持续滑动窗口消化队列，队列空后才释放连接并保留休眠 Waker。
@@ -1329,14 +1693,30 @@ async fn run_worker<T, S, P, O>(
     O: BatchOperation<T, S>,
 {
     let worker_cap = shared.idle_workers.len();
-    let limits = shared.inner.borrow().limits;
-    // 每个在途成员都持有一个全局回复槽，超出回复槽总数的映射表永远无法使用。
+    let limits = shared.limits;
+    // 每个在途成员都持有一个全局回复槽，取出构造期为该 worker 预留的定长 2 的幂在途映射表并在退出时原位归还。
     let max_batch_size = limits.max_batch_size.min(limits.max_reply_slots);
-    let ring_cap = max_batch_size.get().next_power_of_two();
-    let mut in_flight_slots: InFlightSlots = Box::default();
+    let initial_slots = shared
+        .idle_workers
+        .get(worker_slot)
+        .map_or_else(Box::default, |w| w.in_flight_slots.take());
+    if initial_slots.is_empty() {
+        return;
+    }
     // 连接仅在业务操作确认洁净后才显式归还。操作被取消或展开时也通知自定义池隔离连接。
     let quarantine_on_drop = |lease: P::Lease| lease.release(SessionHygiene::Quarantine);
     let mut held_lease: Option<DropGuard<P::Lease, _>> = None;
+    let deliverer = BatchDeliverer {
+        shared: Rc::clone(shared),
+        worker_slot: Some(worker_slot),
+        max_batch_size,
+        in_flight_slots: initial_slots,
+        pulled_count: Cell::new(0),
+        delivered_head: Cell::new(0),
+        in_flight_count: Cell::new(0),
+        out_of_order_count: Cell::new(0),
+        attempted_pull: Cell::new(false),
+    };
     let mut consecutive_quarantines = 0_usize;
     let mut consecutive_zero_pulls = 0_usize;
     let max_quarantines = pool.capacity().max(1);
@@ -1349,7 +1729,7 @@ async fn run_worker<T, S, P, O>(
             refresh
         } else {
             if let Some(lease) = held_lease.take() {
-                DropGuard::dismiss(lease).release(SessionHygiene::Verified);
+                release_held_lease(DropGuard::dismiss(lease));
             }
             let has_work = shared.queued_items.get() > 0;
             let closed = shared.closed.get();
@@ -1365,8 +1745,7 @@ async fn run_worker<T, S, P, O>(
                         let exit = !queued && is_closed;
                         shared.unpark(worker_slot);
                         if let Some(slot) = shared.idle_workers.get(worker_slot) {
-                            let previous = slot.waker.borrow_mut().take();
-                            drop(previous);
+                            drop(slot.waker.take());
                         }
                         return Poll::Ready(exit);
                     }
@@ -1393,8 +1772,7 @@ async fn run_worker<T, S, P, O>(
                             .lease_waiters
                             .set(state.lease_waiters.get().saturating_sub(1));
                         if let Some(slot) = state.idle_workers.get(worker_slot) {
-                            let previous = slot.waker.borrow_mut().take();
-                            drop(previous);
+                            drop(slot.waker.take());
                         }
                     });
                     let result = poll_fn(|cx| {
@@ -1405,16 +1783,7 @@ async fn run_worker<T, S, P, O>(
                             return Poll::Ready(Some(result));
                         }
                         if let Some(slot) = shared.idle_workers.get(worker_slot) {
-                            let needs_replace = slot
-                                .waker
-                                .borrow()
-                                .as_ref()
-                                .is_none_or(|w| !w.will_wake(cx.waker()));
-                            if needs_replace {
-                                let cloned = cx.waker().clone();
-                                let previous = slot.waker.borrow_mut().replace(cloned);
-                                drop(previous);
-                            }
+                            slot.update_waker(cx.waker());
                         }
                         // 外部池的 poll 可能已关闭派发器或撤回最后的请求，此时没有后续唤醒。
                         if shared.closed.get() || shared.queued_items.get() == 0 {
@@ -1451,25 +1820,6 @@ async fn run_worker<T, S, P, O>(
             continue;
         }
 
-        if in_flight_slots.is_empty() {
-            // 等到实际得到连接且确有待处理请求才准备在途表；空池上的等待只占等待槽。
-            let mut slots = Vec::new();
-            if slots.try_reserve_exact(ring_cap).is_err() {
-                break;
-            }
-            slots.resize_with(ring_cap, || Cell::new((0_u32, 0_u32)));
-            in_flight_slots = slots.into_boxed_slice();
-        }
-
-        let deliverer = BatchDeliverer {
-            shared: Rc::clone(shared),
-            max_batch_size,
-            in_flight_slots: std::mem::take(&mut in_flight_slots),
-            pulled_count: Cell::new(0),
-            delivered_head: Cell::new(0),
-            in_flight_count: Cell::new(0),
-        };
-
         let hygiene = if let Some(lease) = held_lease.as_mut() {
             let (conn, state) = lease.connection_and_state();
             let reported = operation.execute_batch(conn, state, &deliverer).await;
@@ -1485,8 +1835,7 @@ async fn run_worker<T, S, P, O>(
             SessionHygiene::Quarantine
         };
 
-        let (recycled_slots, pulled) = deliverer.finish_and_recycle();
-        in_flight_slots = recycled_slots;
+        let (pulled, attempted_pull) = deliverer.finish_round();
         drop(active_guard);
 
         if hygiene != SessionHygiene::Verified
@@ -1499,9 +1848,10 @@ async fn run_worker<T, S, P, O>(
             consecutive_quarantines = 0;
             consecutive_zero_pulls = 0;
         } else if hygiene == SessionHygiene::Verified {
-            // 若队列在并发竞争中已被其余 worker 消化为空则回顶部休眠；仅当队列仍有积压且连续未拉取时才防御性退出。
+            // 若队列在并发竞争或公平均衡让渡中已空，或业务操作已正常调用 try_pull()（由公平均衡让出），则重置计数；
+            // 仅当队列仍有积压且业务操作根本未尝试拉取时才累计防御性退出计数，避免空转死循环。
             let still_queued = shared.queued_items.get() > 0;
-            if !still_queued {
+            if !still_queued || attempted_pull {
                 consecutive_zero_pulls = 0;
             } else {
                 consecutive_zero_pulls = consecutive_zero_pulls.saturating_add(1);
@@ -1519,13 +1869,14 @@ async fn run_worker<T, S, P, O>(
     }
 
     if let Some(lease) = held_lease.take() {
-        DropGuard::dismiss(lease).release(SessionHygiene::Verified);
+        release_held_lease(DropGuard::dismiss(lease));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Executor;
 
     #[test]
     #[expect(
@@ -1542,29 +1893,35 @@ mod tests {
         inner.enqueue(2, 1, &queued).unwrap();
         let shared = Rc::new(DispatcherShared {
             owner: IoOwner::Unbound,
+            limits,
             inner: RefCell::new(inner),
             idle_workers: Box::default(),
             idle_unnotified: Cell::new(0),
             lease_waiters: Cell::new(0),
             handles: Cell::new(1),
             queued_items: queued,
+            queued_bytes: Cell::new(2),
+            used_slots: Cell::new(2),
             ready_conns_hint: Cell::new(0),
             closed: Cell::new(false),
         });
         let deliverer = BatchDeliverer {
             shared: Rc::clone(&shared),
+            worker_slot: None,
             max_batch_size: one,
             in_flight_slots: Box::new([Cell::new((0, 0)); 1]),
             pulled_count: Cell::new(usize::MAX - 1),
             delivered_head: Cell::new(usize::MAX - 1),
             in_flight_count: Cell::new(0),
+            out_of_order_count: Cell::new(0),
+            attempted_pull: Cell::new(false),
         };
         assert_eq!(deliverer.try_pull(), Some(1));
         assert!(!deliverer.deliver(usize::MAX, Ok(0)));
         assert!(deliverer.deliver(usize::MAX - 1, Ok(9)));
         assert!(!deliverer.deliver(usize::MAX - 1, Ok(0)));
         assert_eq!(deliverer.try_pull(), None);
-        assert_eq!(deliverer.finish_and_recycle().1, usize::MAX);
+        assert_eq!(deliverer.finish_round().0, usize::MAX);
         assert_eq!(shared.inner.borrow().queued_items, 1);
         assert!(matches!(
             shared
@@ -1587,18 +1944,22 @@ mod tests {
             let limits = DispatchLimits::pipelined(cap, NonZeroUsize::MIN, cap, cap).unwrap();
             let shared = DispatcherShared::<u32, u32, Error> {
                 owner: IoOwner::current_bound().unwrap(),
+                limits,
                 inner: RefCell::new(DispatcherInner::new(limits).unwrap()),
                 idle_workers: (0..4)
                     .map(|idx| WorkerWaiter {
                         parked_at: Cell::new(None),
                         stack_id: Cell::new(idx),
-                        waker: RefCell::new(None),
+                        waker: Cell::new(None),
+                        in_flight_slots: Cell::new(Box::default()),
                     })
                     .collect(),
                 idle_unnotified: Cell::new(0),
                 lease_waiters: Cell::new(0),
                 handles: Cell::new(1),
                 queued_items: Cell::new(0),
+                queued_bytes: Cell::new(0),
+                used_slots: Cell::new(0),
                 ready_conns_hint: Cell::new(0),
                 closed: Cell::new(false),
             };
@@ -1639,10 +2000,12 @@ mod tests {
     #[expect(clippy::unwrap_used, reason = "模拟连接与定容池在测试中必须成功建立")]
     fn worker_releases_custom_lease_with_checked_hygiene() {
         use crate::{
-            service::{Lease, LocalPool, PoolEntry, PoolReuse},
-            test_support::{
-                MockPeer, complete_pg19_startup, msg_command_complete, msg_ready,
-                read_frontend_msg, run_local,
+            service::{
+                Lease, LocalPool, PoolEntry, PoolReuse,
+                test_peer::{
+                    MockPeer, complete_pg19_startup, msg_command_complete, msg_ready,
+                    read_frontend_msg, run_local,
+                },
             },
             transport::TcpTransport,
         };
@@ -1847,6 +2210,7 @@ mod tests {
             size_of::<ReplyFuture<u64, u64, Error>>(),
             size_of::<usize>() + 2 * size_of::<u32>()
         );
+        assert_eq!(size_of::<SubmitFutureState<i32>>(), 3 * size_of::<u32>());
     }
 
     #[test]
@@ -1875,22 +2239,28 @@ mod tests {
 
         let shared = Rc::new(DispatcherShared {
             owner: IoOwner::Unbound,
+            limits,
             inner: RefCell::new(inner),
             idle_workers: Box::default(),
             idle_unnotified: Cell::new(0),
             lease_waiters: Cell::new(0),
             handles: Cell::new(1),
             queued_items: queued,
+            queued_bytes: Cell::new(6),
+            used_slots: Cell::new(6),
             ready_conns_hint: Cell::new(0),
             closed: Cell::new(false),
         });
         let make_deliverer = || BatchDeliverer {
             shared: shared.clone(),
+            worker_slot: None,
             max_batch_size: eight,
             in_flight_slots: vec![Cell::new((0, 0)); 8].into_boxed_slice(),
             pulled_count: Cell::new(0),
             delivered_head: Cell::new(0),
             in_flight_count: Cell::new(0),
+            out_of_order_count: Cell::new(0),
+            attempted_pull: Cell::new(false),
         };
         let d0 = make_deliverer();
         let d1 = make_deliverer();
@@ -1950,8 +2320,8 @@ mod tests {
         shared.cancel(c_ready_slot, c_ready_gen);
         assert_eq!(shared.inner.borrow().woken_ready_items, 2);
 
-        drop(d0.finish_and_recycle());
-        drop(d1.finish_and_recycle());
+        let _ = d0.finish_round();
+        let _ = d1.finish_round();
         for &(slot, generation) in handles.iter().skip(4) {
             drop(
                 shared
@@ -1998,26 +2368,151 @@ mod tests {
         let _ = inner.enqueue(20, 1, &queued).unwrap();
         let shared = Rc::new(DispatcherShared {
             owner: IoOwner::Unbound,
+            limits,
             inner: RefCell::new(inner),
             idle_workers: Box::default(),
             idle_unnotified: Cell::new(0),
             lease_waiters: Cell::new(0),
             handles: Cell::new(1),
             queued_items: queued,
+            queued_bytes: Cell::new(2),
+            used_slots: Cell::new(2),
             ready_conns_hint: Cell::new(3),
             closed: Cell::new(false),
         });
         let deliverer = BatchDeliverer {
             shared,
+            worker_slot: None,
             max_batch_size: eight,
             in_flight_slots: vec![Cell::new((0, 0)); 8].into_boxed_slice(),
             pulled_count: Cell::new(0),
             delivered_head: Cell::new(0),
             in_flight_count: Cell::new(0),
+            out_of_order_count: Cell::new(0),
+            attempted_pull: Cell::new(false),
         };
         assert_eq!(deliverer.try_pull(), Some(10));
         assert_eq!(deliverer.try_pull(), Some(20));
         assert_eq!(deliverer.try_pull(), None);
-        drop(deliverer.finish_and_recycle());
+        let _ = deliverer.finish_round();
+    }
+
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "单测断言自定义 Waker 在克隆与析构时重入借用派发器不会触发 RefCell 借用冲突"
+    )]
+    fn reentrant_waker_clone_and_drop_never_conflict_with_refcell() {
+        use std::sync::Arc;
+        use std::task::Wake;
+
+        use crate::service::{LocalPool, PoolReuse};
+        use crate::transport::TcpTransport;
+
+        thread_local! {
+            static REENTRANT_HOOK: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+        }
+
+        struct ReentrantWake {
+            id: usize,
+        }
+        impl Wake for ReentrantWake {
+            fn wake(self: Arc<Self>) {
+                let _ = self.id;
+            }
+        }
+        impl Drop for ReentrantWake {
+            fn drop(&mut self) {
+                REENTRANT_HOOK.with(|cell| {
+                    if let Some(hook) = cell.borrow().as_ref() {
+                        hook();
+                    }
+                });
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct NoopOp;
+        impl BatchOperation<TcpTransport, ()> for NoopOp {
+            type Request = u32;
+            type Response = u32;
+            type Error = Error;
+
+            fn request_bytes(&self, _: &u32) -> usize {
+                1
+            }
+
+            async fn execute_batch(
+                &self,
+                _: &mut Connection<TcpTransport>,
+                _: &mut (),
+                _: &BatchDeliverer<u32, u32, Error>,
+            ) -> SessionHygiene {
+                SessionHygiene::Verified
+            }
+        }
+
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let cap = NonZeroUsize::new(4).unwrap();
+            let pool = LocalPool::<TcpTransport>::try_new(cap, 4, PoolReuse::IdleOnly).unwrap();
+            let limits = DispatchLimits::pipelined(cap, cap, cap, cap).unwrap();
+            let dispatcher = BatchDispatcher::try_new(pool, NoopOp, limits).unwrap();
+
+            let d_hook = dispatcher.clone();
+            REENTRANT_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    // 验证 Waker 析构时可安全获取可变与只读借用。
+                    let _ = d_hook.occupancy();
+                    let _ = d_hook.shared.inner.borrow_mut().occupancy();
+                }));
+            });
+
+            // 1. ReplyFuture::poll 首次登记（None 分支）与二次替换（Some 分支）在借用外完成克隆与旧 Waker 析构。
+            let mut reply = dispatcher.try_submit(1).unwrap();
+            {
+                let w1 = Waker::from(Arc::new(ReentrantWake { id: 1 }));
+                assert!(
+                    Pin::new(&mut reply)
+                        .poll(&mut Context::from_waker(&w1))
+                        .is_pending()
+                );
+            }
+            {
+                let w2 = Waker::from(Arc::new(ReentrantWake { id: 2 }));
+                assert!(
+                    Pin::new(&mut reply)
+                        .poll(&mut Context::from_waker(&w2))
+                        .is_pending()
+                );
+            }
+            drop(reply);
+
+            // 2. SubmitFuture::poll 入队登记与二次替换同样在借用外克隆与析构。
+            let mut submit = dispatcher.submit(2);
+            {
+                let w3 = Waker::from(Arc::new(ReentrantWake { id: 3 }));
+                assert!(
+                    Pin::new(&mut submit)
+                        .poll(&mut Context::from_waker(&w3))
+                        .is_pending()
+                );
+            }
+            {
+                let w4 = Waker::from(Arc::new(ReentrantWake { id: 4 }));
+                assert!(
+                    Pin::new(&mut submit)
+                        .poll(&mut Context::from_waker(&w4))
+                        .is_pending()
+                );
+            }
+            drop(submit);
+
+            REENTRANT_HOOK.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            dispatcher.close().unwrap();
+            assert!(dispatcher.is_closed());
+        });
     }
 }

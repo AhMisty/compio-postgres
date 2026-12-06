@@ -6,35 +6,35 @@
 //! - `deadpool`：`deadpool-postgres` 独占借还连接池（`inflight=1`，与 `compio-pool` 同口径）；
 //! - `tokio-mux`：多线程共享 `Arc<Client>` 多路复用（每连接有界 `inflight`，与 `compio-service` 同口径）；
 //! - `tokio-tpc-mux`：thread-per-core `LocalSet` 共享 `Rc<Client>` 多路复用（与 `compio-service` 同架构同口径）。
-#![cfg_attr(not(any(test, feature = "alloc-stats")), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     forbid(
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason,
         clippy::unwrap_used,
+        clippy::unwrap_in_result,
         clippy::expect_used,
         clippy::panic,
+        clippy::panic_in_result_fn,
+        clippy::unreachable,
         clippy::indexing_slicing,
+        clippy::missing_asserts_for_indexing,
         clippy::todo,
         clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_in_result,
         clippy::dbg_macro,
         clippy::exit,
-        clippy::mem_forget
+        clippy::mem_forget,
+        clippy::empty_drop,
+        clippy::infinite_loop,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block
     )
 )]
 
-#[path = "../../common/latency.rs"]
-mod latency;
-#[expect(dead_code, reason = "tokio-client 仅使用共用模块中的 LocalPermitPool")]
-#[path = "../../common/local_sync.rs"]
-mod local_sync;
-#[path = "../../common/pqc_tls.rs"]
-mod pqc_tls;
-#[path = "../../common/tokio_login.rs"]
-mod tokio_login;
-#[path = "../../common/tokio_snapshot.rs"]
-mod tokio_snapshot;
+use bench_common::{latency, local_sync, pqc_tls, tokio_login, tokio_snapshot};
 
 #[cfg(feature = "alloc-stats")]
 #[global_allocator]
@@ -43,6 +43,7 @@ static BENCH_GLOBAL_ALLOC: latency::CountingSystemAlloc = latency::CountingSyste
 use std::{
     cell::RefCell,
     io::Write,
+    net::{SocketAddr, ToSocketAddrs},
     process::ExitCode,
     rc::Rc,
     sync::{
@@ -61,8 +62,8 @@ use futures_util::{SinkExt, TryStreamExt};
 use latency::{
     CSV_HEADER, LaneQuota, Latency, MeasurementClock, RunConfig, RunResult, RunWindow, SharedQuota,
     ThreadLocalLatencyCollector, Workload, build_copy_in_payload, copy_in_rows, copy_out_rows,
-    diff_process, distribute, elapsed_nanos, env_string, record_thread_local, sample_process,
-    tls_settings, write_key, write_rows,
+    diff_process, distribute, duration_nanos, elapsed_nanos, env_string, record_thread_local,
+    sample_process, tls_settings, write_key, write_rows,
 };
 use tokio::sync::{Barrier as AsyncBarrier, Semaphore};
 use tokio_postgres::{
@@ -95,6 +96,7 @@ fn main() -> ExitCode {
 struct PgParams {
     host: String,
     port: u16,
+    address: Option<SocketAddr>,
     unix: Option<latency::UnixEndpoint>,
     user: String,
     password: String,
@@ -103,14 +105,21 @@ struct PgParams {
 
 fn pg_params(encrypted: bool) -> Result<PgParams, String> {
     let unix = latency::unix_endpoint_from_env(encrypted)?;
-    let (host, port) = if let Some(ref endpoint) = unix {
-        (endpoint.socket_dir.clone(), endpoint.port)
+    let (host, port, address) = if let Some(ref endpoint) = unix {
+        (endpoint.socket_dir.clone(), endpoint.port, None)
     } else {
         let host = env_string("CPG_HOST", "127.0.0.1");
         let port = env_string("CPG_PORT", "5432")
             .parse::<u16>()
-            .map_err(|_| "CPG_PORT 无效".to_owned())?;
-        (host, port)
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| "CPG_PORT 无效".to_owned())?;
+        let resolved = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|_| "无法解析数据库端点".to_owned())?
+            .next()
+            .ok_or_else(|| "数据库端点为空".to_owned())?;
+        (host, port, Some(resolved))
     };
     let user = env_string("CPG_USER", "postgres");
     let password = std::env::var("CPG_PASSWORD").unwrap_or_default();
@@ -118,6 +127,7 @@ fn pg_params(encrypted: bool) -> Result<PgParams, String> {
     Ok(PgParams {
         host,
         port,
+        address,
         unix,
         user,
         password,
@@ -125,10 +135,11 @@ fn pg_params(encrypted: bool) -> Result<PgParams, String> {
     })
 }
 
-fn make_tls_connector() -> Result<(MakeRustlsConnect, String), String> {
+fn make_tls_connector()
+-> Result<(MakeRustlsConnect, String, Arc<pqc_tls::Mlkem1024Verifier>), String> {
     let (server_name, pem) = tls_settings()?;
-    let tls_config = pqc_tls::build_pure_pqc_client_config(&pem)?;
-    Ok((MakeRustlsConnect::new(tls_config), server_name))
+    let (tls_config, verifier) = pqc_tls::build_pure_pqc_client_config_verified(&pem)?;
+    Ok((MakeRustlsConnect::new(tls_config), server_name, verifier))
 }
 
 fn make_raw_pg_config(
@@ -204,14 +215,15 @@ async fn connect_one(
             return Err("Unix 域套接字仅支持 Unix 平台".to_owned());
         }
     } else {
-        let tcp = tokio::net::TcpStream::connect((params.host.as_str(), params.port))
+        let address = params.address.ok_or("缺少预解析 TCP 数据库端点")?;
+        let tcp = tokio::net::TcpStream::connect(address)
             .await
             .map_err(|_| "TCP 建连失败".to_owned())?;
         tcp.set_nodelay(true)
             .map_err(|_| "设置 TCP_NODELAY 失败".to_owned())?;
 
         if workload == Workload::Tls {
-            let (mut connector, server_name) = make_tls_connector()?;
+            let (mut connector, server_name, verifier) = make_tls_connector()?;
             let tls = MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(
                 &mut connector,
                 &server_name,
@@ -229,6 +241,11 @@ async fn connect_one(
                 .connect_raw(tcp, tls)
                 .await
                 .map_err(|_| "TLS 建连失败".to_owned())?;
+            if let Err(err) = verifier.verify_handshake() {
+                drop(client);
+                drop(connection.await);
+                return Err(err);
+            }
             let fut = async move {
                 if connection.await.is_err() {
                     latency::eprint_line(format_args!("PostgreSQL 连接驱动已异常退出"));
@@ -302,22 +319,18 @@ fn abort_before_start(
 
 #[derive(Clone)]
 struct LoginConfig {
-    address: std::net::SocketAddr,
+    address: SocketAddr,
     server_name: String,
     connector: MakeRustlsConnect,
+    verifier: Arc<pqc_tls::Mlkem1024Verifier>,
     pg: tokio_postgres::Config,
 }
 
 impl LoginConfig {
     fn new() -> Result<Self, String> {
-        use std::net::ToSocketAddrs as _;
         let params = pg_params(true)?;
-        let address = (params.host.as_str(), params.port)
-            .to_socket_addrs()
-            .map_err(|_| "无法解析数据库端点".to_owned())?
-            .next()
-            .ok_or_else(|| "数据库端点为空".to_owned())?;
-        let (connector, server_name) = make_tls_connector()?;
+        let address = params.address.ok_or("缺少预解析 TCP 数据库端点")?;
+        let (connector, server_name, verifier) = make_tls_connector()?;
         let pg = make_raw_pg_config(
             &server_name,
             params.port,
@@ -330,6 +343,7 @@ impl LoginConfig {
             address,
             server_name,
             connector,
+            verifier,
             pg,
         })
     }
@@ -351,10 +365,12 @@ impl LoginConfig {
             .await
             .map_err(|_| "TLS 登录失败".to_owned())?;
         let nanos = elapsed_nanos(start);
+        let verified = self.verifier.verify_handshake();
         drop(client);
         connection
             .await
             .map_err(|_| "关闭已认证连接失败".to_owned())?;
+        verified?;
         Ok(nanos)
     }
 }
@@ -553,8 +569,8 @@ fn run_thread_per_core(config: &RunConfig) -> Result<RunResult, String> {
                                 let dl = Instant::now() + Duration::from_secs(seconds);
                                 let hard = Instant::now() + Duration::from_secs(max_seconds);
                                 let mut completed = 0_u64;
+                                let mut start = Instant::now();
                                 loop {
-                                    let start = Instant::now();
                                     if !lane_quota.should_continue_at(start, dl, hard, completed) {
                                         break;
                                     }
@@ -581,7 +597,9 @@ fn run_thread_per_core(config: &RunConfig) -> Result<RunResult, String> {
                                         return Err(err);
                                     }
                                     completed += 1;
-                                    lat.borrow_mut().record(elapsed_nanos(start));
+                                    let finished = Instant::now();
+                                    lat.borrow_mut().record(duration_nanos(start, finished));
+                                    start = finished;
                                 }
                                 le.finish().await;
                                 Ok((completed, completed * 4))
@@ -832,8 +850,8 @@ fn run_thread_per_core_mux(config: &RunConfig) -> Result<RunResult, String> {
                         let hard = Instant::now() + Duration::from_secs(max_seconds);
                         let outcome = async {
                             let mut count = 0_u64;
+                            let mut t0 = Instant::now();
                             loop {
-                                let t0 = Instant::now();
                                 if !lane_quota.should_continue_at(t0, dl, hard, count) {
                                     break;
                                 }
@@ -848,7 +866,9 @@ fn run_thread_per_core_mux(config: &RunConfig) -> Result<RunResult, String> {
                                 }
                                 drop(_permit);
                                 count += 1;
-                                lat.borrow_mut().record(elapsed_nanos(t0));
+                                let finished = Instant::now();
+                                lat.borrow_mut().record(duration_nanos(t0, finished));
+                                t0 = finished;
                             }
                             Ok::<u64, String>(count)
                         }
@@ -1004,8 +1024,8 @@ async fn async_direct(config: &RunConfig) -> Result<RunWindow, String> {
                     let dl = Instant::now() + Duration::from_secs(seconds);
                     let hard = Instant::now() + Duration::from_secs(max_seconds);
                     let mut completed = 0_u64;
+                    let mut start = Instant::now();
                     loop {
-                        let start = Instant::now();
                         if !lane_quota.should_continue_at(start, dl, hard, completed) {
                             break;
                         }
@@ -1031,7 +1051,9 @@ async fn async_direct(config: &RunConfig) -> Result<RunWindow, String> {
                             return Err(err);
                         }
                         completed += 1;
-                        record_thread_local(elapsed_nanos(start));
+                        let finished = Instant::now();
+                        record_thread_local(duration_nanos(start, finished));
+                        start = finished;
                     }
                     end_gate.finish().await;
                     Ok((completed, completed * 4))
@@ -1221,8 +1243,8 @@ async fn run_tokio_mux(config: &RunConfig, params: &PgParams) -> Result<RunWindo
             let hard = Instant::now() + Duration::from_secs(max_seconds);
             let outcome = async {
                 let mut count = 0_u64;
+                let mut start = Instant::now();
                 loop {
-                    let start = Instant::now();
                     if !lane_quota.should_continue_at(start, dl, hard, count) {
                         break;
                     }
@@ -1237,7 +1259,9 @@ async fn run_tokio_mux(config: &RunConfig, params: &PgParams) -> Result<RunWindo
                     }
                     drop(permit);
                     count += 1;
-                    record_thread_local(elapsed_nanos(start));
+                    let finished = Instant::now();
+                    record_thread_local(duration_nanos(start, finished));
+                    start = finished;
                 }
                 Ok::<(u64, u64), String>((count, count * 4))
             }
@@ -1311,57 +1335,65 @@ async fn run_direct_lane<R: FnMut(u64)>(
     let mut payload_bytes = 0_u64;
 
     match workload {
-        Workload::Read | Workload::Tls | Workload::Concurrency => loop {
-            let start = Instant::now();
-            if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
-                break;
+        Workload::Read | Workload::Tls | Workload::Concurrency => {
+            let mut start = Instant::now();
+            loop {
+                if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
+                    break;
+                }
+                let row = client
+                    .query_one(stmt, &[&VALUE])
+                    .await
+                    .map_err(|_| "查询失败".to_owned())?;
+                let v: i32 = row.try_get(0).map_err(|_| "读列失败".to_owned())?;
+                if v != VALUE {
+                    return Err("返回值不符".to_owned());
+                }
+                completed += 1;
+                payload_bytes += 4;
+                let finished = Instant::now();
+                if measure {
+                    record(duration_nanos(start, finished));
+                }
+                start = finished;
             }
-            let row = client
-                .query_one(stmt, &[&VALUE])
-                .await
-                .map_err(|_| "查询失败".to_owned())?;
-            let v: i32 = row.try_get(0).map_err(|_| "读列失败".to_owned())?;
-            if v != VALUE {
-                return Err("返回值不符".to_owned());
+        }
+        Workload::Write => {
+            let mut start = Instant::now();
+            loop {
+                if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
+                    break;
+                }
+                let key = write_key(lane_id, completed, total_lanes, write_total);
+                let tx = client
+                    .transaction()
+                    .await
+                    .map_err(|_| "开启事务失败".to_owned())?;
+                let row = tx
+                    .query_one(stmt, &[&1_i64, &1_i32, &key])
+                    .await
+                    .map_err(|_| "UPDATE 失败".to_owned())?;
+                let bal: i64 = row.try_get(0).map_err(|_| "读 bal 失败".to_owned())?;
+                let ver: i32 = row.try_get(1).map_err(|_| "读 ver 失败".to_owned())?;
+                if !latency::valid_write_result(bal, ver) {
+                    return Err("更新返回异常".to_owned());
+                }
+                tx.commit().await.map_err(|_| "COMMIT 失败".to_owned())?;
+                completed += 1;
+                payload_bytes += 12;
+                let finished = Instant::now();
+                if measure {
+                    record(duration_nanos(start, finished));
+                }
+                start = finished;
             }
-            completed += 1;
-            payload_bytes += 4;
-            if measure {
-                record(elapsed_nanos(start));
-            }
-        },
-        Workload::Write => loop {
-            let start = Instant::now();
-            if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
-                break;
-            }
-            let key = write_key(lane_id, completed, total_lanes, write_total);
-            let tx = client
-                .transaction()
-                .await
-                .map_err(|_| "开启事务失败".to_owned())?;
-            let row = tx
-                .query_one(stmt, &[&1_i64, &1_i32, &key])
-                .await
-                .map_err(|_| "UPDATE 失败".to_owned())?;
-            let bal: i64 = row.try_get(0).map_err(|_| "读 bal 失败".to_owned())?;
-            let ver: i32 = row.try_get(1).map_err(|_| "读 ver 失败".to_owned())?;
-            if !latency::valid_write_result(bal, ver) {
-                return Err("更新返回异常".to_owned());
-            }
-            tx.commit().await.map_err(|_| "COMMIT 失败".to_owned())?;
-            completed += 1;
-            payload_bytes += 12;
-            if measure {
-                record(elapsed_nanos(start));
-            }
-        },
+        }
         Workload::TlsConnect => return Err("TLS 登录使用独立建连入口".into()),
         Workload::CopyIn => {
             let expected_rows = latency::usize_to_u64(copy_in_rows());
+            let mut start = Instant::now();
 
             loop {
-                let start = Instant::now();
                 if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
                     break;
                 }
@@ -1381,20 +1413,22 @@ async fn run_direct_lane<R: FnMut(u64)>(
                 if confirmed != expected_rows {
                     return Err("COPY IN 服务端确认行数不符".to_owned());
                 }
-                completed += 1;
+                completed += expected_rows;
                 payload_bytes += latency::usize_to_u64(cin_data.len());
+                let finished = Instant::now();
                 if measure {
-                    record(elapsed_nanos(start));
+                    record(duration_nanos(start, finished));
                 }
+                start = finished;
             }
         }
         Workload::CopyOut => {
             let expected_rows = copy_out_rows();
             let expected_bytes = latency::expected_copy_out_bytes(expected_rows)?;
             let expected_rows = latency::usize_to_u64(expected_rows);
+            let mut last_ts = Instant::now();
 
             loop {
-                let mut last_ts = Instant::now();
                 if !quota.should_continue_at(last_ts, deadline, hard_deadline, completed) {
                     break;
                 }
@@ -1417,11 +1451,13 @@ async fn run_direct_lane<R: FnMut(u64)>(
                     frames += 1;
                     if measure {
                         let now = Instant::now();
-                        let ns = u64::try_from(now.saturating_duration_since(last_ts).as_nanos())
-                            .unwrap_or(u64::MAX);
+                        let ns = duration_nanos(last_ts, now);
                         last_ts = now;
                         record(ns);
                     }
+                }
+                if !measure {
+                    last_ts = Instant::now();
                 }
                 if bytes != expected_bytes || frames != expected_rows {
                     return Err("COPY OUT 数据帧数量与请求行数不符".to_owned());
@@ -1447,33 +1483,39 @@ async fn run_deadpool(config: &RunConfig, params: &PgParams) -> Result<RunWindow
     });
     cfg.pool = Some(deadpool_postgres::PoolConfig::new(config.connections));
 
-    let pool: Pool = if config.workload == Workload::Tls {
-        use std::net::ToSocketAddrs as _;
-        let (connector, server_name) = make_tls_connector()?;
-        let endpoint = (params.host.as_str(), params.port)
-            .to_socket_addrs()
-            .map_err(|_| "无法解析数据库端点".to_owned())?
-            .next()
-            .ok_or_else(|| "数据库端点为空".to_owned())?;
-        cfg.host = Some(server_name);
-        cfg.hostaddr = Some(endpoint.ip());
-        cfg.ssl_mode = Some(DeadpoolSslMode::Require);
-        cfg.channel_binding = Some(DeadpoolChannelBinding::Require);
-        cfg.create_pool(Some(DeadpoolRuntime::Tokio1), connector)
-            .map_err(|_| "创建 deadpool TLS 连接池失败".to_owned())?
-    } else {
-        cfg.ssl_mode = Some(DeadpoolSslMode::Disable);
-        cfg.create_pool(Some(DeadpoolRuntime::Tokio1), NoTls)
-            .map_err(|_| "创建 deadpool 连接池失败".to_owned())?
-    };
+    let (pool, tls_verifier): (Pool, Option<Arc<pqc_tls::Mlkem1024Verifier>>) =
+        if config.workload == Workload::Tls {
+            let (connector, server_name, verifier) = make_tls_connector()?;
+            let endpoint = params.address.ok_or("缺少预解析 TCP 数据库端点")?;
+            cfg.host = Some(server_name);
+            cfg.hostaddr = Some(endpoint.ip());
+            cfg.ssl_mode = Some(DeadpoolSslMode::Require);
+            cfg.channel_binding = Some(DeadpoolChannelBinding::Require);
+            let created = cfg
+                .create_pool(Some(DeadpoolRuntime::Tokio1), connector)
+                .map_err(|_| "创建 deadpool TLS 连接池失败".to_owned())?;
+            (created, Some(verifier))
+        } else {
+            if let Some(address) = params.address {
+                cfg.hostaddr = Some(address.ip());
+            }
+            cfg.ssl_mode = Some(DeadpoolSslMode::Disable);
+            let created = cfg
+                .create_pool(Some(DeadpoolRuntime::Tokio1), NoTls)
+                .map_err(|_| "创建 deadpool 连接池失败".to_owned())?;
+            (created, None)
+        };
 
-    // 预热全部 pool 槽位与语句缓存。
+    // 预热全部 pool 槽位与语句缓存，并在 TLS 负载下逐条核验 MLKEM1024 握手。
     let mut prewarm = Vec::with_capacity(config.connections);
     for _ in 0..config.connections {
         let obj = pool
             .get()
             .await
             .map_err(|_| "deadpool 预热获取连接失败".to_owned())?;
+        if let Some(verifier) = &tls_verifier {
+            verifier.verify_handshake()?;
+        }
         if config.workload == Workload::Write {
             obj.prepare_typed_cached(SQL_WRITE, &[Type::INT8, Type::INT4, Type::INT4])
                 .await
@@ -1542,8 +1584,8 @@ async fn run_deadpool(config: &RunConfig, params: &PgParams) -> Result<RunWindow
             let dl = Instant::now() + Duration::from_secs(seconds);
             let hard = Instant::now() + Duration::from_secs(max_seconds);
             let mut count = 0_u64;
+            let mut start = Instant::now();
             loop {
-                let start = Instant::now();
                 if !lane_quota.should_continue_at(start, dl, hard, count) {
                     break;
                 }
@@ -1562,7 +1604,9 @@ async fn run_deadpool(config: &RunConfig, params: &PgParams) -> Result<RunWindow
                     return Err(err);
                 }
                 count += 1;
-                record_thread_local(elapsed_nanos(start));
+                let finished = Instant::now();
+                record_thread_local(duration_nanos(start, finished));
+                start = finished;
             }
             end_gate.finish().await;
             let bytes = if workload == Workload::Write {
@@ -1594,6 +1638,7 @@ async fn run_deadpool(config: &RunConfig, params: &PgParams) -> Result<RunWindow
         total_completed += c;
         total_bytes += b;
     }
+    pool.close();
 
     Ok(RunWindow {
         completed: total_completed,

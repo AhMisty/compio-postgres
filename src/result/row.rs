@@ -29,17 +29,37 @@ fn split_wire_field(bytes: &[u8]) -> Result<(Option<&[u8]>, &[u8]), CodecError> 
     Ok((Some(field), next))
 }
 
+#[inline(always)]
+fn skip_one_wire_field(bytes: &[u8]) -> Result<&[u8], CodecError> {
+    let Some((&len_bytes, after_len)) = bytes.split_first_chunk::<4>() else {
+        return Err(err_invalid("truncated row field length"));
+    };
+    let len = i32::from_be_bytes(len_bytes);
+    if len <= 0 {
+        return Ok(after_len);
+    }
+    let Ok(len) = usize::try_from(len.cast_unsigned()) else {
+        return Err(err_invalid(
+            "row field length exceeds platform address space",
+        ));
+    };
+    let Some((_, next)) = after_len.split_at_checked(len) else {
+        return Err(err_invalid("truncated row field payload"));
+    };
+    Ok(next)
+}
+
+#[cold]
 #[inline(never)]
 fn skip_wire_fields(mut rest: &[u8], count: usize) -> Result<&[u8], CodecError> {
     for _ in 0..count {
-        let (_, next) = split_wire_field(rest)?;
-        rest = next;
+        rest = skip_one_wire_field(rest)?;
     }
     Ok(rest)
 }
 
 /// 借用列布局以及协议帧或拥有型批次内字段字节的零拷贝数据行视图。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RowView<'a> {
     layout: &'a RowLayout,
     fields_bytes: &'a [u8],
@@ -56,7 +76,7 @@ impl std::fmt::Debug for RowView<'_> {
 
 impl<'a> RowView<'a> {
     /// 构造已校验列数一致的数据行视图。
-    #[inline]
+    #[inline(always)]
     pub(crate) const fn new(layout: &'a RowLayout, row: DataRow<'a>) -> Self {
         Self {
             layout,
@@ -65,7 +85,7 @@ impl<'a> RowView<'a> {
     }
 
     /// 直接由已校验列数的字段字节切片构造数据行视图。
-    #[inline]
+    #[inline(always)]
     pub(crate) const fn from_validated_fields(
         layout: &'a RowLayout,
         fields_bytes: &'a [u8],
@@ -99,7 +119,7 @@ impl<'a> RowView<'a> {
     /// 是否零列。
     #[must_use]
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.layout.is_empty()
     }
 
@@ -113,16 +133,55 @@ impl<'a> RowView<'a> {
         }
     }
 
-    /// 按列下标借用原始值（不产生堆分配；首列零循环直解，多列外置跳过循环保持热路径可内联）。
+    /// 按列下标借用原始值（不产生堆分配；前 8 列内联展开使编译器跨连续 `get(0..k)` 自动消除公共前缀扫描，超宽行外置循环）。
     #[inline(always)]
     pub fn raw(&self, index: usize) -> Result<RawValue<'a>, CodecError> {
-        let Some(&spec) = self.layout.wire_specs().get(index) else {
+        let Some(spec) = self.layout.wire_spec(index) else {
             return Err(err_invalid("column index out of bounds"));
         };
-        let rest = if index == 0 {
-            self.fields_bytes
-        } else {
-            skip_wire_fields(self.fields_bytes, index)?
+        let rest = match index {
+            0 => self.fields_bytes,
+            1 => skip_one_wire_field(self.fields_bytes)?,
+            2 => {
+                let r1 = skip_one_wire_field(self.fields_bytes)?;
+                skip_one_wire_field(r1)?
+            }
+            3 => {
+                let r1 = skip_one_wire_field(self.fields_bytes)?;
+                let r2 = skip_one_wire_field(r1)?;
+                skip_one_wire_field(r2)?
+            }
+            4 => {
+                let r1 = skip_one_wire_field(self.fields_bytes)?;
+                let r2 = skip_one_wire_field(r1)?;
+                let r3 = skip_one_wire_field(r2)?;
+                skip_one_wire_field(r3)?
+            }
+            5 => {
+                let r1 = skip_one_wire_field(self.fields_bytes)?;
+                let r2 = skip_one_wire_field(r1)?;
+                let r3 = skip_one_wire_field(r2)?;
+                let r4 = skip_one_wire_field(r3)?;
+                skip_one_wire_field(r4)?
+            }
+            6 => {
+                let r1 = skip_one_wire_field(self.fields_bytes)?;
+                let r2 = skip_one_wire_field(r1)?;
+                let r3 = skip_one_wire_field(r2)?;
+                let r4 = skip_one_wire_field(r3)?;
+                let r5 = skip_one_wire_field(r4)?;
+                skip_one_wire_field(r5)?
+            }
+            7 => {
+                let r1 = skip_one_wire_field(self.fields_bytes)?;
+                let r2 = skip_one_wire_field(r1)?;
+                let r3 = skip_one_wire_field(r2)?;
+                let r4 = skip_one_wire_field(r3)?;
+                let r5 = skip_one_wire_field(r4)?;
+                let r6 = skip_one_wire_field(r5)?;
+                skip_one_wire_field(r6)?
+            }
+            _ => skip_wire_fields(self.fields_bytes, index)?,
         };
         let (raw_bytes, _) = split_wire_field(rest)?;
         Ok(RawValue {
@@ -147,11 +206,10 @@ impl<'a> RowView<'a> {
         self.get(idx)
     }
 
-    /// 按列序迭代全部 [`RawValue`]（单迭代器直读，免去 `zip` 双游标冗余边界检查）。
+    /// 按列序迭代全部 [`RawValue`]。
+    #[must_use]
     #[inline]
-    pub fn iter_raw(
-        &self,
-    ) -> impl ExactSizeIterator<Item = RawValue<'a>> + std::iter::FusedIterator + Clone + 'a {
+    pub fn iter_raw(&self) -> RowRawIter<'a> {
         RowRawIter {
             specs: self.layout.wire_specs(),
             bytes: self.fields_bytes,
@@ -159,10 +217,39 @@ impl<'a> RowView<'a> {
     }
 }
 
+impl<'a> IntoIterator for RowView<'a> {
+    type Item = RawValue<'a>;
+    type IntoIter = RowRawIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_raw()
+    }
+}
+
+impl<'a> IntoIterator for &RowView<'a> {
+    type Item = RawValue<'a>;
+    type IntoIter = RowRawIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_raw()
+    }
+}
+
+/// [`RowView::iter_raw`] 返回的精确长度原始列值迭代器。
 #[derive(Clone)]
-struct RowRawIter<'a> {
+pub struct RowRawIter<'a> {
     specs: &'a [WireColumnSpec],
     bytes: &'a [u8],
+}
+
+impl std::fmt::Debug for RowRawIter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowRawIter")
+            .field("remaining", &self.specs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Iterator for RowRawIter<'a> {
@@ -171,7 +258,11 @@ impl<'a> Iterator for RowRawIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         let (&spec, rest_specs) = self.specs.split_first()?;
-        let (value_bytes, next) = split_wire_field(self.bytes).ok()?;
+        let Ok((value_bytes, next)) = split_wire_field(self.bytes) else {
+            self.specs = &[];
+            self.bytes = &[];
+            return None;
+        };
         self.bytes = next;
         self.specs = rest_specs;
         Some(RawValue {
@@ -182,7 +273,7 @@ impl<'a> Iterator for RowRawIter<'a> {
     }
 
     #[inline]
-    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    fn fold<B, F>(self, mut accum: B, mut f: F) -> B
     where
         Self: Sized,
         F: FnMut(B, Self::Item) -> B,
@@ -202,8 +293,6 @@ impl<'a> Iterator for RowRawIter<'a> {
                 },
             );
         }
-        self.specs = &[];
-        self.bytes = &[];
         accum
     }
 
@@ -214,11 +303,11 @@ impl<'a> Iterator for RowRawIter<'a> {
             self.bytes = &[];
             return None;
         };
-        let mut cursor = self.bytes;
-        for _ in 0..n {
-            let (_, next) = split_wire_field(cursor).ok()?;
-            cursor = next;
-        }
+        let Ok(cursor) = skip_wire_fields(self.bytes, n) else {
+            self.specs = &[];
+            self.bytes = &[];
+            return None;
+        };
         self.specs = rest_specs;
         self.bytes = cursor;
         self.next()
@@ -264,6 +353,13 @@ impl<'a> RowCursor<'a> {
         self.specs.len()
     }
 
+    /// 是否已无剩余未读列。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
     /// 读取并借出下一列原始值。
     #[inline]
     pub fn next_raw(&mut self) -> Result<RawValue<'a>, CodecError> {
@@ -289,7 +385,11 @@ impl<'a> RowCursor<'a> {
     /// 跳过下一列而不解码。
     #[inline]
     pub fn skip(&mut self) -> Result<(), CodecError> {
-        let _ = self.next_raw()?;
+        let Some((_, rest_specs)) = self.specs.split_first() else {
+            return Err(err_invalid("no remaining columns in row"));
+        };
+        self.bytes = skip_one_wire_field(self.bytes)?;
+        self.specs = rest_specs;
         Ok(())
     }
 

@@ -44,7 +44,7 @@ class LinuxCounters(unittest.TestCase):
     @staticmethod
     def write(path, contents):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(contents + "\n", encoding="ascii")
+        path.write_text(contents + "\n", encoding="utf-8")
 
     def sample(self, **kw):
         return kernel.sample(self.group, {2, 3}, {11, 12}, kw.get("devices"),

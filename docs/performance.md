@@ -36,12 +36,16 @@
   - `SendPolicy::BeforeBufferedRead`（`TcpOptions::low_latency()`）在交付已缓冲响应与进入阻塞等待前优先推进待发送数据，
     适合单在途、慢查询、高 RTT 与全双工低尾延迟场景。
   - `SendPolicy::CoalesceBuffered`（`TcpOptions::high_throughput()`）优先交付已缓冲的完整响应帧，
-    并在请求源未暂停且在途非空时保留暂存至合并水位再立即非阻塞推发（即使接收缓冲仍有待排空帧亦即时写出合并批），显著降低 `sendto` 系统调用与 TCP 小包开销并维持全双工高在途深度；请求源暂停返回 `Pending` 或在途归零时仍立即刷出。
-  - 协作模式下若刚交付过响应、请求源暂空且暂存尚未达到合并阈值，在连接将要排空、累计交付已达合并阈值或接收缓冲无完整帧时
-    先让出一轮事件循环接纳新续投，配合 `SendPolicy::BeforeBufferedRead` 兼顾高吞吐与低尾延迟。
+    并在请求源未暂停且在途非空时保留暂存至合并水位再立即非阻塞推发（即使接收缓冲仍有待排空帧亦即时写出合并批），
+    显著降低 `sendto` 系统调用与 TCP 小包开销并维持全双工高在途深度；请求源暂停返回 `Pending` 或在途归零时仍立即刷出。
+  - 协作模式下若刚交付过响应、请求源暂空且暂存尚未达到合并阈值，在接收缓冲已无完整响应帧（或在途已归零）时
+    才主动让出一轮事件循环接纳新续投，确保单次接收内的全部就绪响应一次唤醒并整批续投，消除中途过早让出导致的批次碎片化。
 - **紧凑在途环与布局缓存**：
-  - PostgreSQL 按提交顺序返回流水线结果。`pipeline_window` 为每个在途成员仅保存 2 字节列布局索引（深度 256 的环主体索引仅占 512 字节），收到响应后回调并释放槽位。
-  - `pipeline_collect` 按深度与请求数中的较小值分配在途槽位（至少 2 槽且向上取整至二次幂），同一连接复用此前已分配的较大环，缩短请求切片不会释放容量。
+  - PostgreSQL 按提交顺序返回流水线结果。`pipeline_window` 为每个在途成员仅保存 2 字节列布局索引
+    （连接默认内嵌 64 槽在途环，`max_inflight <= 64` 时新建连接首次流水线即零堆分配；深度 256 的环主体索引仅占 512 字节），收到响应后回调并释放槽位。
+  - `pipeline_collect` 与 `pipeline_collect_into` 按深度与请求数中的较小值分配在途槽位（至少 2 槽且向上取整至二次幂），
+    同一连接复用此前已分配的较大环，缩短请求切片不会释放容量；
+    `pipeline_collect_into` 进一步原地复用输出切片及各槽位的 `OwnedBatch` 缓冲（按本次 `max_result_bytes_per_member` 动态对齐上限），稳态零堆分配。
   - 频繁交替执行多条命名语句时，可用 `StatementLimits::max_layout_hint_slots` 为列布局查找设置额外的索引预算；默认使用八槽快速缓存与线性查找。
 - 外层事件循环可以分别向 [`BatchRing`](service.md#同步双环队列batchring) 提交请求和收割结果。
   提交时会同时预留完成队列的容量；消费者来不及收割时，生产者立即收到背压，无需为排队的请求分别创建 `Future` 或注册 `Waker`。
@@ -49,13 +53,18 @@
 ### 线性紧凑接收与 Linux `io_uring` 多发射接收
 
 - 解析器按连续字节切片借用帧和列值。TCP 分段、TLS 记录和 PostgreSQL 帧的边界各自独立。
-  接收缓冲保留未完成的帧，尾部空间不足时紧凑搬移，使跨多次读取的帧仍可连续访问。
+  明文线性接收缓冲惰性分配并在首次缓冲跨包帧时以 8 KiB 自适应初窗启动，以维持短查询与常规流水线的 L1/L2 缓存局部性并降低多连接常驻内存，
+  进入 `COPY OUT`、`max_inflight >= 64` 流水线、读满初窗或遇到跨窗大帧时一步晋升至 `receive_capacity`（超大帧单次扩容步长亦以 `receive_capacity` 为上限）；
+  尾部空间不足时紧凑搬移，使跨多次读取的帧仍可连续访问。
+- 在 Unix 完成式驱动（明文 TCP、Unix 域套接字与完成式无缓冲 TLS）上，处于连续多包或全双工流水线收帧态的连接优先执行单次乐观非阻塞 `recv(MSG_DONTWAIT)`，
+  直接排空排帧期间已到达内核缓冲的响应而免除单次 `Recv` 堆分配与 `io_uring_enter`；
+  从空闲协议边界发起新往返前自动复位该标记，避免单在途查询产生多余的 `EAGAIN` 系统调用。
 - **Linux `io_uring` 多发射接收（`ReceiveMode::PreferMultishot`）**：
   - Linux 完成式 TCP、Unix 与无缓冲 TLS 连接均可显式选择 `ReceiveMode::PreferMultishot`，
     优先使用 Provided Buffer Ring（明文路径就地零拷贝解析完整帧，TLS 路径在握手完成后启用多发射接收密文）。
   - `compio::driver::ProactorBuilder` 默认仅预分配 8 个 8 KiB 内核缓冲槽位；在单 worker 维护多条并发连接或开启高深度流水线时，
-    应显式调大 `ProactorBuilder::buffer_pool_size`（建议不少于活跃连接数的 2 倍并向上取整至 2 的幂，
-    并结合响应帧宽度调整 `buffer_pool_buffer_len`），避免因 `ENOBUFS` 频繁退回单次接收。
+    应显式调大 `ProactorBuilder::buffer_pool_size`（建议将单 worker 缓冲池总字节控制在 `2–4 MiB` 以兼顾零 `ENOBUFS` 与物理核 L2/L3 缓存局部性：
+    短查询与高深度流水线推荐 `512 × 8 KiB`，大吞吐 `COPY OUT` 或满帧 `16 KiB` TLS 记录推荐 `128 × 32 KiB`）。
   - 缓冲池短暂耗尽（`ENOBUFS`）时本次读取使用单次接收，下一次仍尝试挂载多发射；
     若运行时未使用 `io_uring`、无法取得缓冲池、内核拒绝操作或接收流连续三次提前结束，则本连接余下读取固定使用单次接收；
     断连等流错误照常返回调用方。
@@ -63,8 +72,10 @@
   `ProactorBuilder::single_issuer(true)`、`coop_taskrun(true)`、`taskrun_flag(true)` 与 `defer_taskrun(true)`
   （Linux 5.19/6.0 仅可启用 `coop_taskrun(true)` + `taskrun_flag(true)`，以上标志均勿与 `SQPOLL` 同开），
   减少内核态 `io_uring` 锁竞争与中途信号中断开销。
-- `TcpOptions::with_recv_buffer` 在建连前设置 `SO_RCVBUF`，本端接收缓冲大小影响 TCP 通告的接收窗口及握手时的窗口缩放协商。
-  `with_send_buffer` 设置 `SO_SNDBUF`，限制本端为待发数据保留的发送缓冲。两项实际生效值可在建连后通过 `Connection::socket_buffer_snapshot` 读取。
+- `TcpOptions::with_recv_buffer`、`TcpConfig::with_recv_buffer`、
+  `TlsConnectConfig::with_recv_buffer` 与 `UnixOptions::with_recv_buffer`
+  （或 `UnixConfig::with_recv_buffer`）在建连前设置 `SO_RCVBUF`（TCP 下影响本端通告的接收窗口及握手窗口缩放协商）。
+  `with_send_buffer` 在建连前设置 `SO_SNDBUF`，限制本端为待发数据保留的发送缓冲。两项实际生效值可在建连后通过 `Connection::socket_buffer_snapshot` 读取。
 
 ### 全平台无缓冲 TLS
 
@@ -72,25 +83,42 @@
 默认配置对应用数据使用 64 KiB 合并目标，握手和控制记录按协议需要推进。
 
 - TLS 传输直接运行在 `rustls::client::UnbufferedClientConnection` 之上，在所属 runtime 上推进 TLS 记录加解密；
-  密文使用独立缓冲，解密明文通过内联快路径直接写入预留帧缓冲（`RxBuffer`），单遍连续解密缓冲内积压的完整 TLS 记录并由帧排空循环集中消费。
-- Unix 上的 `Connection::connect_tls_readiness` 使用同一套 TLS 状态机；套接字读写遇到 `WouldBlock` 才等待就绪通知。
-- 密文收发缓冲以紧凑初窗启动（接收 4 KiB 单次容纳 `MLKEM1024` `ServerHello` 与常规证书链，遇到 `ML-DSA-87` 大证书链时在握手期阶梯提升至 18 KiB，进入业务流读满窗口后再平滑提升至完整配置窗口；发送 2 KiB 单次容纳 `MLKEM1024` `ClientHello`），配合惰性帧缓冲与惰性尾缓冲消除短连接冗余清零与 `Terminate` 阶段的额外分配；
-  稳态下保留已初始化容量并在 `Poll::Pending` 恢复路径上零重分配，RFC 5929 通道绑定摘要仅在实际协商 `SCRAM-SHA-256-PLUS` 时才计算叶证书哈希。
+  发送侧自动将发送环多段待发切片合并加密为单条最高 16 KiB 的 TLS 1.3 应用记录，
+  接收侧对单条记录或 `>= 2 KiB` 应用记录直接在 `rx_cipher` 或 Linux `io_uring` 受管缓冲（`BufferRef`）上零拷贝就地排空（保持 16 KiB 记录驻留 L1d 缓存并免除线性帧缓冲拷贝），
+  对同批到达的多条 `< 2 KiB` 小记录则在单轮状态机步进内连续解密拼入 L1d 热帧缓冲供多帧融合扫描一次消费。
+- 密文收发缓冲以紧凑初窗启动（接收 4 KiB 单次容纳 `MLKEM1024` `ServerHello` 与常规证书链，遇到 `ML-DSA-87` 大证书链时在握手期阶梯提升至 18 KiB，
+  进入业务流读满窗口后再平滑提升至完整配置窗口；发送 2 KiB 单次容纳 `MLKEM1024` `ClientHello`）。
+  默认预算下建连将 `ClientFinished` 与首帧加密 `StartupMessage` 同批写出、关闭时将加密 `Terminate` 与 `close_notify` 同批写出，
+  配合惰性帧缓冲与惰性尾缓冲消除短连接冗余清零与关闭阶段的额外分配，且建连入口支持直接借用 `&TlsConnectConfig` 模板复用凭证与启动配置。
+  稳态下保留已初始化容量并在 `Poll::Pending` 恢复路径上零重分配，RFC 5929 通道绑定摘要仅在实际协商 `SCRAM-SHA-256-PLUS` 时才计算叶证书哈希，
+  且 `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS` 基于单一栈帧 `Zeroizing` 工作区与 `sha2::block_api::compress256` 预计算 `ipad` / `opad` 压缩中间态以消除逐轮析构清零开销。
 
 ## 编解码与内存复用策略
 
-- **零中间分配参数与内联轻量元数据**：
-  - 标量参数内联保存，单参数及多参数热路径直接按定长栈缓冲编码至发送尾缓冲；字符串、字节串、JSON 文本与 1D 基础切片数组直接编码，省去中间容器。
-  - 0 参与 1 参预备语句的 OID 元数据、8 列以内的 `RowLayout` 列规格与 32 列以内的 `CopyColumnFormats` 均内联存储；
+- **零中间分配参数、预烘焙报文模板与内联轻量元数据**：
+  - 标量参数与 `<= 16` 字节短编码值内联保存，`EncodedValue` 提供 25 字节栈上小缓冲内联；
+    单参数及多参数热路径直接编码至发送尾缓冲，字符串、字节串、JSON 文本、`&Json<T>` / `&Jsonb<T>` 流式结构体、`JsonPath` 与 1D 基础切片数组直接编码，省去中间容器。
+  - `PreparedStatement` 采用紧凑编号命名（`s<id>`），内联存储结果列数、首列标量规格与 96 字节双层预烘焙 `Bind + Execute [+ Sync]` 报文模板
+    （第 1 层覆盖 0 至 4 个定长二进制标量参数整块写出并原位回填参数字节，第 2 层复用预烘焙 `Bind` 前缀单遍直写多参数与变长参数并回填帧长，整体控制在 3 条缓存行以内）；
+    16 列以内的 `RowLayout` 列规格与列名 4 字节前导标签（`name_tags`）及 32 列以内的 `CopyColumnFormats` 均内联存储；
     会话参数缓存 `SessionParameters` 将启动期全部键值紧凑存入单一连续 UTF-8 缓冲，免除逐项 `String` 与平衡树节点堆分配。
-- **连续批帧排空与复用拥有型批次**：
-  查询执行、标量读取、流式回调、`query_collect_into` 与双环流水线均在单次借用中连续排空接收缓冲内全部就绪帧；
+- **多帧融合连续排空与复用拥有型批次**：
+  查询执行、标量读取、流式回调、`simple_execute` / 事务控制、`query_collect_into`、双环流水线及单往返 `PreparedTransaction`
+  均在单次借用中对连续未读缓冲执行多帧融合快路径匹配与连续就绪帧排空；
   反复执行的集合查询应复用同一个 `OwnedBatch<A>`，配合预留容量与 `AllocationPolicy::Fixed` 可在稳态下消除缓冲重分配（容量不足时返回错误，默认与自定义分配器均适用）。
 - **零 DOM JSON**：
   启用 `serde_json` 特性时，优先使用 `Json<T>` 与 `Jsonb<T>` 直接从协议帧字节反序列化到业务结构体，跳过 `serde_json::Value` 树构造。
-- **`COPY IN` 载荷复用与缓冲收缩**：
-  - 连续切片可用 `CopyIn::send_all`（64 KiB 步长流式分片）或 `CopyIn::finish_with`（末帧 `CopyData` 与 `CopyDone` 同缓冲合并提交）；需要预先流式拼装时可通过 `CopyDataBuffer`（实现 `std::io::Write`）直接写入载荷并调用 `CopyIn::send_owned`，多段离散借用切片可使用 `send_batch` 集中复制到发送缓冲。
-  - 套接字可写时直接发送，写入受阻或流式输入暂停时同步接收服务端通知与错误避免死锁；大批量查询或 `COPY` 后若连接长空闲，可调用 `Connection::trim_buffers()` 将内部收发缓冲收缩至配置基线。
+- **`COPY IN` / `COPY OUT` 预备语句与零拷贝传输**：
+  - 高频重复批量导入导出优先使用 `copy_in_prepared` 与 `copy_out_prepared` 走扩展协议（跳过服务端每批次重复的 SQL 词法语法解析与规划）。
+  - 连续切片或多段离散借用切片可用 `CopyIn::send`、`CopyIn::send_all`、`CopyIn::send_and_finish` 或 `CopyIn::send_batch`
+    （按 `CopyInLimits.max_packet_bytes` 与连接 `max_request_len` 的较小值自动分片；
+    在 Unix 明文套接字空闲且总分片不超过 8 段时，直接以最多 17 个聚集 `IoSlice` 将 5 字节 `CopyData` 帧头、调用方只读载荷切片及末尾 `CopyDone`/`Sync` 单次非阻塞直写进内核套接字缓冲，消除用户态载荷拷贝与发送缓冲扩容；
+    遇写背压、超过 8 段或 TLS 加密传输时自动回退至尾缓冲单次预留提交），
+    需要预先流式拼装时可通过 `CopyDataBuffer`（实现 `std::io::Write`）直接写入载荷，
+    循环复用缓冲调用 `CopyIn::send_buffer`（或单次移交调用 `CopyIn::send_owned`），
+    导出侧在连续未读缓冲上批量融合排空 `CopyData` 帧并支持 `CopyOut::collect_into` 复用目标字节缓冲。
+  - 套接字可写时直接发送，写入受阻或流式输入暂停时同步接收服务端通知与错误避免死锁；
+    大批量查询或 `COPY` 后若连接长空闲，可调用 `Connection::trim_buffers()` 将内部收发缓冲收缩至配置基线。
 
 ## 基准运行方式
 
@@ -107,17 +135,30 @@ cargo bench --locked --bench workload -- --self-check
 
 连接真实 PostgreSQL 19 测量各核心工作负载（需先按[外部 PostgreSQL 环境变量表](testing.md#方式三对接外部已运行的-postgresql-19)设置 `CPG_*` 环境变量）：
 
+单连接标量往返延迟与单往返流水线事务（`PreparedTransaction`）：
+
 ```sh
-# 单连接标量往返延迟
 cargo bench --locked --bench workload -- tcp scalar
+cargo bench --locked --bench workload -- tcp tx_pipeline
+```
 
-# 单连接双环流水线吞吐（每批 32 条）
+单连接双环流水线吞吐（每批 32 条，分别测量逐语句独立 `Sync` 与组级共享 `SyncMode::GroupStream`）：
+
+```sh
 cargo bench --locked --bench workload -- tcp pipeline
+cargo bench --locked --bench workload -- tcp pipeline_group
+```
 
-# COPY OUT 零拷贝流式消费
+`COPY IN` / `COPY OUT` 预备语句批量传输：
+
+```sh
+cargo bench --locked --bench workload -- tcp copy_in
 cargo bench --locked --bench workload -- tcp copy_out
+```
 
-# 服务层组件（连接池、批式派发器与批环）
+服务层组件（连接池、批式派发器与批环）：
+
+```sh
 cargo bench --locked --bench workload -- tcp pool
 cargo bench --locked --bench workload -- tcp dispatcher
 cargo bench --locked --bench workload -- tcp batch_ring
@@ -125,9 +166,10 @@ cargo bench --locked --bench workload -- tcp batch_ring
 
 参数与输出口径说明：
 
-- **传输模式**（第一位置参数）：全平台支持 `tcp`、`tls`；Unix 额外支持 `unix`、`tcp_readiness`、`tls_readiness`、`unix_readiness`。
-- **操作计数（`operations`）**：普通模式统计完成的查询数，`copy_out` 统计完成的 COPY 命令数。
-- **延迟单位（`latency_unit`）**：`copy_out` 测量一条 COPY 命令，其余模式均测量单个请求；未满足 `N × (1 - p) >= 1` 的高分位输出 `-`。
+- **传输模式**（第一位置参数）：全平台支持 `tcp`、`tls`；Unix 额外支持 `unix`。
+- **操作计数（`operations`）**：普通模式统计完成的查询数，`tx_pipeline` 统计完成的单往返事务数，`copy_in` 与 `copy_out` 统计完成的 COPY 命令数。
+- **延迟单位（`latency_unit`）**：`copy_in` 与 `copy_out` 测量一条 COPY 命令，`tx_pipeline` 测量一个事务，
+  其余模式均测量单个请求；未满足 `N × (1 - p) >= 1` 的高分位输出 `-`。
 - **分位样本（`latency_samples`）**：记录实际计入分位数的样本数；步长采样的最大值仅涵盖被采样的请求。
 
 跨客户端测试的部署、负载与统计口径见仓库的[对照基准指南](https://github.com/AhMisty/compio-postgres/tree/main/bench-compare)。

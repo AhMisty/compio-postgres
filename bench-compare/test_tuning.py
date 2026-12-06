@@ -4,6 +4,7 @@ import csv
 import gzip
 import json
 from pathlib import Path
+import os
 import sys
 import tempfile
 import unittest
@@ -34,7 +35,8 @@ def resources(header, times):
     for t in times:
         row = dict.fromkeys(header, 1)
         row.update(unix_ms=t, monotonic_ns=t * 1_000_000, cpu_usec=t * 100,
-                   user_usec=t * 60, sys_usec=t * 40)
+                   user_usec=t * 60, sys_usec=t * 40,
+                   rx_bytes=t * 200_000, tx_bytes=t * 100_000)
         if "cpu_budget_cores" in header:
             row["cpu_budget_cores"] = 8
             row["cpu_mask_hex"] = "ff"
@@ -59,7 +61,7 @@ def fixture(study, plan, stage, base, selection_id=None):
                       COMPLETE_SOURCE_SHA256="1" * 64, COMPLETE_METHOD_SHA256="2" * 64)
         (cell / f"run-{phase}.txt").write_text("".join(f"{k}={v}\n" for k, v in params.items()), encoding="utf-8")
         bins = {f"compare-{name}": "3" * 64 for name in tuning.build_info.BINARIES}
-        (cell / "binaries.sha256").write_text("".join(f"{h}  {k}\n" for k, h in bins.items()))
+        (cell / "binaries.sha256").write_text("".join(f"{h}  {k}\n" for k, h in bins.items()), encoding="utf-8")
         tuning.save_new(cell / "build-info.json", dict(mode="native", binaries=bins, flags_sha256="5" * 64,
                         source_sha256=params["SOURCE_SHA256"], rustc="rustc", cargo="cargo", go="go", libpq="libpq"))
 
@@ -110,13 +112,13 @@ def fixture(study, plan, stage, base, selection_id=None):
 
 
 def diagnostics(path, target="a" * 64):
-    with path.open(newline="", encoding="utf8") as f:
+    with path.open(newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     profile = dict(format=db_bottlenecks.FORMAT, period_ms=200, cpu_mask_hex="ff",
                    pss=False, devices={"data": [], "wal": []})
     column = db_bottlenecks.PROFILE_COLUMN
     csv_file(path, [*summarize.DB_HEADER, column], [r | {column: db_bottlenecks.profile_id(profile)} for r in rows])
-    with gzip.open(db_bottlenecks.archive_path(path), "wt", encoding="ascii") as f:
+    with gzip.open(db_bottlenecks.archive_path(path), "wt", encoding="utf-8") as f:
         db_bottlenecks.record(f, profile)
         for tick, row in enumerate(rows):
             wall, mono = int(row["unix_ms"]), int(row["monotonic_ns"])
@@ -152,7 +154,8 @@ class TuningTests(unittest.TestCase):
         tuning.checked_plan(p | {"phase": "concurrency", "configs": ["compio-pool:1:64"]})
         tuning.checked_plan(p | {"phase": "write", "min_samples": 100_000_000})
         tuning.checked_plan(p | {"phase": "tls_connect", "min_samples": 100_000_000})
-        tuning.checked_plan(p | {"phase": "copy_in", "warmup": 0, "min_samples": 100_000_000})
+        copy_plan = tuning.checked_plan(p | {"phase": "copy_in", "warmup": 0, "min_samples": 100_000_000})
+        self.assertEqual(tuning.selection_tails(copy_plan), ["p99", "p99.9", "p99.99", "p99.999"])
 
     def test_dry_run_never_opens_a_database_or_creates_a_cell(self):
         p = sample_plan()
@@ -299,7 +302,7 @@ class TuningTests(unittest.TestCase):
             with patch.object(sys, "argv", args):
                 summarize.main()
             report = out / "bottlenecks-read.csv"
-            with report.open(newline="") as f:
+            with report.open(encoding="utf-8", newline="") as f:
                 metrics = [r for r in csv.DictReader(f) if r["metric"] == "pg_lock_waiters_sample_mean"]
             self.assertEqual({(r["client"],r["round"]) for r in metrics},
                              {("compio","1"), ("compio","2"), ("tokio","1"), ("tokio","2")})
@@ -382,11 +385,11 @@ class TuningTests(unittest.TestCase):
             confirm = fixture(study, p, "confirmation", 90000, tuning.digest(selected))
             cell = study / "confirmation" / tuning.cell_name(*tuning.points(p, "confirmation")[0])
             receipt = cell / "tuning-cell.json"
-            old = json.loads(receipt.read_text())
-            receipt.write_text(json.dumps(old | {"selection": "unrelated"}))
+            old = json.loads(receipt.read_text(encoding="utf-8"))
+            receipt.write_text(json.dumps(old | {"selection": "unrelated"}), encoding="utf-8")
             with self.assertRaises(tuning.Invalid):
                 tuning.report(study, p, confirm, cal)
-            receipt.write_text(json.dumps(old))
+            receipt.write_text(json.dumps(old), encoding="utf-8")
             db_info = confirm.parent / "machine-db.txt"
             machine = db_info.read_text(encoding="utf-8")
             db_info.write_text(machine.replace("test db cpu", "different model"), encoding="utf-8")
@@ -397,6 +400,71 @@ class TuningTests(unittest.TestCase):
             with self.assertRaises((OSError, SystemExit)):
                 tuning.report(study, p, confirm, cal)
             self.assertFalse((study / "comparison.csv").exists())
+
+    def test_unix_plan_cli_env_validation_and_db_cpu_affinity_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli_study = root / "unix-cli"
+            tuning.main([
+                "plan", str(cli_study), "--phase", "read", "--configs", "compio:1,tokio:1",
+                "--connections", "2,4", "--workers", "1", "--cpus", "0,2",
+                "--unix-path", "/var/run/postgresql/.s.PGSQL.55432", "--db-cpus", "4-11",
+            ])
+            frozen_cli = tuning.read_json(cli_study / "plan.json")
+            self.assertEqual(frozen_cli["transport"], "unix")
+            self.assertEqual(frozen_cli["unix_path"], "/var/run/postgresql/.s.PGSQL.55432")
+            self.assertEqual(frozen_cli["db_cpus"], "4-11")
+
+            env_study = root / "unix-env"
+            with patch.dict(os.environ, {
+                "CPG_UNIX_PATH": "/var/run/postgresql/.s.PGSQL.55432",
+                "CPG_DB_CPUS": "4-11",
+            }, clear=False):
+                tuning.main([
+                    "plan", str(env_study), "--phase", "read", "--configs", "compio:1,tokio:1",
+                    "--connections", "2,4", "--workers", "1", "--cpus", "0,2",
+                ])
+            self.assertEqual(tuning.read_json(env_study / "plan.json")["transport"], "unix")
+
+            for bad_args in (
+                ["plan", str(root / "bad-only-db"), "--phase", "read", "--configs", "compio:1",
+                 "--connections", "2", "--workers", "1", "--cpus", "0,2", "--db-cpus", "4-11"],
+                ["plan", str(root / "bad-tls"), "--phase", "tls", "--configs", "compio:1",
+                 "--connections", "2", "--workers", "1", "--cpus", "0,2",
+                 "--unix-path", "/var/run/postgresql/.s.PGSQL.55432", "--db-cpus", "4-11"],
+                ["plan", str(root / "bad-tls-conn"), "--phase", "tls_connect", "--configs", "compio:1",
+                 "--connections", "2", "--workers", "1", "--cpus", "0,2",
+                 "--unix-path", "/var/run/postgresql/.s.PGSQL.55432", "--db-cpus", "4-11"],
+                ["plan", str(root / "bad-sock"), "--phase", "read", "--configs", "compio:1",
+                 "--connections", "2", "--workers", "1", "--cpus", "0,2",
+                 "--unix-path", "relative/.s.PGSQL.55432", "--db-cpus", "4-11"],
+                ["plan", str(root / "bad-overlap"), "--phase", "read", "--configs", "compio:1",
+                 "--connections", "2", "--workers", "1", "--cpus", "0,2",
+                 "--unix-path", "/var/run/postgresql/.s.PGSQL.55432", "--db-cpus", "2-9"],
+            ):
+                with self.subTest(bad_args=bad_args), self.assertRaises(tuning.Invalid):
+                    tuning.main(bad_args)
+
+            # observations() 必须通过 summarize.verify_db_cpu_affinity 复核数据库实测 CPU 掩码。
+            obs_study = root / "unix-obs"
+            obs_study.mkdir()
+            unix_plan = tuning.checked_plan(sample_plan() | {
+                "transport": "unix",
+                "unix_path": "/var/run/postgresql/.s.PGSQL.55432",
+                "db_cpus": "4-11",
+            })
+            db = fixture(obs_study, unix_plan, "calibration", 10_000)
+            # 默认夹具 cpu_mask_hex="ff" 包含客户端核 0,2，必须拒绝。
+            with self.assertRaises(SystemExit):
+                tuning.select(obs_study, unix_plan, db)
+            # 将数据库实测掩码修正为 4-11（0xff0）后可通过选型。
+            with db.open(newline="", encoding="utf-8") as stream:
+                db_rows = list(csv.DictReader(stream))
+            for r in db_rows:
+                r["cpu_mask_hex"] = "ff0"
+            csv_file(db, summarize.DB_HEADER, db_rows)
+            selected = tuning.select(obs_study, unix_plan, db)
+            self.assertEqual(len(selected["selected"]), 2)
 
 
 if __name__ == "__main__":

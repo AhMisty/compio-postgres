@@ -56,6 +56,8 @@ class CopyResources(unittest.TestCase):
                        cpu_usec=[v*100 + (10**10 if v >= 6120 else 0) for v in times],
                        user_usec=[v*70 + (7*10**9 if v >= 6120 else 0) for v in times],
                        sys_usec=[v*30 + (3*10**9 if v >= 6120 else 0) for v in times],
+                       rx_bytes=[i * 2_097_152 + (10**11 if v >= 6120 else 0) for i, v in enumerate(times)],
+                       tx_bytes=[i * 1_048_576 + (5 * 10**10 if v >= 6120 else 0) for i, v in enumerate(times)],
                        memory_kib=[1024 if v < 2020 or v > 6020 else 10**8 for v in times],
                        rss_sum_kib=[1024] * len(times), pss_sum_kib=[math.nan] * len(times))
 
@@ -69,6 +71,8 @@ class CopyResources(unittest.TestCase):
         self.assertAlmostEqual(entry["db_user_cores"], .07)
         self.assertAlmostEqual(entry["db_sys_cores"], .03)
         self.assertAlmostEqual(entry["db_us"], 25000)
+        self.assertAlmostEqual(entry["db_rx_bytes_per_query"], 2_621_440.0)
+        self.assertAlmostEqual(entry["db_tx_bytes_per_query"], 1_310_720.0)
         self.assertAlmostEqual(entry["db_sample_coverage"], .8)
         self.assertEqual(entry["steady_rss_mib"], 2)
         self.assertEqual(entry["db_memory_mib"], 1)
@@ -79,6 +83,8 @@ class CopyResources(unittest.TestCase):
         for point in ts:
             self.assertAlmostEqual(point["client_cores"], .2)
             self.assertAlmostEqual(point["db_cores"], .1)
+            self.assertAlmostEqual(point["db_rx_mib_s"], 10.0)
+            self.assertAlmostEqual(point["db_tx_mib_s"], 5.0)
             self.assertEqual(point["db_memory_mib"], 1)
 
         dest = self.root / "heap-series.csv"

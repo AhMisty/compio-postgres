@@ -122,15 +122,22 @@ def cpu_capacity(directory, pids, root=Path("/sys/fs/cgroup"), affinity=None):
     return allowed, budget
 
 
-def _effective_host_cpus(fallback: set[int]) -> set[int]:
-    """在采样器已预绑单核时，按 cgroup 有效集合与在线 CPU 顺序回查宿主机可用核心池。"""
+def _effective_host_cpus(
+    fallback: set[int],
+    database_cpus: set[int] = frozenset(),
+    siblings: set[int] = frozenset(),
+) -> set[int]:
+    """在采样器已预绑核或处于独立监控切片时，按全局容器 cpuset 与在线 CPU 顺序回查宿主机可用核心池。"""
     try:
         for line in Path("/proc/self/cgroup").read_text().splitlines():
             if line.startswith("0::"):
                 rel = line[3:].lstrip("/")
                 text = (Path("/sys/fs/cgroup") / rel / "cpuset.cpus.effective").read_text().strip()
                 if text:
-                    return cpu_list(text)
+                    pool = cpu_list(text)
+                    if set(database_cpus) <= pool and len(pool - set(siblings)) >= 3:
+                        return pool
+                break
     except (OSError, ValueError):
         pass
     try:
@@ -152,10 +159,14 @@ def pin_sampler(database_cpus):
     client_spec = os.environ.get("CLIENT_CPUS", "").strip()
     if client_spec and client_spec != "auto":
         excluded.update(cpu_list(client_spec))
-    elif client_spec == "auto" or os.environ.get("CPG_UNIX_PATH", "").strip():
+    elif (
+        client_spec == "auto"
+        or os.environ.get("CPG_UNIX_PATH", "").strip()
+        or os.environ.get("CPG_INTERFACE", "").strip() == "unix"
+    ):
         non_db = current_affinity - siblings
         if len(non_db) < 3:
-            non_db = _effective_host_cpus(current_affinity) - siblings
+            non_db = _effective_host_cpus(current_affinity, set(database_cpus), siblings) - siblings
         if non_db:
             excluded.update(cpu_list(sibling_pair("auto", allowed=non_db)))
     for cpu in excluded:
@@ -270,8 +281,9 @@ def main() -> None:
     pin_sampler(initial_cpus)
     cpu_mask = format(sum(1 << cpu for cpu in initial_cpus), "x")
     devices = {"data": sorted(set(args.data_device)), "wal": sorted(set(args.wal_device))}
+    clk_tck = max(1, int(os.sysconf("SC_CLK_TCK"))) if hasattr(os, "sysconf") else 100
     profile = {"format": db_bottlenecks.FORMAT, "period_ms": args.interval_ms, "cpu_mask_hex": cpu_mask,
-               "pss": args.pss, "devices": devices}
+               "clk_tck": clk_tck, "pss": args.pss, "devices": devices}
     stopping = False
 
     def stop(signum, frame):

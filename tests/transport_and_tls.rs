@@ -1,4 +1,5 @@
-//! 传输层套接字选项、全平台无缓冲 TLS（含断连关闭安全与自定义 CryptoProvider）与跨 Unix 就绪驱动测试。
+//! 传输层套接字选项、全平台无缓冲 TLS（含断连关闭安全与自定义 CryptoProvider）与 Unix 域套接字完成式驱动测试。
+#![forbid(unsafe_code)]
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -19,7 +20,7 @@ use support::{MockPeer, complete_pg19_startup, read_frontend_msg, run_local};
 fn connecting_without_a_compio_runtime_returns_wrong_runtime() {
     use std::task::{Context, Poll, Waker};
 
-    let config = compio_postgres::TcpConfig::plaintext(
+    let config = compio_postgres::TcpConfig::new(
         ([127, 0, 0, 1], 5432).into(),
         "fixture",
         "fixture",
@@ -37,30 +38,24 @@ fn connecting_without_a_compio_runtime_returns_wrong_runtime() {
 }
 
 #[test]
-fn prefer_multishot_is_rejected_before_entering_io_on_incompatible_transports() {
-    #[cfg(unix)]
-    use compio_postgres::UnixConfig;
+fn connect_transports_check_owner_runtime_with_all_receive_modes() {
     use compio_postgres::{AuthenticationPolicy, Error, ReceiveMode};
+    #[cfg(unix)]
+    use compio_postgres::{UnixConfig, UnixOptions};
     use std::task::{Context, Poll, Waker};
 
-    fn poll_connect<T>(future: impl Future<Output = Result<T, Error>>, compatible: bool) {
+    fn poll_connect<T>(future: impl Future<Output = Result<T, Error>>) {
         let mut future = std::pin::pin!(future);
         let mut cx = Context::from_waker(Waker::noop());
         let result = future.as_mut().poll(&mut cx);
-        if compatible {
-            assert!(matches!(result, Poll::Ready(Err(Error::WrongRuntime))));
-        } else {
-            assert!(matches!(result, Poll::Ready(Err(Error::InvalidInput(_)))));
-        }
+        assert!(matches!(result, Poll::Ready(Err(Error::WrongRuntime))));
     }
 
     let options = support::test_connection_options(WireLimits::standard());
     for mode in [ReceiveMode::SingleShot, ReceiveMode::PreferMultishot] {
-        #[cfg(unix)]
-        let single = mode == ReceiveMode::SingleShot;
         let tcp = TcpOptions::low_latency().with_receive_mode(mode);
         let endpoint = (std::net::Ipv4Addr::LOCALHOST, 5432).into();
-        let cfg = compio_postgres::TcpConfig::plaintext(
+        let cfg = compio_postgres::TcpConfig::new(
             endpoint,
             "u",
             "d",
@@ -68,22 +63,19 @@ fn prefer_multishot_is_rejected_before_entering_io_on_incompatible_transports() 
             tcp,
             options.clone(),
         );
-        #[cfg(unix)]
-        poll_connect(Connection::connect_tcp_readiness(cfg.clone()), single);
-        poll_connect(Connection::connect_tcp(cfg), true);
+        poll_connect(Connection::connect_tcp(cfg));
         #[cfg(unix)]
         {
+            let unix = UnixOptions::low_latency().with_receive_mode(mode);
             let cfg = UnixConfig::new(
                 "/tmp/.s.PGSQL.5432",
                 "u",
                 "d",
                 AuthenticationPolicy::AllowAuthenticationOk,
-                SendPolicy::BeforeBufferedRead,
+                unix,
                 options.clone(),
-            )
-            .with_receive_mode(mode);
-            poll_connect(Connection::connect_unix_readiness(cfg.clone()), single);
-            poll_connect(Connection::connect_unix(cfg), true);
+            );
+            poll_connect(Connection::connect_unix(cfg));
         }
         #[cfg(feature = "tls")]
         {
@@ -103,9 +95,7 @@ fn prefer_multishot_is_rejected_before_entering_io_on_incompatible_transports() 
                 options.clone(),
             );
             assert!(cfg.validate().is_ok());
-            #[cfg(unix)]
-            poll_connect(Connection::connect_tls_readiness(cfg.clone()), single);
-            poll_connect(Connection::connect_tls(cfg), true);
+            poll_connect(Connection::connect_tls(cfg));
         }
     }
 }
@@ -139,7 +129,7 @@ fn invalid_startup_parameters_are_rejected_before_transport_initialization() {
                 .collect();
             options
         };
-        let cfg = compio_postgres::TcpConfig::plaintext(
+        let cfg = compio_postgres::TcpConfig::new(
             endpoint,
             user,
             database,
@@ -150,17 +140,15 @@ fn invalid_startup_parameters_are_rejected_before_transport_initialization() {
         assert!(cfg.validate().is_err());
         #[cfg(unix)]
         {
-            assert_local_error(Connection::connect_tcp_readiness(cfg.clone()));
             let local = compio_postgres::UnixConfig::new(
                 "/tmp/.s.PGSQL.5432",
                 user,
                 database,
                 AuthenticationPolicy::AllowAuthenticationOk,
-                SendPolicy::BeforeBufferedRead,
+                compio_postgres::UnixOptions::low_latency(),
                 make_options(),
             );
-            assert_local_error(Connection::connect_unix(local.clone()));
-            assert_local_error(Connection::connect_unix_readiness(local));
+            assert_local_error(Connection::connect_unix(local));
         }
         assert_local_error(Connection::connect_tcp(cfg));
         #[cfg(feature = "tls")]
@@ -180,8 +168,6 @@ fn invalid_startup_parameters_are_rejected_before_transport_initialization() {
                 TcpOptions::low_latency(),
                 make_options(),
             );
-            #[cfg(unix)]
-            assert_local_error(Connection::connect_tls_readiness(tls_cfg.clone()));
             assert_local_error(Connection::connect_tls(tls_cfg));
         }
     }
@@ -189,7 +175,7 @@ fn invalid_startup_parameters_are_rejected_before_transport_initialization() {
         password: "test".to_owned().into(),
         max_iterations: 0,
     };
-    let cfg = compio_postgres::TcpConfig::plaintext(
+    let cfg = compio_postgres::TcpConfig::new(
         endpoint,
         "u",
         "d",
@@ -722,18 +708,34 @@ mod tls_tests {
     }
 
     #[test]
-    fn default_tls_policy_prioritizes_pure_post_quantum_kem_and_256bit_aead() {
-        let provider = TlsSecurityPolicy::default().crypto_provider();
+    fn post_quantum_kem_policy_and_tls_options_validation_enforced() {
+        let provider = TlsSecurityPolicy::PostQuantumKem.crypto_provider();
         assert_eq!(
             provider.kx_groups.first().map(|g| g.name()),
             Some(NamedGroup::MLKEM1024),
-            "默认 tls 策略必须优先提供纯后量子密钥交换 MLKEM1024"
+            "PostQuantumKem 策略必须优先提供纯后量子密钥交换 MLKEM1024"
         );
         assert_eq!(
             provider.cipher_suites.first().map(|s| s.suite()),
             Some(CipherSuite::TLS13_AES_256_GCM_SHA384),
-            "默认 tls 策略必须优先提供 256 位 AEAD 套件"
+            "PostQuantumKem 策略必须优先提供 256 位 AEAD 套件"
         );
+
+        for too_small in [1_usize, 8, 31] {
+            let opts = TlsOptions::standard()
+                .with_send_buffer_limit(std::num::NonZeroUsize::new(too_small));
+            assert!(
+                matches!(opts.validate(), Err(Error::InvalidInput(_))),
+                "过小的 send_buffer_limit={too_small} 必须在预检阶段返回 InvalidInput"
+            );
+        }
+        let ok_opts = TlsOptions::direct().with_send_buffer_limit(std::num::NonZeroUsize::new(32));
+        assert!(ok_opts.validate().is_ok());
+
+        assert!(matches!(
+            TlsConfig::from_ca_pem("db.internal", b"", TlsOptions::standard()),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]
@@ -1036,8 +1038,6 @@ mod tls_tests {
         // 纯后量子 MLKEM1024 的 ClientHello 约 1.95 KiB，选用 2048 与 4096 仍远小于 24 KiB 查询载荷以覆盖分片加密与 KeyUpdate。
         for size in [2048, 4096] {
             check(size, Connection::connect_tls);
-            #[cfg(unix)]
-            check(size, Connection::connect_tls_readiness);
         }
     }
 
@@ -1260,44 +1260,64 @@ mod tls_tests {
             });
         }
 
-        // 5. Unix 就绪式无缓冲 TLS 传输（connect_tls_readiness）对称往返校验。
-        #[cfg(unix)]
+        // 5. 细粒度分片握手飞行 + 后握手 KeyUpdate 与半条记录粘包：验证 HandshakeDeframer 原地分片（outer_discard > 0）下
+        //    complete_handshake_with / poll_send_ring / poll_read_into 不发生空切片越界或全双工死锁。
         {
             let srv = Arc::clone(&srv_cfg);
-            run_local(async {
+            let ca = ca_pem;
+            let sni = server_name;
+            run_local(async move {
                 let peer = MockPeer::start(move |sock| {
-                    let conn = ServerConnection::new(srv).unwrap();
+                    let mut conn = ServerConnection::new(srv).unwrap();
+                    let mut raw_in = [0_u8; 4096];
+                    let mut out = Vec::new();
+                    while conn.is_handshaking() {
+                        while conn.wants_write() {
+                            out.clear();
+                            conn.write_tls(&mut out)?;
+                            // 按 97 字节奇偶切片逐段推送握手密文，强制客户端跨多次小分片推进 HandshakeDeframer。
+                            for chunk in out.chunks(97) {
+                                sock.write_all(chunk)?;
+                                sock.flush()?;
+                            }
+                        }
+                        if !conn.is_handshaking() {
+                            break;
+                        }
+                        let n = sock.read(&mut raw_in)?;
+                        if n == 0 {
+                            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                        }
+                        let mut rd = std::io::Cursor::new(&raw_in[..n]);
+                        conn.read_tls(&mut rd)?;
+                        conn.process_new_packets().map_err(std::io::Error::other)?;
+                    }
                     let mut tls = StreamOwned::new(conn, sock);
                     complete_pg19_startup(&mut tls)?;
 
-                    for expected in *b"PDS" {
-                        assert_eq!(read_frontend_msg(&mut tls)?.0, expected);
+                    // 触发服务端 KeyUpdate 并与下一条查询响应分两段粘包写出。
+                    let (q_tag, _) = read_frontend_msg(&mut tls)?;
+                    assert_eq!(q_tag, b'Q');
+                    tls.conn.refresh_traffic_keys().unwrap();
+                    tls.conn
+                        .writer()
+                        .write_all(&[msg_command_complete("SELECT 1"), msg_ready(b'I')].concat())?;
+                    let mut mixed = Vec::new();
+                    while tls.conn.wants_write() {
+                        tls.conn.write_tls(&mut mixed)?;
                     }
-                    let mut prep = Vec::new();
-                    prep.extend_from_slice(&msg_parse_complete());
-                    prep.extend_from_slice(&msg_param_desc(&[]));
-                    prep.extend_from_slice(&msg_row_desc(&[("v", Oid::INT4, Format::Binary)]));
-                    prep.extend_from_slice(&msg_ready(b'I'));
-                    tls.write_all(&prep)?;
-                    tls.flush()?;
-
-                    for expected in *b"BES" {
-                        assert_eq!(read_frontend_msg(&mut tls)?.0, expected);
-                    }
-                    let mut q = Vec::new();
-                    q.extend_from_slice(&msg_bind_complete());
-                    q.extend_from_slice(&msg_data_row(&[Some(&1920_i32.to_be_bytes())]));
-                    q.extend_from_slice(&msg_command_complete("SELECT 1"));
-                    q.extend_from_slice(&msg_ready(b'I'));
-                    tls.write_all(&q)?;
-                    tls.flush()?;
+                    let split_at = (mixed.len() / 2).max(1);
+                    tls.sock.write_all(&mixed[..split_at])?;
+                    tls.sock.flush()?;
+                    std::thread::sleep(Duration::from_millis(2));
+                    tls.sock.write_all(&mixed[split_at..])?;
+                    tls.sock.flush()?;
 
                     assert_eq!(read_frontend_msg(&mut tls)?.0, b'X');
                     Ok(())
                 });
 
-                let tls_cfg =
-                    TlsConfig::from_ca_pem(&server_name, &ca_pem, TlsOptions::direct()).unwrap();
+                let tls_cfg = TlsConfig::from_ca_pem(&sni, &ca, TlsOptions::direct()).unwrap();
                 let cfg = TlsConnectConfig::new(
                     peer.endpoint,
                     "test_user",
@@ -1307,12 +1327,8 @@ mod tls_tests {
                     test_tcp_options(),
                     test_connection_options(WireLimits::standard()),
                 );
-                let mut conn = Connection::connect_tls_readiness(cfg).await.unwrap();
-                let info = conn.tls_info().expect("TLS readiness 连接必须暴露 TlsInfo");
-                assert_eq!(info.key_exchange_group, NamedGroup::MLKEM1024);
-                let stmt = conn.prepare("SELECT 1920").await.unwrap();
-                let val: i32 = conn.query_one(&stmt, &[]).await.unwrap();
-                assert_eq!(val, 1920);
+                let mut conn = Connection::connect_tls(cfg).await.unwrap();
+                conn.simple_execute("SELECT 1").await.unwrap();
                 conn.close().await.unwrap();
                 peer.join();
             });
@@ -1407,7 +1423,7 @@ mod tls_custom_tests {
             Err(Error::InvalidInput(_))
         ));
 
-        // 合法 CA + 空密码套件 provider 会进入 rustls TLS 1.3 配置校验并映射为 InvalidInput I/O 错误。
+        // 合法 CA + 空密码套件 provider 会进入 rustls TLS 1.3 配置校验并统一返回 Error::InvalidInput。
         for opts in [std_opts, direct_opts] {
             let err = TlsConfig::from_ca_der_with_provider(
                 Arc::clone(&provider),
@@ -1417,8 +1433,8 @@ mod tls_custom_tests {
             )
             .unwrap_err();
             assert!(
-                matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput),
-                "空套件自定义 provider 应返回 InvalidInput I/O 错误，实际为 {err:?}"
+                matches!(err, Error::InvalidInput(_)),
+                "空套件自定义 provider 应返回 Error::InvalidInput，实际为 {err:?}"
             );
         }
     }
@@ -1427,14 +1443,30 @@ mod tls_custom_tests {
 #[cfg(unix)]
 mod unix_tests {
     use super::*;
-    use std::io::Write;
     use std::os::unix::net::UnixListener;
 
-    use compio_postgres::{AuthenticationPolicy, UnixConfig};
+    use compio_postgres::{AuthenticationPolicy, Error, ReceiveMode, UnixConfig, UnixOptions};
     use support::test_connection_options;
 
     #[test]
-    fn unix_socket_completion_and_readiness_drivers_roundtrip() {
+    fn unix_options_presets_and_builders_are_symmetric_with_tcp_options() {
+        let low = UnixOptions::low_latency();
+        assert_eq!(low.send_policy, SendPolicy::BeforeBufferedRead);
+        assert_eq!(low.recv_buffer, SocketBufferPolicy::SystemManaged);
+        assert_eq!(low.send_buffer, SocketBufferPolicy::SystemManaged);
+        assert_eq!(low.receive_mode, ReceiveMode::SingleShot);
+        assert!(low.validate().is_ok());
+
+        let high = UnixOptions::high_throughput()
+            .with_receive_mode(ReceiveMode::PreferMultishot)
+            .with_send_policy(SendPolicy::CoalesceBuffered);
+        assert_eq!(high.send_policy, SendPolicy::CoalesceBuffered);
+        assert_eq!(high.receive_mode, ReceiveMode::PreferMultishot);
+        assert!(high.validate().is_ok());
+    }
+
+    #[test]
+    fn unix_socket_transport_roundtrip_and_cancel() {
         run_local(async {
             let path =
                 std::env::temp_dir().join(format!("cpg-{:016x}.sock", getrandom::u64().unwrap()));
@@ -1466,18 +1498,16 @@ mod unix_tests {
                         stream.set_write_timeout(Some(support::IO_DEADLINE))?;
                         Ok(stream)
                     };
-                for _ in 0..2 {
-                    let mut stream = accept_with_deadline(&listener)?;
-                    complete_pg19_startup(&mut stream)?;
-                    let mut cancel = accept_with_deadline(&listener)?;
-                    let packet = support::read_startup_packet(&mut cancel)?;
-                    assert_eq!(
-                        packet.first_chunk::<4>(),
-                        Some(&80_877_102_u32.to_be_bytes())
-                    );
-                    drop(cancel);
-                    assert_eq!(read_frontend_msg(&mut stream)?.0, b'X');
-                }
+                let mut stream = accept_with_deadline(&listener)?;
+                complete_pg19_startup(&mut stream)?;
+                let mut cancel = accept_with_deadline(&listener)?;
+                let packet = support::read_startup_packet(&mut cancel)?;
+                assert_eq!(
+                    packet.first_chunk::<4>(),
+                    Some(&80_877_102_u32.to_be_bytes())
+                );
+                drop(cancel);
+                assert_eq!(read_frontend_msg(&mut stream)?.0, b'X');
                 Ok(())
             });
 
@@ -1486,52 +1516,58 @@ mod unix_tests {
                 "u",
                 "d",
                 AuthenticationPolicy::AllowAuthenticationOk,
-                SendPolicy::BeforeBufferedRead,
+                UnixOptions::low_latency(),
                 test_connection_options(WireLimits::standard()),
-            );
-            let c1 = Connection::connect_unix(cfg1.clone()).await.unwrap();
+            )
+            .with_recv_buffer(SocketBufferPolicy::RequestBytes(
+                NonZeroU32::new(128 * 1024).unwrap(),
+            ))
+            .with_send_buffer(SocketBufferPolicy::RequestBytes(
+                NonZeroU32::new(128 * 1024).unwrap(),
+            ));
+            assert!(cfg1.validate().is_ok());
+            let c1 = Connection::connect_unix(cfg1).await.unwrap();
+            let snap = c1.socket_buffer_snapshot().unwrap();
+            assert_eq!(snap.requested_recv_bytes, Some(128 * 1024));
+            assert_eq!(snap.requested_send_bytes, Some(128 * 1024));
+            assert!(snap.actual_recv_bytes > 0 && snap.actual_send_bytes > 0);
             assert_eq!(c1.reuse_state(), ReuseState::ProtocolIdle);
-            c1.cancel_handle()
-                .unwrap()
-                .cancel_unix(&sock_path)
-                .await
-                .unwrap();
-            c1.close().await.unwrap();
 
-            let c2 = Connection::connect_unix_readiness(cfg1).await.unwrap();
-            assert_eq!(c2.reuse_state(), ReuseState::ProtocolIdle);
-            c2.cancel_handle()
-                .unwrap()
-                .cancel_unix(&sock_path)
-                .await
-                .unwrap();
-            c2.close().await.unwrap();
+            // 空路径、内嵌 NUL 与超长路径必须在发包或建套接字前被拒绝。
+            let handle = c1.cancel_handle().unwrap();
+            assert!(matches!(
+                handle.cancel_unix("").await,
+                Err(Error::InvalidInput(_))
+            ));
+            let nul_os =
+                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/tmp/pg\0bad");
+            assert!(matches!(
+                UnixConfig::new(
+                    nul_os,
+                    "u",
+                    "d",
+                    AuthenticationPolicy::AllowAuthenticationOk,
+                    UnixOptions::low_latency(),
+                    test_connection_options(WireLimits::standard()),
+                )
+                .validate(),
+                Err(Error::InvalidInput(_))
+            ));
+            assert!(matches!(
+                handle.cancel_unix(std::path::Path::new(nul_os)).await,
+                Err(Error::InvalidInput(_))
+            ));
+            let overlong = format!("/tmp/{}", "a".repeat(200));
+            assert!(matches!(
+                handle.cancel_unix(overlong.as_str()).await,
+                Err(Error::InvalidInput(_))
+            ));
+
+            handle.cancel_unix(sock_path.as_path()).await.unwrap();
+            c1.close().await.unwrap();
 
             server.join().unwrap().unwrap();
             std::fs::remove_file(std::mem::DropGuard::dismiss(sock_path)).unwrap();
-        });
-    }
-
-    #[test]
-    fn tcp_readiness_driver_works_across_unix_platforms() {
-        run_local(async {
-            let peer = MockPeer::start(|sock| {
-                complete_pg19_startup(sock)?;
-                let (tag, _) = read_frontend_msg(sock)?;
-                assert_eq!(tag, b'Q');
-                let mut reply = Vec::new();
-                reply.extend_from_slice(&support::msg_command_complete("SELECT 0"));
-                reply.extend_from_slice(&support::msg_ready(b'I'));
-                sock.write_all(&reply)?;
-                assert_eq!(read_frontend_msg(sock)?.0, b'X');
-                Ok(())
-            });
-            let mut conn = Connection::connect_tcp_readiness(peer.config())
-                .await
-                .unwrap();
-            conn.simple_execute("SELECT 1").await.unwrap();
-            conn.close().await.unwrap();
-            peer.join();
         });
     }
 }

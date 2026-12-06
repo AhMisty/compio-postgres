@@ -4,7 +4,7 @@
 //! - 支持 PG 19 原生 RFC 7628 `OAUTHBEARER` 认证与错误挑战收尾。
 //! - 严格校验 `server_version` 主版本 `>= 19`（拒绝 `"19foo"` 等畸形串），缓存全部 `ParameterStatus`。
 
-use std::{borrow::Cow, fmt, io, iter::FusedIterator};
+use std::{borrow::Cow, collections::VecDeque, fmt, io, iter::FusedIterator};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac, digest::CtOutput};
@@ -15,19 +15,22 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::transport::tls::ChannelBindingDigest;
 use crate::{
     Error,
-    config::{AuthenticationPolicy, SessionLimits},
+    client::boundary::{Notification, push_notification},
+    config::{AuthenticationPolicy, NotificationPolicy, SessionLimits},
     error::DatabaseError,
     transport::WireTransport,
     wire::{
         Authentication, BackendMessage, PROTOCOL_VERSION, TransactionStatus, encode_sasl_initial,
-        encode_sasl_response, parse_backend,
+        parse_backend,
     },
 };
 
-/// 启动握手阶段为连续参数缓冲预留的默认字节容量（覆盖典型 PostgreSQL 19 全部 14 项启动参数）。
-const STARTUP_PARAM_BYTES_HINT: usize = 512;
-/// 启动握手阶段为参数索引表预留的默认槽位数。
+/// 启动握手认证通过后为连续参数缓冲预留的默认字节容量（覆盖典型 PostgreSQL 19 全部 14 项启动参数）。
+const STARTUP_PARAM_BYTES_HINT: usize = 384;
+/// 启动握手认证通过后为参数索引表预留的默认槽位数。
 const STARTUP_PARAM_SLOTS_HINT: usize = 16;
+/// RFC 7628 §3.2.2 固定非敏感 OAuth 错误挑战确认帧（`'p'` + 长度 5 + `0x01`）。
+const OAUTH_FAILED_ACK: [u8; 6] = [b'p', 0, 0, 0, 5, 0x01];
 /// 触发连续缓冲紧凑回收的最小容量门槛，避免小会话频繁搬移。
 const PARAM_COMPACT_FLOOR_BYTES: usize = 1024;
 
@@ -45,7 +48,7 @@ struct ParamSlot {
 /// 所有键名与参数值紧凑存放于单一 `String` 中并按键名升序索引，
 /// 消除建连握手期逐项 `String` 堆分配，同时读取期零 `str::from_utf8` 重验；
 /// 运行期参数更新支持零分配原地更新，并在产生显著空洞或缩容时自动紧凑回收。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SessionParameters {
     data: String,
     entries: Vec<ParamSlot>,
@@ -56,7 +59,7 @@ impl SessionParameters {
     /// 构造空会话参数表（零堆分配）。
     #[must_use]
     #[inline]
-    pub const fn new() -> Self {
+    pub const fn empty() -> Self {
         Self {
             data: String::new(),
             entries: Vec::new(),
@@ -64,23 +67,19 @@ impl SessionParameters {
         }
     }
 
-    /// 按启动期典型规模与配置上限一次性预留连续缓冲与索引槽。
-    fn with_startup_capacity(limits: SessionLimits) -> Result<Self, Error> {
-        let data_cap = limits.max_parameter_bytes.min(STARTUP_PARAM_BYTES_HINT);
-        let entry_cap = limits.max_parameters.min(STARTUP_PARAM_SLOTS_HINT);
-        let mut data = String::new();
-        if data_cap > 0 {
-            data.try_reserve_exact(data_cap)?;
+    /// 在收到 `AuthenticationOk` 且参数表仍为空时，按典型启动规模与配置上限一次性预留缓冲与索引槽。
+    fn reserve_startup_capacity(&mut self, limits: SessionLimits) -> Result<(), Error> {
+        if self.entries.is_empty() && self.data.is_empty() {
+            let data_cap = limits.max_parameter_bytes.min(STARTUP_PARAM_BYTES_HINT);
+            let entry_cap = limits.max_parameters.min(STARTUP_PARAM_SLOTS_HINT);
+            if data_cap > 0 {
+                self.data.try_reserve(data_cap)?;
+            }
+            if entry_cap > 0 {
+                self.entries.try_reserve(entry_cap)?;
+            }
         }
-        let mut entries = Vec::new();
-        if entry_cap > 0 {
-            entries.try_reserve_exact(entry_cap)?;
-        }
-        Ok(Self {
-            data,
-            entries,
-            live_bytes: 0,
-        })
+        Ok(())
     }
 
     /// 已缓存的参数条目数。
@@ -350,7 +349,7 @@ impl SessionParameters {
 
     #[cfg(test)]
     pub(crate) fn from_test_pairs(pairs: &[(&str, &str)]) -> Self {
-        let mut params = Self::new();
+        let mut params = Self::empty();
         let limits = SessionLimits::standard();
         for &(k, v) in pairs {
             drop(params.upsert(k, v, limits));
@@ -506,6 +505,7 @@ pub(crate) struct StartupOutcome {
     pub(crate) server_info: ServerInfo,
     pub(super) parameter_budget: ParameterBudget,
     pub(crate) cancel_key: Option<super::cancel::CancelSecret>,
+    pub(crate) notifications: VecDeque<Notification>,
     pub(crate) tx_status: TransactionStatus,
 }
 
@@ -526,13 +526,6 @@ impl ParameterBudget {
         value: &str,
     ) -> Result<(), Error> {
         parameters.upsert(name, value, self.limits)
-    }
-}
-
-#[cfg(test)]
-impl Default for ParameterBudget {
-    fn default() -> Self {
-        Self::new(SessionLimits::standard())
     }
 }
 
@@ -594,25 +587,39 @@ pub(crate) fn parse_pg19_major_version(version: &str) -> Result<u32, Error> {
 pub(crate) async fn perform_startup<T: WireTransport>(
     transport: &mut T,
     startup: Zeroizing<Vec<u8>>,
+    startup_already_sent: bool,
     auth: &AuthenticationPolicy,
     limits: SessionLimits,
+    notification_policy: NotificationPolicy,
 ) -> Result<StartupOutcome, Error> {
-    let tr = transport.as_transport_mut();
-    tr.send_sensitive(startup).await?;
+    let mut startup_guard =
+        std::mem::DropGuard::new(transport, |t| t.as_transport_mut().break_connection());
+    startup_guard.as_transport().check_owner()?;
+    let max_request_len = {
+        let tr = startup_guard.as_transport_mut();
+        if startup_already_sent {
+            drop(startup);
+        } else {
+            tr.send_sensitive(startup).await?;
+        }
+        tr.max_request_len()
+    };
 
     let mut authenticated = false;
+    let mut seen_negotiate = false;
     let mut scram_state: Option<ScramClientState<'_>> = None;
     let mut oauth_sent = false;
     let mut oauth_failed_ack = false;
 
-    let mut parameters = SessionParameters::with_startup_capacity(limits)?;
+    let mut parameters = SessionParameters::empty();
     let parameter_budget = ParameterBudget::new(limits);
+    let mut notifications = VecDeque::new();
     let mut messages_left = limits.max_startup_messages;
     let mut backend_pid = 0_i32;
     let mut cancel_key: Option<super::cancel::CancelSecret> = None;
-    let max_request_len = tr.max_request_len();
 
     loop {
+        let tr = startup_guard.as_transport_mut();
         let _ = tr.next_frame_after_owner_check().await?;
         let mut pending_packet: Option<Zeroizing<Vec<u8>>> = None;
         while let Some(frame) = tr.try_current_frame()? {
@@ -626,11 +633,12 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                 }
                 match msg {
                     BackendMessage::NegotiateProtocolVersion(neg) => {
-                        if authenticated || scram_state.is_some() || oauth_sent {
+                        if seen_negotiate || authenticated || scram_state.is_some() || oauth_sent {
                             return Err(Error::protocol(crate::wire::ProtocolError::InvalidField(
-                                "unexpected NegotiateProtocolVersion after authentication started",
+                                "unexpected or duplicate NegotiateProtocolVersion during startup",
                             )));
                         }
+                        seen_negotiate = true;
                         if (neg.protocol_version >> 16) != (PROTOCOL_VERSION >> 16) {
                             return Err(Error::Unsupported(
                                 "server reported an incompatible PostgreSQL wire protocol major version",
@@ -640,6 +648,11 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                             return Err(Error::Unsupported(
                                 "server attempted to downgrade below PostgreSQL wire protocol 3.2",
                             ));
+                        }
+                        if neg.protocol_version > PROTOCOL_VERSION {
+                            return Err(Error::protocol(crate::wire::ProtocolError::InvalidField(
+                                "server reported NegotiateProtocolVersion higher than requested 3.2",
+                            )));
                         }
                         if !neg.unrecognized_options.is_empty() {
                             return Err(Error::Unsupported(
@@ -680,6 +693,7 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                                     )));
                                 }
                                 authenticated = true;
+                                parameters.reserve_startup_capacity(limits)?;
                                 StartupStep::Continue
                             }
                             Authentication::Sasl(mechanisms) => {
@@ -707,10 +721,16 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                                     StartupStep::SendPacket(packet)
                                 } else if oauth_sent && !oauth_failed_ack {
                                     // RFC 7628 §3.2.2：服务端返回 OAuth 错误 JSON，客户端发送单字节 0x01 确认帧以收取 ErrorResponse。
+                                    if OAUTH_FAILED_ACK.len() > max_request_len {
+                                        return Err(Error::Limit(
+                                            "SASLResponse exceeds max_request_len",
+                                        ));
+                                    }
                                     oauth_failed_ack = true;
-                                    let mut packet = Zeroizing::new(Vec::new());
-                                    encode_sasl_response(&mut packet, &[0x01], max_request_len)?;
-                                    StartupStep::SendPacket(packet)
+                                    let mut pkt = Vec::new();
+                                    pkt.try_reserve_exact(OAUTH_FAILED_ACK.len())?;
+                                    pkt.extend_from_slice(&OAUTH_FAILED_ACK);
+                                    StartupStep::SendPacket(Zeroizing::new(pkt))
                                 } else {
                                     return Err(Error::Authentication(io::Error::new(
                                         io::ErrorKind::InvalidData,
@@ -766,12 +786,23 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                         StartupStep::Continue
                     }
                     BackendMessage::NoticeResponse(_) => StartupStep::Continue,
-                    BackendMessage::NotificationResponse { .. } => {
+                    BackendMessage::NotificationResponse {
+                        process_id,
+                        channel,
+                        payload,
+                    } => {
                         if !authenticated {
                             return Err(Error::protocol(crate::wire::ProtocolError::InvalidField(
                                 "received NotificationResponse before AuthenticationOk",
                             )));
                         }
+                        push_notification(
+                            &mut notifications,
+                            notification_policy,
+                            process_id,
+                            channel,
+                            payload,
+                        )?;
                         StartupStep::Continue
                     }
                     BackendMessage::ErrorResponse(err) => {
@@ -802,10 +833,10 @@ pub(crate) async fn perform_startup<T: WireTransport>(
             match next_action {
                 StartupStep::Continue => continue,
                 StartupStep::SaslInit(offered) => {
-                    let gs2 = cfg_select! {
+                    let (is_tls, gs2) = cfg_select! {
                         feature = "tls-custom" => {{
-                            let binding_available = tr
-                                .tls_info()
+                            let tls_info = tr.tls_info();
+                            let binding_available = tls_info
                                 .is_some_and(|info| info.channel_binding_available);
                             let use_plus = offered.has_scram_plus
                                 && matches!(
@@ -813,7 +844,7 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                                     AuthenticationPolicy::ScramSha256Plus { .. }
                                         | AuthenticationPolicy::ScramSha256Auto { .. }
                                 );
-                            if use_plus && let Some(digest) = tr.tls_channel_binding() {
+                            let mode = if use_plus && let Some(digest) = tr.tls_channel_binding() {
                                 Gs2Mode::Required(digest)
                             } else if binding_available
                                 && matches!(auth, AuthenticationPolicy::ScramSha256Auto { .. })
@@ -822,10 +853,17 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                                 Gs2Mode::SupportedNotUsed
                             } else {
                                 Gs2Mode::NotSupported
-                            }
+                            };
+                            (tls_info.is_some(), mode)
                         }}
-                        _ => Gs2Mode::NotSupported,
+                        _ => (false, Gs2Mode::NotSupported),
                     };
+                    if matches!(auth, AuthenticationPolicy::OAuthBearer { .. }) && !is_tls {
+                        return Err(Error::Authentication(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "OAUTHBEARER requires TLS",
+                        )));
+                    }
                     pending_packet = Some(handle_sasl_init(
                         auth,
                         offered,
@@ -841,16 +879,6 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                     break;
                 }
                 StartupStep::Ready(tx_status) => {
-                    // 确认满足认证策略要求（AllowAuthenticationOk 以外若跳过 SASL 则拒绝）。
-                    if !matches!(auth, AuthenticationPolicy::AllowAuthenticationOk)
-                        && scram_state.is_none()
-                        && !oauth_sent
-                    {
-                        return Err(Error::Authentication(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "server returned AuthenticationOk without satisfying configured SASL policy",
-                        )));
-                    }
                     let server_version = parameters.get("server_version").ok_or_else(|| {
                         Error::Unsupported("missing server_version ParameterStatus")
                     })?;
@@ -863,6 +891,7 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                         tr.flush_sends_after_owner_check().await?;
                     }
                     tr.finish_startup();
+                    let _ = std::mem::DropGuard::dismiss(startup_guard);
                     let cancel_key_len = cancel_key.as_ref().map_or(0, |k| k.len());
                     return Ok(StartupOutcome {
                         parameter_budget,
@@ -873,6 +902,7 @@ pub(crate) async fn perform_startup<T: WireTransport>(
                             parameters,
                         },
                         cancel_key,
+                        notifications,
                         tx_status,
                     });
                 }
@@ -881,7 +911,10 @@ pub(crate) async fn perform_startup<T: WireTransport>(
         let Some(packet) = pending_packet else {
             continue;
         };
-        tr.send_sensitive(packet).await?;
+        startup_guard
+            .as_transport_mut()
+            .send_sensitive(packet)
+            .await?;
     }
 }
 
@@ -1332,8 +1365,7 @@ impl<'p> ScramClientState<'p> {
                 Err(_) => self.password,
             }
         };
-        let mut salted_password = Zeroizing::new([0_u8; 32]);
-        pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut *salted_password);
+        let salted_password = pbkdf2_hmac_sha256_32(password.as_bytes(), salt, iterations)?;
         let client_key = hmac_sha256(&*salted_password, &[b"Client Key"])?;
         let stored_key: Zeroizing<[u8; 32]> =
             Zeroizing::new(Sha256::digest(client_key.as_slice()).into());
@@ -1438,6 +1470,172 @@ fn scram_err(msg: &'static str) -> Error {
     Error::Authentication(io::Error::new(io::ErrorKind::InvalidData, msg))
 }
 
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+#[inline(always)]
+fn write_u32x8_be(dst: &mut [u8], words: &[u32; 8]) {
+    if let Some(chunks) = dst.as_chunks_mut::<4>().0.first_chunk_mut::<8>() {
+        *chunks = [
+            words[0].to_be_bytes(),
+            words[1].to_be_bytes(),
+            words[2].to_be_bytes(),
+            words[3].to_be_bytes(),
+            words[4].to_be_bytes(),
+            words[5].to_be_bytes(),
+            words[6].to_be_bytes(),
+            words[7].to_be_bytes(),
+        ];
+    }
+}
+
+#[inline(always)]
+fn read_u32x8_be(src: &[u8; 32]) -> [u32; 8] {
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = *src
+        .as_chunks::<4>()
+        .0
+        .first_chunk::<8>()
+        .unwrap_or(&[[0; 4]; 8]);
+    [
+        u32::from_be_bytes(c0),
+        u32::from_be_bytes(c1),
+        u32::from_be_bytes(c2),
+        u32::from_be_bytes(c3),
+        u32::from_be_bytes(c4),
+        u32::from_be_bytes(c5),
+        u32::from_be_bytes(c6),
+        u32::from_be_bytes(c7),
+    ]
+}
+
+struct Pbkdf2Scratch {
+    key_block: [u8; 64],
+    msg_blocks: [[u8; 64]; 1],
+    ipad_state: [u32; 8],
+    opad_state: [u32; 8],
+    acc_words: [u32; 8],
+    state: [u32; 8],
+}
+
+impl Zeroize for Pbkdf2Scratch {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.key_block.zeroize();
+        self.msg_blocks[0].zeroize();
+        self.ipad_state.zeroize();
+        self.opad_state.zeroize();
+        self.acc_words.zeroize();
+        self.state.zeroize();
+    }
+}
+
+/// 基于 `sha2::compress256` 中间态复用的 `PBKDF2-HMAC-SHA256`（固定 32 字节输出）。
+///
+/// 预计算一次 `ipad` / `opad` SHA-256 压缩中间态与固定 96 字节填充尾块，内层循环直接在单块栈缓冲上执行硬件加速压缩，
+/// 消除通用 `Hmac<Sha256>` 在 `zeroize` 特性下每轮克隆并触发两次 `write_volatile` 析构清零屏障的开销；
+/// 全部中间敏感栈状态合并于单一 `Zeroizing<Pbkdf2Scratch>`，在函数返回或异常展开时单点安全擦除。
+fn pbkdf2_hmac_sha256_32(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Result<Zeroizing<[u8; 32]>, Error> {
+    let u1 = hmac_sha256(password, &[salt, &1_u32.to_be_bytes()])?;
+    if iterations <= 1 {
+        return Ok(u1);
+    }
+
+    let mut scratch = Zeroizing::new(Pbkdf2Scratch {
+        key_block: [0_u8; 64],
+        msg_blocks: [[0_u8; 64]; 1],
+        ipad_state: SHA256_IV,
+        opad_state: SHA256_IV,
+        acc_words: read_u32x8_be(&u1),
+        state: [0_u32; 8],
+    });
+
+    let s = &mut *scratch;
+    if let Some(dst) = s.key_block.get_mut(..password.len()) {
+        dst.copy_from_slice(password);
+    } else {
+        let hashed: Zeroizing<[u8; 32]> = Zeroizing::new(Sha256::digest(password).into());
+        if let Some(dst) = s.key_block.get_mut(..32) {
+            dst.copy_from_slice(hashed.as_slice());
+        }
+    }
+
+    {
+        let [blk] = &mut s.msg_blocks;
+        for (dst, &kb) in blk.iter_mut().zip(s.key_block.iter()) {
+            *dst = kb ^ 0x36;
+        }
+    }
+    sha2::block_api::compress256(&mut s.ipad_state, &s.msg_blocks);
+
+    {
+        let [blk] = &mut s.msg_blocks;
+        for (dst, &kb) in blk.iter_mut().zip(s.key_block.iter()) {
+            *dst = kb ^ 0x5c;
+        }
+    }
+    sha2::block_api::compress256(&mut s.opad_state, &s.msg_blocks);
+
+    // 64 字节 ipad/opad 块 + 32 字节摘要 = 96 字节 = 768 bit (0x0300)，先把 U_1 与固定填充写入 msg_blocks[0]。
+    {
+        let [blk] = &mut s.msg_blocks;
+        blk.fill(0);
+        if let Some(head) = blk.first_chunk_mut::<32>() {
+            *head = *u1;
+        }
+        if let Some(slot) = blk.get_mut(32) {
+            *slot = 0x80;
+        }
+        if let Some(slot) = blk.get_mut(62) {
+            *slot = 0x03;
+        }
+    }
+
+    let ipad = s.ipad_state;
+    let opad = s.opad_state;
+    for _ in 1..iterations {
+        s.state = ipad;
+        sha2::block_api::compress256(&mut s.state, &s.msg_blocks);
+
+        {
+            let [blk] = &mut s.msg_blocks;
+            write_u32x8_be(blk, &s.state);
+        }
+        s.state = opad;
+        sha2::block_api::compress256(&mut s.state, &s.msg_blocks);
+
+        {
+            let [blk] = &mut s.msg_blocks;
+            write_u32x8_be(blk, &s.state);
+        }
+        let [w0, w1, w2, w3, w4, w5, w6, w7] = s.state;
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = &mut s.acc_words;
+        *a0 ^= w0;
+        *a1 ^= w1;
+        *a2 ^= w2;
+        *a3 ^= w3;
+        *a4 ^= w4;
+        *a5 ^= w5;
+        *a6 ^= w6;
+        *a7 ^= w7;
+    }
+
+    let mut out = Zeroizing::new([0_u8; 32]);
+    write_u32x8_be(out.as_mut_slice(), &scratch.acc_words);
+    Ok(out)
+}
+
 fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Result<Zeroizing<[u8; 32]>, Error> {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(key).map_err(|_| scram_err("invalid SCRAM signing key"))?;
@@ -1458,11 +1656,14 @@ mod tests {
     #[test]
     fn session_parameters_startup_prealloc_and_sorted_iter() {
         let limits = SessionLimits::standard();
-        let mut params = SessionParameters::with_startup_capacity(limits).unwrap();
+        let mut params = SessionParameters::empty();
+        params.reserve_startup_capacity(limits).unwrap();
         assert!(params.is_empty());
         assert_eq!(params.len(), 0);
-        assert_eq!(params.data.capacity(), STARTUP_PARAM_BYTES_HINT);
-        assert_eq!(params.entries.capacity(), STARTUP_PARAM_SLOTS_HINT);
+        let initial_data_cap = params.data.capacity();
+        let initial_entry_cap = params.entries.capacity();
+        assert!(initial_data_cap >= STARTUP_PARAM_BYTES_HINT);
+        assert!(initial_entry_cap >= STARTUP_PARAM_SLOTS_HINT);
 
         // 模拟 PostgreSQL 19 典型的 14 项乱序启动参数，验证单次预留零扩容。
         let startup_pairs = [
@@ -1489,12 +1690,12 @@ mod tests {
         assert!(!params.is_empty());
         assert_eq!(
             params.data.capacity(),
-            STARTUP_PARAM_BYTES_HINT,
+            initial_data_cap,
             "典型 PG 19 启动参数不得触发连续缓冲扩容"
         );
         assert_eq!(
             params.entries.capacity(),
-            STARTUP_PARAM_SLOTS_HINT,
+            initial_entry_cap,
             "典型 PG 19 启动参数不得触发索引槽扩容"
         );
         for (k, v) in startup_pairs {
@@ -1540,7 +1741,7 @@ mod tests {
     #[test]
     fn session_parameters_inplace_overwrite_compaction_and_peak_reclaim() {
         let limits = SessionLimits::standard();
-        let mut params = SessionParameters::new();
+        let mut params = SessionParameters::empty();
         params.upsert("a", "中文参数", limits).unwrap();
         params.upsert("b", "keep-neighbor", limits).unwrap();
         let len_after_init = params.data.len();
@@ -1609,7 +1810,7 @@ mod tests {
             max_parameters: 2,
             max_parameter_bytes: 16,
         };
-        let mut params = SessionParameters::new();
+        let mut params = SessionParameters::empty();
         params.upsert("k1", "1234", limits).unwrap();
         params.upsert("k2", "5678", limits).unwrap();
         let snapshot = params.clone();
@@ -1641,7 +1842,7 @@ mod tests {
         assert_eq!(info.client_encoding(), "UTF8");
         assert!(!info.in_hot_standby());
 
-        let budget = ParameterBudget::default();
+        let budget = ParameterBudget::new(SessionLimits::standard());
         budget
             .update(&mut info.parameters, "in_hot_standby", "on")
             .unwrap();
@@ -1701,6 +1902,45 @@ mod tests {
                 ),
                 "畸形 server-final 必须报错: {bad_final}"
             );
+        }
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_32_matches_standard_vector_and_hmac_oracle() {
+        // 1. 标准 PBKDF2-HMAC-SHA256 测试向量（password="password", salt="salt", c=600_000，前 20 字节）。
+        let derived = pbkdf2_hmac_sha256_32(b"password", b"salt", 600_000).unwrap();
+        let expected_prefix: [u8; 20] = [
+            0x66, 0x9c, 0xfe, 0x52, 0x48, 0x21, 0x16, 0xfd, 0xa1, 0xaa, 0x2c, 0xbe, 0x40, 0x9b,
+            0x2f, 0x56, 0xc8, 0xe4, 0x56, 0x37,
+        ];
+        assert_eq!(derived.get(..20), Some(expected_prefix.as_slice()));
+
+        // 2. 逐位对照独立 Hmac<Sha256> 参考实现：覆盖空串、短密钥、64B 边界、>64B 长密钥、长盐与多档轮数。
+        let oracle = |password: &[u8], salt: &[u8], iterations: u32| -> [u8; 32] {
+            let mut u = *hmac_sha256(password, &[salt, &1_u32.to_be_bytes()]).unwrap();
+            let mut acc = u;
+            for _ in 1..iterations {
+                u = *hmac_sha256(password, &[&u]).unwrap();
+                for (a, &b) in acc.iter_mut().zip(u.iter()) {
+                    *a ^= b;
+                }
+            }
+            acc
+        };
+
+        let long_pw = [0xA5_u8; 99];
+        let exact_64 = [0x3C_u8; 64];
+        let long_salt = [0x7E_u8; 80];
+        for (pw, salt, iters) in [
+            (b"".as_slice(), b"s".as_slice(), 1_u32),
+            (b"password".as_slice(), b"salt".as_slice(), 1_u32),
+            (b"password".as_slice(), b"salt".as_slice(), 2_u32),
+            (b"password".as_slice(), b"salt".as_slice(), 4096_u32),
+            (&exact_64, b"16-byte-salt-xyz".as_slice(), 17_u32),
+            (&long_pw, &long_salt, 129_u32),
+        ] {
+            let got = pbkdf2_hmac_sha256_32(pw, salt, iters).unwrap();
+            assert_eq!(*got, oracle(pw, salt, iters));
         }
     }
 }

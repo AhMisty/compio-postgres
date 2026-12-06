@@ -1,28 +1,33 @@
 //! compio + 同步 `postgres` crate（`spawn_blocking` + 条件变量连接池）对照客户端。
-#![cfg_attr(not(any(test, feature = "alloc-stats")), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     forbid(
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason,
         clippy::unwrap_used,
+        clippy::unwrap_in_result,
         clippy::expect_used,
         clippy::panic,
+        clippy::panic_in_result_fn,
+        clippy::unreachable,
         clippy::indexing_slicing,
+        clippy::missing_asserts_for_indexing,
         clippy::todo,
         clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_in_result,
         clippy::dbg_macro,
         clippy::exit,
-        clippy::mem_forget
+        clippy::mem_forget,
+        clippy::empty_drop,
+        clippy::infinite_loop,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block
     )
 )]
 
-#[path = "../../common/latency.rs"]
-mod latency;
-#[path = "../../common/local_sync.rs"]
-mod local_sync;
-#[path = "../../common/pqc_tls.rs"]
-mod pqc_tls;
+use bench_common::{latency, local_sync, pqc_tls};
 
 #[cfg(feature = "alloc-stats")]
 #[global_allocator]
@@ -46,7 +51,8 @@ use local_sync::{CountdownGuard, LocalCountdown, LocalGate, LocalPermitPool};
 
 use latency::{
     CSV_HEADER, LaneQuota, Latency, MeasurementClock, RunConfig, RunResult, SharedQuota, Workload,
-    diff_process, distribute, elapsed_nanos, env_string, sample_process, write_key, write_rows,
+    diff_process, distribute, duration_nanos, elapsed_nanos, env_string, sample_process, write_key,
+    write_rows,
 };
 use postgres::{
     Client, NoTls, Statement,
@@ -74,7 +80,7 @@ fn main() -> ExitCode {
 
 struct Login {
     config: postgres::Config,
-    tls: Option<MakeRustlsConnect>,
+    tls: Option<(MakeRustlsConnect, Arc<pqc_tls::Mlkem1024Verifier>)>,
 }
 
 impl Login {
@@ -95,29 +101,34 @@ impl Login {
         let host = env_string("CPG_HOST", "127.0.0.1");
         let port = env_string("CPG_PORT", "5432")
             .parse::<u16>()
-            .map_err(|_| "CPG_PORT 无效")?;
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or("CPG_PORT 无效")?;
+        let address = match host.parse::<IpAddr>() {
+            Ok(address) => address,
+            Err(_) => (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|_| "解析数据库地址失败")?
+                .next()
+                .ok_or("数据库地址没有可用端点")?
+                .ip(),
+        };
         config.port(port);
         let tls = if encrypted {
             let (name, pem) = latency::tls_settings().map_err(|_| "未能读取 TLS CA 证书")?;
-            let address = match host.parse::<IpAddr>() {
-                Ok(address) => address,
-                Err(_) => (host.as_str(), port)
-                    .to_socket_addrs()
-                    .map_err(|_| "解析数据库地址失败")?
-                    .next()
-                    .ok_or("数据库地址没有可用端点")?
-                    .ip(),
-            };
             config
                 .host(&name)
                 .hostaddr(address)
                 .ssl_mode(SslMode::Require)
                 .ssl_negotiation(SslNegotiation::Postgres)
                 .channel_binding(ChannelBinding::Require);
-            let cfg = pqc_tls::build_pure_pqc_client_config(&pem)?;
-            Some(MakeRustlsConnect::new(cfg))
+            let (cfg, verifier) = pqc_tls::build_pure_pqc_client_config_verified(&pem)?;
+            Some((MakeRustlsConnect::new(cfg), verifier))
         } else {
-            config.host(&host).ssl_mode(SslMode::Disable);
+            config
+                .host(&host)
+                .hostaddr(address)
+                .ssl_mode(SslMode::Disable);
             None
         };
         Ok(Self { config, tls })
@@ -125,10 +136,37 @@ impl Login {
 
     fn connect(&self) -> Result<Client, String> {
         match &self.tls {
-            Some(tls) => self.config.connect(tls.clone()),
-            None => self.config.connect(NoTls),
+            Some((tls, verifier)) => {
+                let client = self
+                    .config
+                    .connect(tls.clone())
+                    .map_err(|_| "compio-sync 数据库建连失败".to_owned())?;
+                if let Err(err) = verifier.verify_handshake() {
+                    drop(client.close());
+                    return Err(err);
+                }
+                Ok(client)
+            }
+            None => self
+                .config
+                .connect(NoTls)
+                .map_err(|_| "compio-sync 数据库建连失败".to_owned()),
         }
-        .map_err(|_| "compio-sync 数据库建连失败".to_owned())
+    }
+
+    fn connect_tls_cycle(&self, started: Instant) -> Result<u64, String> {
+        let Some((tls, verifier)) = &self.tls else {
+            return Err("TLS 登录缺少 TLS 配置".to_owned());
+        };
+        let client = self
+            .config
+            .connect(tls.clone())
+            .map_err(|_| "compio-sync 数据库建连失败".to_owned())?;
+        let ns = elapsed_nanos(started);
+        let verified = verifier.verify_handshake();
+        client.close().map_err(|_| "TLS 会话关闭失败".to_owned())?;
+        verified?;
+        Ok(ns)
     }
 }
 
@@ -208,7 +246,7 @@ impl PooledSyncConn {
                 {
                     return Err("COPY IN 服务端确认行数不符".to_owned());
                 }
-                Ok((1, latency::usize_to_u64(data.len())))
+                Ok((*rows, latency::usize_to_u64(data.len())))
             }
             Prepared::CopyOut {
                 statement,
@@ -364,9 +402,9 @@ fn run(config: &RunConfig) -> Result<(), String> {
         let result = latency::measure_tls_connect_workers(config, |lanes| {
             let rt = build_worker_runtime(lanes)?;
             let login = Arc::clone(&login);
+            let mut handles = Vec::with_capacity(lanes);
             Ok(move |phase: latency::LoginPhase| {
                 rt.block_on(async {
-                    let mut handles = Vec::with_capacity(lanes);
                     for _ in 0..lanes {
                         let login = Arc::clone(&login);
                         let phase = phase.clone();
@@ -377,12 +415,7 @@ fn run(config: &RunConfig) -> Result<(), String> {
                                     // 计时起点位于进入阻塞线程池之前，与 run_task 及全部异步客户端保持一致。
                                     let started = Instant::now();
                                     compio::runtime::spawn_blocking(move || {
-                                        let client = login.connect()?;
-                                        let ns = elapsed_nanos(started);
-                                        client
-                                            .close()
-                                            .map_err(|_| "TLS 会话关闭失败".to_owned())?;
-                                        Ok(ns)
+                                        login.connect_tls_cycle(started)
                                     })
                                     .await
                                     .map_err(|_| "spawn_blocking panic".to_owned())?
@@ -390,21 +423,17 @@ fn run(config: &RunConfig) -> Result<(), String> {
                                 .await
                         }));
                     }
-                    let mut histograms = Vec::with_capacity(lanes);
                     let mut failure = None;
-                    for handle in handles {
-                        match handle
+                    while let Some(handle) = handles.pop() {
+                        if let Err(err) = handle
                             .await
                             .map_err(|_| "TLS 连接任务异常退出".to_owned())
                             .and_then(|res| res)
                         {
-                            Ok(hist) => histograms.push(hist),
-                            Err(err) => {
-                                failure.get_or_insert(err);
-                            }
+                            failure.get_or_insert(err);
                         }
                     }
-                    failure.map_or(Ok(histograms), Err)
+                    failure.map_or(Ok(()), Err)
                 })
             })
         })?;
@@ -802,8 +831,8 @@ async fn run_task(
     };
     let mut completed = 0_u64;
     let mut payload_bytes = 0_u64;
+    let mut start = Instant::now();
     loop {
-        let start = Instant::now();
         if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
             break;
         }
@@ -827,11 +856,13 @@ async fn run_task(
         drop(_permit);
         completed += count;
         payload_bytes += bytes;
+        let finished = Instant::now();
         if workload != Workload::CopyOut
             && let Some(lat) = latency.as_ref()
         {
-            lat.borrow_mut().record(elapsed_nanos(start));
+            lat.borrow_mut().record(duration_nanos(start, finished));
         }
+        start = finished;
     }
     Ok((completed, payload_bytes))
 }

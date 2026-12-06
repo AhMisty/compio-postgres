@@ -1,28 +1,33 @@
 //! `sqlx`（直连 `PgConnection` 与 `PgPool` 连接池）对照基准客户端。
-#![cfg_attr(not(any(test, feature = "alloc-stats")), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     forbid(
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason,
         clippy::unwrap_used,
+        clippy::unwrap_in_result,
         clippy::expect_used,
         clippy::panic,
+        clippy::panic_in_result_fn,
+        clippy::unreachable,
         clippy::indexing_slicing,
+        clippy::missing_asserts_for_indexing,
         clippy::todo,
         clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_in_result,
         clippy::dbg_macro,
         clippy::exit,
-        clippy::mem_forget
+        clippy::mem_forget,
+        clippy::empty_drop,
+        clippy::infinite_loop,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block
     )
 )]
 
-#[path = "../../common/latency.rs"]
-mod latency;
-#[path = "../../common/tokio_login.rs"]
-mod tokio_login;
-#[path = "../../common/tokio_snapshot.rs"]
-mod tokio_snapshot;
+use bench_common::{latency, tokio_login, tokio_snapshot};
 
 #[cfg(feature = "alloc-stats")]
 #[global_allocator]
@@ -42,8 +47,8 @@ use futures_util::TryStreamExt;
 use latency::{
     CSV_HEADER, LaneQuota, MeasurementClock, RunConfig, RunResult, RunWindow, SharedQuota,
     ThreadLocalLatencyCollector, Workload, build_copy_in_payload, copy_in_rows, copy_out_rows,
-    diff_process, elapsed_nanos, env_string, record_thread_local, sample_process, write_key,
-    write_rows,
+    diff_process, duration_nanos, elapsed_nanos, env_string, record_thread_local, sample_process,
+    write_key, write_rows,
 };
 use sqlx::{
     ConnectOptions, Connection,
@@ -57,7 +62,8 @@ use latency::{SQL_COPY_IN, SQL_COPY_OUT};
 const VALUE: i32 = 42;
 
 fn main() -> ExitCode {
-    // 统一启用 aws-lc-rs + prefer-post-quantum 默认提供方，确保与其余对照客户端协商一致的 TLS 1.3 密钥交换组。
+    // 安装进程级 aws-lc-rs 默认提供方；sqlx（tls-rustls-aws-lc-rs）内部独立构造 aws-lc-rs TLS 1.3 配置（首选混合后量子组 X25519MLKEM768），
+    // 并由服务端 ssl_groups 与 ssl_tls13_ciphers 统一强制后量子密钥交换与 256 位 TLS_AES_256_GCM_SHA384 对称套件。
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     let args: Vec<String> = std::env::args().collect();
     let config = match latency::parse_arguments("compare-sqlx", &args) {
@@ -89,7 +95,9 @@ fn connect_options(workload: Workload) -> Result<PgConnectOptions, String> {
     let host = env_string("CPG_HOST", "127.0.0.1");
     let port = env_string("CPG_PORT", "5432")
         .parse::<u16>()
-        .map_err(|_| "CPG_PORT 无效".to_owned())?;
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| "CPG_PORT 无效".to_owned())?;
 
     use std::net::ToSocketAddrs as _;
     let endpoint = (host.as_str(), port)
@@ -183,6 +191,33 @@ async fn async_pool_main(config: &RunConfig) -> Result<RunWindow, String> {
     run_pool(config, opts).await
 }
 
+async fn warm_connection_cache(conn: &mut PgConnection, workload: Workload) -> Result<(), String> {
+    match workload {
+        Workload::Read | Workload::Tls | Workload::Concurrency => {
+            let v = sqlx::query_scalar::<_, i32>(SQL_READ)
+                .bind(VALUE)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| "sqlx 预热读语句缓存失败".to_owned())?;
+            if v != VALUE {
+                return Err("预热查询返回值与输入不符".to_owned());
+            }
+        }
+        Workload::Write => {
+            // 使用不存在的主键 id=0 触发服务端 Parse/Describe 并写入连接本地语句缓存，不修改任何夹具行与提交计数。
+            let _ = sqlx::query_as::<_, (i64, i32)>(SQL_WRITE)
+                .bind(0_i64)
+                .bind(0_i32)
+                .bind(0_i32)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|_| "sqlx 预热写语句缓存失败".to_owned())?;
+        }
+        Workload::CopyIn | Workload::CopyOut | Workload::TlsConnect => {}
+    }
+    Ok(())
+}
+
 async fn async_main(config: &RunConfig) -> Result<RunWindow, String> {
     if config.workload != Workload::Concurrency && config.inflight != 1 {
         return Err(format!(
@@ -194,9 +229,10 @@ async fn async_main(config: &RunConfig) -> Result<RunWindow, String> {
 
     let mut connections = Vec::with_capacity(config.connections);
     for _ in 0..config.connections {
-        let conn = PgConnection::connect_with(&opts)
+        let mut conn = PgConnection::connect_with(&opts)
             .await
             .map_err(|_| "sqlx 建连失败".to_owned())?;
+        warm_connection_cache(&mut conn, config.workload).await?;
         connections.push(conn);
     }
 
@@ -330,54 +366,62 @@ async fn run_lane(
     let mut payload_bytes = 0_u64;
 
     match workload {
-        Workload::Read | Workload::Tls | Workload::Concurrency => loop {
-            let start = Instant::now();
-            if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
-                break;
+        Workload::Read | Workload::Tls | Workload::Concurrency => {
+            let mut start = Instant::now();
+            loop {
+                if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
+                    break;
+                }
+                let value = sqlx::query_scalar::<_, i32>(SQL_READ)
+                    .bind(VALUE)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(|_| "查询失败".to_owned())?;
+                if value != VALUE {
+                    return Err("查询返回值与输入不符".to_owned());
+                }
+                completed += 1;
+                payload_bytes += 4;
+                let finished = Instant::now();
+                if measure {
+                    record_thread_local(duration_nanos(start, finished));
+                }
+                start = finished;
             }
-            let value = sqlx::query_scalar::<_, i32>(SQL_READ)
-                .bind(VALUE)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|_| "查询失败".to_owned())?;
-            if value != VALUE {
-                return Err("查询返回值与输入不符".to_owned());
+        }
+        Workload::Write => {
+            let mut start = Instant::now();
+            loop {
+                if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
+                    break;
+                }
+                let key = write_key(lane_id, completed, total_lanes, write_total);
+                let mut tx = conn.begin().await.map_err(|_| "开启事务失败".to_owned())?;
+                let (bal, ver): (i64, i32) = sqlx::query_as(SQL_WRITE)
+                    .bind(1_i64)
+                    .bind(1_i32)
+                    .bind(key)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|_| "更新失败".to_owned())?;
+                if !latency::valid_write_result(bal, ver) {
+                    return Err("更新返回异常".to_owned());
+                }
+                tx.commit().await.map_err(|_| "提交失败".to_owned())?;
+                completed += 1;
+                payload_bytes += 12;
+                let finished = Instant::now();
+                if measure {
+                    record_thread_local(duration_nanos(start, finished));
+                }
+                start = finished;
             }
-            completed += 1;
-            payload_bytes += 4;
-            if measure {
-                record_thread_local(elapsed_nanos(start));
-            }
-        },
-        Workload::Write => loop {
-            let start = Instant::now();
-            if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
-                break;
-            }
-            let key = write_key(lane_id, completed, total_lanes, write_total);
-            let mut tx = conn.begin().await.map_err(|_| "开启事务失败".to_owned())?;
-            let (bal, ver): (i64, i32) = sqlx::query_as(SQL_WRITE)
-                .bind(1_i64)
-                .bind(1_i32)
-                .bind(key)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|_| "更新失败".to_owned())?;
-            if !latency::valid_write_result(bal, ver) {
-                return Err("更新返回异常".to_owned());
-            }
-            tx.commit().await.map_err(|_| "提交失败".to_owned())?;
-            completed += 1;
-            payload_bytes += 12;
-            if measure {
-                record_thread_local(elapsed_nanos(start));
-            }
-        },
+        }
         Workload::TlsConnect => return Err("TLS 登录使用独立建连入口".into()),
         Workload::CopyIn => {
             let expected_rows = latency::usize_to_u64(copy_in_rows());
+            let mut start = Instant::now();
             loop {
-                let start = Instant::now();
                 if !quota.should_continue_at(start, deadline, hard_deadline, completed) {
                     break;
                 }
@@ -395,19 +439,21 @@ async fn run_lane(
                 if confirmed != expected_rows {
                     return Err("COPY IN 服务端确认行数不符".to_owned());
                 }
-                completed += 1;
+                completed += expected_rows;
                 payload_bytes += latency::usize_to_u64(copy_in_payload.len());
+                let finished = Instant::now();
                 if measure {
-                    record_thread_local(elapsed_nanos(start));
+                    record_thread_local(duration_nanos(start, finished));
                 }
+                start = finished;
             }
         }
         Workload::CopyOut => {
             let expected_rows = copy_out_rows();
             let expected_bytes = latency::expected_copy_out_bytes(expected_rows)?;
             let expected_rows = latency::usize_to_u64(expected_rows);
+            let mut last_ts = Instant::now();
             loop {
-                let mut last_ts = Instant::now();
                 if !quota.should_continue_at(last_ts, deadline, hard_deadline, completed) {
                     break;
                 }
@@ -429,11 +475,13 @@ async fn run_lane(
                     frames += 1;
                     if measure {
                         let now = Instant::now();
-                        let ns = u64::try_from(now.saturating_duration_since(last_ts).as_nanos())
-                            .unwrap_or(u64::MAX);
+                        let ns = duration_nanos(last_ts, now);
                         last_ts = now;
                         record_thread_local(ns);
                     }
+                }
+                if !measure {
+                    last_ts = Instant::now();
                 }
                 if bytes != expected_bytes || frames != expected_rows {
                     return Err("COPY OUT 数据帧数量与请求行数不符".to_owned());
@@ -457,6 +505,24 @@ async fn run_pool(config: &RunConfig, opts: PgConnectOptions) -> Result<RunWindo
         .connect_with(opts)
         .await
         .map_err(|_| "初始化 PgPool 失败".to_owned())?;
+
+    // 并发借出全部连接槽位并预热各连接的语句缓存，防止后台异步建连或冷槽位 Parse 落入测量窗口。
+    let mut prewarm = Vec::with_capacity(config.connections);
+    for _ in 0..config.connections {
+        let Ok(mut conn) = pool.acquire().await else {
+            drop(prewarm);
+            pool.close().await;
+            return Err("sqlx-pool 预热获取连接失败".to_owned());
+        };
+        if let Err(err) = warm_connection_cache(&mut conn, config.workload).await {
+            drop(conn);
+            drop(prewarm);
+            pool.close().await;
+            return Err(err);
+        }
+        prewarm.push(conn);
+    }
+    drop(prewarm);
 
     let total_tasks = config.concurrency;
     let total_write_rows = write_rows();
@@ -513,8 +579,8 @@ async fn run_pool(config: &RunConfig, opts: PgConnectOptions) -> Result<RunWindo
             let dl = Instant::now() + Duration::from_secs(seconds);
             let hard = Instant::now() + Duration::from_secs(max_seconds);
             let mut count = 0_u64;
+            let mut start = Instant::now();
             loop {
-                let start = Instant::now();
                 if !lane_quota.should_continue_at(start, dl, hard, count) {
                     break;
                 }
@@ -533,7 +599,9 @@ async fn run_pool(config: &RunConfig, opts: PgConnectOptions) -> Result<RunWindo
                     return Err(err);
                 }
                 count += 1;
-                record_thread_local(elapsed_nanos(start));
+                let finished = Instant::now();
+                record_thread_local(duration_nanos(start, finished));
+                start = finished;
             }
             end_gate.finish().await;
             let bytes = if workload == Workload::Write {

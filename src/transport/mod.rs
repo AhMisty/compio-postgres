@@ -1,9 +1,7 @@
-//! 统一传输层：跨平台完成式、跨 Unix 就绪式与全平台无缓冲 TLS 共享同一帧与发送环状态机。
+//! 统一传输层：跨平台完成式字节流与无缓冲 TLS 共享同一帧与发送环状态机。
 
 pub(crate) mod completion;
 pub(crate) mod owner;
-#[cfg(unix)]
-pub(crate) mod readiness;
 pub(crate) mod rx_buffer;
 #[cfg(feature = "tls-custom")]
 pub(crate) mod tls;
@@ -28,28 +26,17 @@ use crate::{
 };
 
 pub(crate) use owner::IoOwner;
-#[cfg(unix)]
-use readiness::ReadinessDriver;
 
-/// TCP 完成式传输别名（Linux `io_uring` / Windows IOCP / macOS polling）。
+/// 明文 TCP 传输别名（Linux `io_uring` / Windows IOCP / macOS polling）。
 pub type TcpTransport = Transport<CompletionDriver<TcpStream>>;
-/// TLS over TCP 完成式无缓冲传输别名。
+/// TLS over TCP 无缓冲传输别名。
 #[cfg(feature = "tls-custom")]
 pub type TlsTransport = Transport<tls::UnbufferedTlsDriver<CompletionDriver<TcpStream>>>;
-/// Unix 域套接字完成式传输别名。
+/// Unix 域套接字传输别名。
 #[cfg(unix)]
 pub type UnixTransport = Transport<CompletionDriver<compio::net::UnixStream>>;
-/// Unix 非阻塞乐观就绪式 TCP 传输别名（支持 Linux、macOS 与 BSD）。
-#[cfg(unix)]
-pub type TcpReadinessTransport = Transport<ReadinessDriver<TcpStream>>;
-/// Unix 非阻塞乐观就绪式 TLS over TCP 无缓冲传输别名（支持 Linux、macOS 与 BSD）。
-#[cfg(all(unix, feature = "tls-custom"))]
-pub type TlsReadinessTransport = Transport<tls::UnbufferedTlsDriver<ReadinessDriver<TcpStream>>>;
-/// Unix 非阻塞乐观就绪式 Unix 域套接字传输别名。
-#[cfg(unix)]
-pub type UnixReadinessTransport = Transport<ReadinessDriver<compio::net::UnixStream>>;
 
-/// 供无缓冲 TLS 复用的底层原始字节流驱动契约（同时由完成式与 Unix 就绪式驱动实现）。
+/// 供无缓冲 TLS 复用的底层原始字节流驱动契约。
 #[cfg(feature = "tls-custom")]
 #[doc(hidden)]
 pub trait RawStreamDriver: fmt::Debug + Unpin + 'static {
@@ -65,19 +52,18 @@ pub trait RawStreamDriver: fmt::Debug + Unpin + 'static {
     /// 是否已持有尚未完成的在途原始读操作。
     fn has_pending_rx(&self) -> bool;
 
-    /// 就绪式驱动在准备密文缓冲前确认底层读就绪，避免写完成或虚假唤醒重复触发压缩与扩容检查。
-    #[inline]
-    fn poll_rx_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        Poll::Ready(Ok(()))
-    }
-
     /// 底层流是否正处于多发射直解活跃模式（Linux `io_uring` `PreferMultishot` 未回退）。
     #[inline]
     fn is_direct_raw_rx_active(&self) -> bool {
         false
     }
 
-    /// 从底层流读取原始字节到 `vec[start..end]`；返回实际读取字节数。
+    /// 按配置在底层原始流上启用多发射接收（例如 `SSLRequest` 单字节协商完成后再开启 `RecvMulti`）。
+    #[inline]
+    fn enable_multishot_if_requested(&mut self, _requested: bool) {}
+
+    /// 从底层流读取原始字节写入 `vec` 的 `start..end` 容量区间（`start <= vec.len() && start <= end && end <= vec.capacity()`）；
+    /// 返回实际读取字节数 `n` 并保证 `vec.len() >= start + n`。
     fn poll_read_raw_vec(
         &mut self,
         cx: &mut Context<'_>,
@@ -109,11 +95,13 @@ pub trait RawStreamDriver: fmt::Debug + Unpin + 'static {
     #[inline]
     fn advance_direct_raw_rx(&mut self, _consumed: usize) {}
 
-    /// 将当前受管密文剩余字节拷入 `dst` 并立即释放 `BufferRef` 归还内核缓冲池。
+    /// 设置原始流下一次接收是否允许乐观非阻塞探测（在新往返起始点复位以避免空窗 `EAGAIN`）。
     #[inline]
-    fn take_direct_raw_rx_into(&mut self, _dst: &mut [u8]) -> usize {
-        0
-    }
+    fn set_optimistic_raw_rx(&mut self, _active: bool) {}
+
+    /// 标记连接启动与认证阶段结束，使底层原始流驱动进入稳态收发。
+    #[inline]
+    fn finish_startup(&mut self) {}
 
     /// 取消全部在途原始流 I/O。
     fn cancel_raw(&mut self);
@@ -122,7 +110,7 @@ pub trait RawStreamDriver: fmt::Debug + Unpin + 'static {
     fn close_raw(self) -> impl Future<Output = Result<(), Error>>;
 }
 
-/// 底层字节流驱动内部契约：由完成式、Unix 就绪式与无缓冲 TLS 三种驱动共同实现。
+/// 底层字节流驱动内部契约：由完成式与无缓冲 TLS 驱动共同实现。
 #[doc(hidden)]
 pub trait ByteDriver: fmt::Debug + Unpin + 'static {
     /// 发送独立的认证或取消包。借用写驱动只暂存明文，取得写缓冲所有权的驱动须随 I/O 保留清零守卫。
@@ -149,6 +137,10 @@ pub trait ByteDriver: fmt::Debug + Unpin + 'static {
         cx: &mut Context<'_>,
         rx: &mut RxBuffer,
     ) -> Poll<Result<usize, Error>>;
+
+    /// 设置底层驱动下一次接收是否启用乐观非阻塞探测（由协议层在新空闲往返起始点清零）。
+    #[inline]
+    fn set_optimistic_recv(&mut self, _active: bool) {}
 
     /// 断连毒化时立即取消在途 I/O。
     fn cancel_in_flight(&mut self);
@@ -205,19 +197,48 @@ pub trait ByteDriver: fmt::Debug + Unpin + 'static {
     #[inline]
     fn finish_startup(&mut self) {}
 
-    /// 若驱动持有零拷贝内核接收缓冲（Linux `RecvMulti`），在单次紧致循环内就地连续排空其中完整帧。
+    /// 若驱动持有零拷贝直接接收切片（如 Linux `RecvMulti` 或无缓冲 TLS 就地明文），在单次紧致循环内就地连续排空其中完整帧。
     #[inline]
     fn drain_direct_frames<F>(
         &mut self,
         _rx: &mut RxBuffer,
         _max_diagnostic_bytes: usize,
         _on_frame: F,
-    ) -> Result<bool, Error>
+    ) -> Result<(), Error>
     where
         Self: Sized,
         F: FnMut(Frame<'_>) -> DrainAction,
     {
+        Ok(())
+    }
+
+    /// 在单次原地借用中对驱动零拷贝接收切片执行多帧融合前缀消费，返回是否由调用方主动停止。
+    #[inline]
+    fn drain_direct_prefix<F>(
+        &mut self,
+        _rx: &mut RxBuffer,
+        _consume_prefix: F,
+    ) -> Result<bool, Error>
+    where
+        Self: Sized,
+        F: FnMut(&[u8], usize) -> (usize, bool),
+    {
         Ok(false)
+    }
+
+    /// 在无在途发送时尝试对只读切片组执行单次非阻塞聚集直写（零用户态拷贝），不支持时返回 `Ok(None)`。
+    #[inline]
+    fn try_send_vectored_direct(
+        &mut self,
+        _slices: &[io::IoSlice<'_>],
+    ) -> Result<Option<usize>, Error> {
+        Ok(None)
+    }
+
+    /// 协议空闲边界时是否应完全释放线性接收缓冲的临时容量（例如 Linux 多发射零拷贝直收模式）。
+    #[inline]
+    fn prefers_drop_idle_rx(&self) -> bool {
+        false
     }
 
     /// 协议空闲边界时裁剪驱动内部冗余缓冲容量（如 TLS 密文缓冲）。
@@ -226,10 +247,28 @@ pub trait ByteDriver: fmt::Debug + Unpin + 'static {
 
     /// 异步关闭底层驱动并等待资源回收。
     fn close_driver(self) -> impl Future<Output = Result<(), Error>>;
+
+    /// 发送已提交至 `tx` 的收尾报文（如 PostgreSQL `Terminate`）并优雅关闭底层驱动。
+    fn terminate_and_close_driver(
+        mut self,
+        mut tx: TxRing,
+    ) -> impl Future<Output = Result<(), Error>>
+    where
+        Self: Sized,
+    {
+        async move {
+            let terminate = poll_fn(|cx| self.poll_send_ring(cx, &mut tx, true)).await;
+            if terminate.is_err() {
+                self.cancel_in_flight();
+            }
+            let close = self.close_driver().await;
+            finish_close(terminate, close)
+        }
+    }
 }
 
-/// 这两类驱动仅借用应用层明文，在等待就绪或密文发送时仍由独立的环持有清零守卫。
-#[cfg(any(unix, feature = "tls-custom"))]
+/// 无缓冲 TLS 驱动仅借用应用层明文，在等待密文发送时由独立的环持有清零守卫。
+#[cfg(feature = "tls-custom")]
 async fn send_borrowed_sensitive<D: ByteDriver>(
     driver: &mut D,
     packet: Zeroizing<Vec<u8>>,
@@ -238,6 +277,45 @@ async fn send_borrowed_sensitive<D: ByteDriver>(
         ring.zeroize_all();
     });
     poll_fn(|cx| driver.poll_send_ring(cx, &mut ring, true)).await
+}
+
+/// 紧凑内联套接字缓冲区快照，消除自定义缓冲区连接上的堆分配。
+#[derive(Clone, Copy)]
+struct CompactBufferSnapshot {
+    /// `0` 表示未显式请求（`SystemManaged`），非零值表示请求的接收缓冲字节数。
+    requested_recv: u32,
+    /// `0` 表示未显式请求（`SystemManaged`），非零值表示请求的发送缓冲字节数。
+    requested_send: u32,
+    actual_recv: u32,
+    actual_send: u32,
+}
+
+impl CompactBufferSnapshot {
+    #[inline]
+    fn from_snapshot(snapshot: SocketBufferSnapshot) -> Self {
+        Self {
+            requested_recv: snapshot
+                .requested_recv_bytes
+                .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+            requested_send: snapshot
+                .requested_send_bytes
+                .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+            actual_recv: u32::try_from(snapshot.actual_recv_bytes).unwrap_or(u32::MAX),
+            actual_send: u32::try_from(snapshot.actual_send_bytes).unwrap_or(u32::MAX),
+        }
+    }
+
+    #[inline]
+    fn into_snapshot(self) -> SocketBufferSnapshot {
+        SocketBufferSnapshot {
+            requested_recv_bytes: (self.requested_recv != 0)
+                .then(|| usize::try_from(self.requested_recv).unwrap_or(usize::MAX)),
+            actual_recv_bytes: usize::try_from(self.actual_recv).unwrap_or(usize::MAX),
+            requested_send_bytes: (self.requested_send != 0)
+                .then(|| usize::try_from(self.requested_send).unwrap_or(usize::MAX)),
+            actual_send_bytes: usize::try_from(self.actual_send).unwrap_or(usize::MAX),
+        }
+    }
 }
 
 /// 统一 PostgreSQL 协议帧传输对象。
@@ -251,12 +329,12 @@ pub struct Transport<D: ByteDriver> {
     send_policy: SendPolicy,
     poisoned: bool,
     max_diagnostic_bytes: usize,
-    buffer_snapshot: Option<Box<SocketBufferSnapshot>>,
+    buffer_snapshot: Option<CompactBufferSnapshot>,
 }
 
 /// 连续切片排空单帧后的控制指令（仅内部驱动契约使用）。
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DrainAction {
     /// 消费当前帧并继续紧致排空循环。
     Continue,
@@ -330,7 +408,7 @@ impl<D: ByteDriver> Transport<D> {
             send_policy,
             poisoned: false,
             max_diagnostic_bytes: limits.max_diagnostic_bytes,
-            buffer_snapshot: buffer_snapshot.map(Box::new),
+            buffer_snapshot: buffer_snapshot.map(CompactBufferSnapshot::from_snapshot),
         })
     }
 
@@ -353,6 +431,7 @@ impl<D: ByteDriver> Transport<D> {
     #[inline(never)]
     pub(crate) fn break_connection(&mut self) {
         self.poisoned = true;
+        self.rx.clear_on_break();
         self.tx.clear_all();
         self.driver.cancel_in_flight();
     }
@@ -364,14 +443,14 @@ impl<D: ByteDriver> Transport<D> {
             return Err(Error::Broken);
         }
         self.flush_sends_after_owner_check().await?;
-        let res = self
-            .owner
-            .guard_io(self.driver.send_sensitive(packet))
-            .await;
-        if let Err(err) = res {
-            self.break_connection();
-            return Err(err);
-        }
+        self.driver.set_optimistic_recv(false);
+        let mut guard = DropGuard::new(self, Self::break_connection);
+        let res = {
+            let tr = &mut **guard;
+            tr.owner.guard_io(tr.driver.send_sensitive(packet)).await
+        };
+        res?;
+        let _ = DropGuard::dismiss(guard);
         Ok(())
     }
 
@@ -382,7 +461,8 @@ impl<D: ByteDriver> Transport<D> {
 
     #[inline]
     pub(crate) fn buffer_snapshot(&self) -> Option<SocketBufferSnapshot> {
-        self.buffer_snapshot.as_deref().copied()
+        self.buffer_snapshot
+            .map(CompactBufferSnapshot::into_snapshot)
     }
 
     #[cfg(feature = "tls-custom")]
@@ -413,9 +493,15 @@ impl<D: ByteDriver> Transport<D> {
         Ok(())
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn stage_mut(&mut self) -> &mut Vec<u8> {
         self.tx.stage_mut()
+    }
+
+    #[inline]
+    pub(crate) fn stage_with_read_offset(&mut self) -> (&mut Vec<u8>, usize) {
+        self.tx.stage_with_read_offset()
     }
 
     #[inline]
@@ -502,6 +588,23 @@ impl<D: ByteDriver> Transport<D> {
         self.tx.commit_owned(bytes)
     }
 
+    /// 在发送环完全空闲时尝试对只读切片组执行单次非阻塞聚集直写（零用户态拷贝）。
+    ///
+    /// 返回 `Ok(None)` 表示当前传输层不支持直写或已有待发字节，`Ok(Some(0))` 表示套接字 `WouldBlock`。
+    #[inline]
+    pub(crate) fn try_send_vectored_direct(
+        &mut self,
+        slices: &[io::IoSlice<'_>],
+    ) -> Result<Option<usize>, Error> {
+        if self.poisoned {
+            return Err(Error::Broken);
+        }
+        if self.has_unsent() {
+            return Ok(None);
+        }
+        self.driver.try_send_vectored_direct(slices)
+    }
+
     /// 仅在接收缓冲已有完整帧时零异步返回（不触碰 I/O 驱动、不调用 `IoOwner::check`）；
     /// 若帧头损坏则立刻毒化连接。
     #[inline]
@@ -518,27 +621,20 @@ impl<D: ByteDriver> Transport<D> {
                     return Err(err);
                 }
             };
+            if let Err(err) = self.rx.check_extent(ext) {
+                self.break_connection();
+                return Err(err);
+            }
             if matches!(ext.tag(), b'E' | b'N')
                 && ext.payload_len(self.rx.start()) > self.max_diagnostic_bytes
             {
-                let frame = match self.rx.slice_frame(ext) {
-                    Ok(frame) => frame,
-                    Err(err) => {
-                        self.break_connection();
-                        return Err(err);
-                    }
-                };
-                let error = oversized_diagnostic(frame, self.max_diagnostic_bytes);
+                let error = self
+                    .rx
+                    .slice_frame(ext)
+                    .map(|frame| oversized_diagnostic(frame, self.max_diagnostic_bytes))
+                    .unwrap_or_else(|err| err);
                 self.break_connection();
                 return Err(error);
-            }
-            if !self.rx.has_valid_frame_slice(ext) {
-                let err = match self.rx.slice_frame(ext) {
-                    Ok(_) => Error::Broken,
-                    Err(err) => err,
-                };
-                self.break_connection();
-                return Err(err);
             }
             return self.rx.slice_frame(ext).map(Some);
         }
@@ -596,7 +692,49 @@ impl<D: ByteDriver> Transport<D> {
     /// 通知底层驱动连接启动阶段已完成。
     #[inline]
     pub(crate) fn finish_startup(&mut self) {
+        self.rx.finish_startup();
         self.driver.finish_startup();
+        self.driver.set_optimistic_recv(false);
+    }
+
+    /// 在从空闲协议边界发起新一轮请求前清除连续接收乐观探测标记，避免在刚写出首包后立即执行必返 `EAGAIN` 的读调用。
+    #[inline]
+    pub(crate) fn clear_optimistic_recv(&mut self) {
+        if !self.has_buffered_rx() {
+            self.driver.set_optimistic_recv(false);
+        }
+    }
+
+    /// 为高深度批量流水线或流式导出提前开放完整 `receive_capacity` 接收窗口。
+    #[inline]
+    pub(crate) fn promote_rx_window(&mut self) {
+        self.rx.promote_to_full_window();
+    }
+
+    /// 在单次借用与 `DropGuard` 展开保护下对连续未读切片执行多帧融合前缀扫描，
+    /// 返回 `Ok(true)` 表示已满足停止条件（如单语句完成、预算耗尽或达到合并门限）。
+    #[inline]
+    pub(crate) fn drain_unread_prefix<F>(&mut self, mut consume_prefix: F) -> Result<bool, Error>
+    where
+        F: FnMut(&[u8], usize) -> (usize, bool),
+    {
+        if self.poisoned {
+            return Err(Error::Broken);
+        }
+        let mut unwind_guard = DropGuard::new(self, |tr| tr.break_connection());
+        let mut stopped = false;
+
+        if unwind_guard.rx.has_unread() {
+            stopped = unwind_guard.rx.drain_unread_prefix(&mut consume_prefix);
+        }
+
+        if !stopped && !unwind_guard.rx.has_unread() {
+            let tr = &mut **unwind_guard;
+            stopped = tr.driver.drain_direct_prefix(&mut tr.rx, consume_prefix)?;
+        }
+
+        let _ = DropGuard::dismiss(unwind_guard);
+        Ok(stopped)
     }
 
     /// 在单次借用与 `DropGuard` 展开保护下连续排空当前接收缓冲（含 Linux 零拷贝内核块）中的全部就绪帧，
@@ -620,8 +758,7 @@ impl<D: ByteDriver> Transport<D> {
         if !stopped && !unwind_guard.rx.has_unread() {
             let max_diag = unwind_guard.max_diagnostic_bytes;
             let tr = &mut **unwind_guard;
-            let _ = tr
-                .driver
+            tr.driver
                 .drain_direct_frames(&mut tr.rx, max_diag, on_frame)?;
         }
 
@@ -855,7 +992,7 @@ impl<D: ByteDriver> Transport<D> {
         cx: &mut Context<'_>,
         mut prechecked_has_frame: Option<bool>,
     ) -> Poll<Result<(), Error>> {
-        let mut tx_pending = false;
+        let mut tx_settled = false;
         loop {
             let has_frame = if let Some(cached) = prechecked_has_frame.take() {
                 cached
@@ -871,28 +1008,40 @@ impl<D: ByteDriver> Transport<D> {
                 self.driver.has_direct_frame()
             };
 
-            let promote_ready = !has_frame || self.send_policy == SendPolicy::BeforeBufferedRead;
-            let need_send = !tx_pending
-                && if promote_ready {
+            if has_frame && tx_settled {
+                return Poll::Ready(Ok(()));
+            }
+
+            if !tx_settled {
+                let promote_ready =
+                    !has_frame || self.send_policy == SendPolicy::BeforeBufferedRead;
+                let need_send = if promote_ready {
                     self.has_unsent()
                 } else {
                     self.driver.has_pending_tx() || self.tx.has_in_flight()
                 };
-            if need_send {
-                match self.driver.poll_send_ring(cx, &mut self.tx, promote_ready) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(err)) => {
-                        self.break_connection();
-                        return Poll::Ready(Err(err));
-                    }
-                    Poll::Pending => {
-                        tx_pending = true;
-                        // 已有完整响应帧时，发送挂起也不阻塞响应交付。
-                        if has_frame {
-                            return Poll::Ready(Ok(()));
+                if need_send {
+                    match self.driver.poll_send_ring(cx, &mut self.tx, promote_ready) {
+                        Poll::Ready(Ok(())) => {
+                            if promote_ready {
+                                tx_settled = true;
+                            }
                         }
-                        // 发送挂起且尚无完整响应帧，继续向下发起并发接收推进。
+                        Poll::Ready(Err(err)) => {
+                            self.break_connection();
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Pending => {
+                            tx_settled = true;
+                            // 已有完整响应帧时，发送挂起也不阻塞响应交付。
+                            if has_frame {
+                                return Poll::Ready(Ok(()));
+                            }
+                            // 发送挂起且尚无完整响应帧，继续向下发起并发接收推进。
+                        }
                     }
+                } else if promote_ready {
+                    tx_settled = true;
                 }
             }
 
@@ -921,7 +1070,7 @@ impl<D: ByteDriver> Transport<D> {
 
     /// 协议空闲边界时裁剪接收、发送与驱动内部冗余容量。
     pub(crate) fn trim_buffers(&mut self) {
-        self.rx.trim_to_initial();
+        self.rx.trim_with_mode(self.driver.prefers_drop_idle_rx());
         self.tx.trim();
         self.driver.trim_driver();
     }
@@ -978,19 +1127,69 @@ impl<D: ByteDriver> Transport<D> {
         Ok(())
     }
 
-    /// 关闭传输连接（先校验归属 runtime，再释放底层驱动）。
-    pub(crate) async fn close(mut self) -> Result<(), Error> {
+    /// 关闭传输连接（先校验归属 runtime 并释放收发缓冲，再关闭底层驱动）。
+    pub(crate) async fn close(self) -> Result<(), Error> {
         self.owner.check()?;
-        self.poisoned = true;
-        self.tx.clear_all();
-        self.owner.guard_io(self.driver.close_driver()).await
+        let Self {
+            driver,
+            owner,
+            rx,
+            tx,
+            ..
+        } = self;
+        drop(rx);
+        drop(tx);
+        owner.guard_io(driver.close_driver()).await
+    }
+
+    /// 提交 `Terminate` 报文并与底层优雅关闭合并执行（TLS 下单次底层写合并发送 `Terminate` 与 `close_notify`）。
+    pub(crate) async fn terminate_and_close(mut self) -> Result<(), Error> {
+        self.owner.check()?;
+        if self.poisoned {
+            return self.close_local_after_owner_check().await;
+        }
+        if self.has_unsent()
+            && let Err(err) = self.flush_sends_after_owner_check().await
+        {
+            if matches!(err, Error::WrongRuntime) {
+                return Err(err);
+            }
+            let close = self.close_local_after_owner_check().await;
+            return finish_close(Err(err), close);
+        }
+        if let Err(err) = self.commit_terminate() {
+            let close = self.close_local_after_owner_check().await;
+            return finish_close(Err(err), close);
+        }
+        let Self {
+            driver,
+            owner,
+            rx,
+            tx,
+            ..
+        } = self;
+        drop(rx);
+        owner.guard_io(driver.terminate_and_close_driver(tx)).await
     }
 
     /// 放弃未完成的协议交换，立即撤销读写操作并释放底层资源。
-    pub(crate) async fn close_local(mut self) -> Result<(), Error> {
+    pub(crate) async fn close_local(self) -> Result<(), Error> {
         self.owner.check()?;
-        self.break_connection();
-        self.owner.guard_io(self.driver.close_driver()).await
+        self.close_local_after_owner_check().await
+    }
+
+    async fn close_local_after_owner_check(self) -> Result<(), Error> {
+        let Self {
+            mut driver,
+            owner,
+            rx,
+            tx,
+            ..
+        } = self;
+        drop(rx);
+        drop(tx);
+        driver.cancel_in_flight();
+        owner.guard_io(driver.close_driver()).await
     }
 }
 
@@ -1051,96 +1250,50 @@ pub(crate) async fn connect_tcp_transport(
     Transport::new(driver, limits, tcp.send_policy, lazy_rx, snapshot)
 }
 
-/// 连接跨平台完成式无缓冲 TLS 传输的辅助构造。
+/// 连接跨平台完成式无缓冲 TLS 传输的辅助构造，并在可能时随 `ClientFinished` 同包发出首帧 `StartupMessage`。
 #[cfg(feature = "tls-custom")]
 pub(crate) async fn connect_tls_transport(
     endpoint: std::net::SocketAddr,
     tcp: &crate::config::TcpOptions,
     tls_config: &tls::TlsConfig,
     limits: WireLimits,
-) -> Result<TlsTransport, Error> {
+    initial_plain: Option<&[u8]>,
+) -> Result<(TlsTransport, bool), Error> {
     let (stream, snapshot) = completion::connect_tcp_socket(endpoint, tcp).await?;
     let raw = CompletionDriver::new(stream);
-    #[cfg(target_os = "linux")]
-    let mut tls_driver =
-        tls::UnbufferedTlsDriver::connect(raw, tls_config, limits.receive_capacity).await?;
-    #[cfg(not(target_os = "linux"))]
-    let tls_driver =
-        tls::UnbufferedTlsDriver::connect(raw, tls_config, limits.receive_capacity).await?;
-    #[cfg(target_os = "linux")]
-    if tcp.receive_mode == crate::ReceiveMode::PreferMultishot {
-        let _ = tls_driver.raw_driver_mut().prefer_receive_multi();
-    }
-    // 无缓冲 TLS 仅通过 `RxBuffer::append_slice` 写入已解密明文，按需增长免除建连期 64 KiB 预分配。
-    Transport::new(tls_driver, limits, tcp.send_policy, true, snapshot)
+    let prefer_multishot = matches!(tcp.receive_mode, crate::ReceiveMode::PreferMultishot);
+    let (tls_driver, initial_sent) = tls::UnbufferedTlsDriver::connect_with_initial_mode(
+        raw,
+        tls_config,
+        limits.receive_capacity,
+        initial_plain,
+        prefer_multishot,
+    )
+    .await?;
+    // 无缓冲 TLS 仅通过 `RxBuffer::append_slice` 写入已解密明文，按需增长免除建连期 8 KiB 预分配。
+    let transport = Transport::new(tls_driver, limits, tcp.send_policy, true, snapshot)?;
+    Ok((transport, initial_sent))
 }
 
-/// 连接 Unix 乐观就绪式无缓冲 TLS 传输的辅助构造（支持 Linux、macOS 与 BSD）。
-#[cfg(all(unix, feature = "tls-custom"))]
-pub(crate) async fn connect_tls_readiness_transport(
-    endpoint: std::net::SocketAddr,
-    tcp: &crate::config::TcpOptions,
-    tls_config: &tls::TlsConfig,
-    limits: WireLimits,
-) -> Result<TlsReadinessTransport, Error> {
-    let (stream, snapshot) = completion::connect_tcp_socket(endpoint, tcp).await?;
-    let raw = ReadinessDriver::new(stream)?;
-    let tls_driver =
-        tls::UnbufferedTlsDriver::connect(raw, tls_config, limits.receive_capacity).await?;
-    // 无缓冲 TLS 仅通过 `RxBuffer::append_slice` 写入已解密明文，按需增长免除建连期 64 KiB 预分配。
-    Transport::new(tls_driver, limits, tcp.send_policy, true, snapshot)
-}
-
-/// 连接 Unix 域套接字完成式传输。
+/// 连接 Unix 域套接字完成式传输，并按配置应用内核套接字缓冲区策略。
 #[cfg(unix)]
 pub(crate) async fn connect_unix_transport(
-    config: &crate::config::UnixConfig,
+    path: &std::path::Path,
+    unix: &crate::config::UnixOptions,
+    limits: WireLimits,
 ) -> Result<UnixTransport, Error> {
-    let stream = compio::net::UnixStream::connect(&config.path).await?;
+    let (stream, snapshot) =
+        completion::connect_unix_socket(path, unix.recv_buffer, unix.send_buffer).await?;
     #[cfg(target_os = "linux")]
     let mut driver = CompletionDriver::new(stream);
     #[cfg(not(target_os = "linux"))]
     let driver = CompletionDriver::new(stream);
     #[cfg(target_os = "linux")]
     let lazy_rx =
-        config.receive_mode == crate::ReceiveMode::PreferMultishot && driver.prefer_receive_multi();
+        unix.receive_mode == crate::ReceiveMode::PreferMultishot && driver.prefer_receive_multi();
     #[cfg(not(target_os = "linux"))]
     let lazy_rx = false;
-    Transport::new(
-        driver,
-        config.options.wire_limits,
-        config.send_policy,
-        lazy_rx,
-        None,
-    )
-}
-
-/// 连接 Unix 乐观就绪式 TCP 传输（支持 Linux、macOS 与 BSD）。
-#[cfg(unix)]
-pub(crate) async fn connect_tcp_readiness_transport(
-    endpoint: std::net::SocketAddr,
-    tcp: &crate::config::TcpOptions,
-    limits: WireLimits,
-) -> Result<TcpReadinessTransport, Error> {
-    let (stream, snapshot) = completion::connect_tcp_socket(endpoint, tcp).await?;
-    let driver = ReadinessDriver::new(stream)?;
-    Transport::new(driver, limits, tcp.send_policy, false, snapshot)
-}
-
-/// 连接 Unix 乐观就绪式 Unix 域套接字传输。
-#[cfg(unix)]
-pub(crate) async fn connect_unix_readiness_transport(
-    config: &crate::config::UnixConfig,
-) -> Result<UnixReadinessTransport, Error> {
-    let stream = compio::net::UnixStream::connect(&config.path).await?;
-    let driver = ReadinessDriver::new(stream)?;
-    Transport::new(
-        driver,
-        config.options.wire_limits,
-        config.send_policy,
-        false,
-        None,
-    )
+    Transport::new(driver, limits, unix.send_policy, lazy_rx, snapshot)
 }
 
 #[cfg(test)]
@@ -1375,16 +1528,20 @@ mod tests {
                     info,
                     TransactionStatus::Idle,
                     &crate::ConnectionOptions::internet_service(),
-                    Default::default(),
+                    crate::client::auth::ParameterBudget::new(crate::SessionLimits::standard()),
                 );
                 let mut registry = StatementRegistry::new(1, StatementLimits::standard());
-                let mut copy = CopyIn::start(
+                let mut copy = CopyIn::start::<true>(
                     &mut transport,
                     &mut core,
                     &mut registry,
                     sql,
                     CopyInLimits::standard(),
-                    ExecutionScheduling::Uninterrupted,
+                    crate::QueryOptions::new(
+                        crate::QueryLimits::short_queries(),
+                        ExecutionScheduling::Uninterrupted,
+                        crate::OnError::DrainToReady,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -1550,12 +1707,12 @@ mod tests {
                         std::num::NonZeroUsize::new(1024).unwrap(),
                     ),
                 ),
-                Default::default(),
+                crate::client::auth::ParameterBudget::new(crate::SessionLimits::standard()),
             );
             let mut registry = StatementRegistry::new(1, StatementLimits::standard());
             let stmt_id = registry.allocate_id().unwrap();
             let slot_idx = registry.register(stmt_id, 32).unwrap();
-            let stmt = PreparedStatement {
+            let stmt = PreparedStatement::build(crate::client::statement::PreparedStatementParts {
                 conn_id: 1,
                 id: stmt_id,
                 slot_idx,
@@ -1566,7 +1723,8 @@ mod tests {
                 has_rows: false,
                 result_formats: ResultFormats::BINARY,
                 metadata_bytes: 32,
-            };
+            })
+            .unwrap();
             let limits = QueryLimits::short_queries();
             let comp = execute_prepared(
                 &mut tr,
@@ -1574,11 +1732,11 @@ mod tests {
                 &mut registry,
                 &stmt,
                 &[],
-                crate::client::query::QueryExecOptions {
-                    limits: &limits,
-                    scheduling: ExecutionScheduling::Uninterrupted,
-                    on_error: OnError::DrainToReady,
-                },
+                crate::client::query::QueryExecOptions::checked(
+                    &limits,
+                    ExecutionScheduling::Uninterrupted,
+                    OnError::DrainToReady,
+                ),
             )
             .await
             .unwrap();
@@ -1632,7 +1790,7 @@ mod tests {
                         std::num::NonZeroUsize::new(1024).unwrap(),
                     ),
                 ),
-                Default::default(),
+                crate::client::auth::ParameterBudget::new(crate::SessionLimits::standard()),
             );
             core2.remaining_boundaries = 1;
             let mut quantum = ExecutionQuantum::new(ExecutionScheduling::Uninterrupted);
@@ -1744,5 +1902,61 @@ mod tests {
         );
         tr.finish_startup();
         assert!(tr.driver.startup_done);
+    }
+
+    #[test]
+    fn terminate_and_close_preserves_wrong_runtime_after_suspending_flush() {
+        #[derive(Debug)]
+        struct SuspendingFlushDriver;
+
+        impl ByteDriver for SuspendingFlushDriver {
+            fn poll_send_ring(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &mut TxRing,
+                _: bool,
+            ) -> Poll<Result<(), Error>> {
+                Poll::Pending
+            }
+
+            fn poll_recv_into(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &mut RxBuffer,
+            ) -> Poll<Result<usize, Error>> {
+                Poll::Ready(Ok(0))
+            }
+
+            fn cancel_in_flight(&mut self) {}
+
+            async fn close_driver(self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let rt1 = compio::runtime::Runtime::new().unwrap();
+        let rt2 = compio::runtime::Runtime::new().unwrap();
+
+        // terminate_and_close 在刷出待发包挂起期间切换至错误 runtime 恢复时，直接返回 Error::WrongRuntime 而非 Error::Cleanup。
+        let tr = rt1.block_on(async {
+            let mut tr = Transport::new(
+                SuspendingFlushDriver,
+                WireLimits::standard(),
+                SendPolicy::BeforeBufferedRead,
+                false,
+                None,
+            )
+            .unwrap();
+            tr.stage_mut().extend_from_slice(b"Q\0\0\0\x05\0");
+            tr.commit_staged().unwrap();
+            tr
+        });
+        let mut fut = std::pin::pin!(tr.terminate_and_close());
+        rt1.block_on(poll_fn(|cx| {
+            assert!(fut.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }));
+        let err = rt2.block_on(poll_fn(|cx| fut.as_mut().poll(cx)));
+        assert!(matches!(err, Err(Error::WrongRuntime)));
     }
 }

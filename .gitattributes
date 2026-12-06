@@ -1,6 +1,8 @@
-* text=auto
+# 仓库文本文件统一使用 LF 行尾，确保跨平台检出与源码及方法 SHA-256 摘要一致。
+* text=auto eol=lf
 *.sh text eol=lf
 *.py text eol=lf
+*.sql text eol=lf
 scripts/postgres-image.txt text eol=lf
 *.pem text eol=lf
 *.png binary

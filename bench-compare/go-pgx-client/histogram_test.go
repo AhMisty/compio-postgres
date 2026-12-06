@@ -1,4 +1,4 @@
-// 直方图与分位算法的单元测试：验证与 common/latency.rs 相同的分桶、精确尾部与分位口径。
+// 直方图与分位算法的单元测试：验证与 bench-compare/common/src/latency.rs 相同的分桶、精确尾部与分位口径。
 package main
 
 import (
@@ -13,7 +13,7 @@ import (
 )
 
 func TestBucketMappingRoundTrips(t *testing.T) {
-	// 核对与 common/latency.rs 完全一致的各档位边界及桶宽误差上界。
+	// 核对与 bench-compare/common/src/latency.rs 完全一致的各档位边界及桶宽误差上界。
 	cases := [][2]uint64{
 		{0, 1},
 		{1, 1},
@@ -231,6 +231,8 @@ func TestMuxWindowRefillsAtItsDeclaredBoundary(t *testing.T) {
 }
 
 func TestHotPoolRetainsPrewarmedSessions(t *testing.T) {
+	t.Setenv("CPG_HOST", "127.0.0.1")
+	t.Setenv("CPG_UNIX_PATH", "")
 	t.Setenv("CPG_PORT", "5432")
 	t.Setenv("PGOPTIONS", "-c work_mem=64MB")
 	t.Setenv("PGCHANNELBINDING", "disable")
@@ -244,5 +246,9 @@ func TestHotPoolRetainsPrewarmedSessions(t *testing.T) {
 	}
 	if len(cfg.ConnConfig.RuntimeParams) != 0 || cfg.ConnConfig.ChannelBinding != "" || cfg.ConnConfig.LookupFunc == nil {
 		t.Fatal("环境中的 PG* 参数泄漏进了连接配置或 LookupFunc 缺失")
+	}
+	ips, lookupErr := cfg.ConnConfig.LookupFunc(context.Background(), "ignored.invalid")
+	if lookupErr != nil || len(ips) != 1 || ips[0] != "127.0.0.1" {
+		t.Fatalf("预解析 LookupFunc 返回异常：ips=%v err=%v", ips, lookupErr)
 	}
 }

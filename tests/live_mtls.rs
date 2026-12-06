@@ -1,5 +1,6 @@
 //! 通过 PostgreSQL 19 的纯后量子密钥交换（`MLKEM1024`）、客户端证书校验与 `SCRAM-SHA-256-PLUS` 通道绑定验证 PEM、DER 身份配置。
 #![cfg(feature = "tls")]
+#![forbid(unsafe_code)]
 #![expect(
     clippy::expect_used,
     reason = "真库测试须明确报告缺少的凭证或失败的认证阶段"
@@ -80,11 +81,4 @@ where
 #[ignore = "需要以 clientcert=verify-full 强制校验客户端证书的 PostgreSQL 19 真库"]
 fn client_certificate_required_with_scram() {
     live::run(verify_mtls_with(Connection::connect_tls));
-}
-
-#[cfg(unix)]
-#[test]
-#[ignore = "需要以 clientcert=verify-full 强制校验客户端证书的 PostgreSQL 19 真库"]
-fn client_certificate_required_with_scram_readiness() {
-    live::run(verify_mtls_with(Connection::connect_tls_readiness));
 }

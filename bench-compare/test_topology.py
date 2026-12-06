@@ -1,8 +1,13 @@
 """验证同机 Unix 域套接字路径解析、三方物理核隔离与无网卡监控契约。"""
 
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import runpy
+import stat
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
@@ -66,9 +71,58 @@ class TopologyAndUnixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             topology.same_host_plan("auto", "1-15,17-31", allowed=all_32, siblings_fn=smt_32_siblings)
 
-        # 数据库核心不足客户端 2 倍（DB 仅 2 逻辑线程 vs 客户端 2 逻辑线程）必须拒绝。
+        # 数据库核心不足客户端 2 倍（2 核或 3 核 vs 客户端 2 核）必须拒绝；达到 4 核则通过。
         with self.assertRaises(ValueError):
             topology.same_host_plan("0,16", "2,18", allowed=all_32, siblings_fn=smt_32_siblings)
+        with self.assertRaises(ValueError):
+            topology.same_host_plan("0,16", "2,3,18", allowed=all_32, siblings_fn=smt_32_siblings)
+        self.assertEqual(
+            topology.same_host_plan("0,16", "2,3,18,19", allowed=all_32, siblings_fn=smt_32_siblings),
+            ("0,16", 1),
+        )
+
+    def test_validate_unix_socket_and_parse_unix_cli(self):
+        sock_path = "/tmp/pg dir/.s.PGSQL.55432"
+        with patch("topology.os.stat", return_value=Mock(st_mode=stat.S_IFSOCK | 0o600)):
+            self.assertEqual(topology.validate_unix_socket(sock_path), ("/tmp/pg dir", 55432))
+        with patch("topology.os.stat", return_value=Mock(st_mode=stat.S_IFREG | 0o600)):
+            with self.assertRaisesRegex(ValueError, "不是 Unix 域套接字"):
+                topology.validate_unix_socket(sock_path)
+        with patch("topology.os.stat", side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):
+                topology.validate_unix_socket(sock_path)
+
+        # CLI --parse-unix 先打印端口再打印目录（支持含空格目录与环境变量回退）。
+        for argv, env in (
+            (["topology.py", "--parse-unix", sock_path], {}),
+            (["topology.py", "--parse-unix"], {"CPG_UNIX_PATH": sock_path}),
+        ):
+            buf = io.StringIO()
+            with patch.object(sys, "argv", argv), \
+                 patch.dict(os.environ, env, clear=True), \
+                 contextlib.redirect_stdout(buf):
+                runpy.run_path(str(Path(__file__).with_name("topology.py")), run_name="__main__")
+            self.assertEqual(buf.getvalue().strip(), "55432 /tmp/pg dir")
+
+    def test_private_interface_validates_rfc1918_and_non_local_route(self):
+        good_route = Mock(returncode=0, stdout=json.dumps([{"dev": "eth1", "prefsrc": "10.0.0.2"}]).encode("utf-8"))
+        with patch.dict(os.environ, {"CPG_HOST": "10.0.0.10"}, clear=True), \
+             patch("topology.subprocess.run", return_value=good_route):
+            self.assertEqual(topology.private_interface(), "eth1")
+
+        for host, proc_ret in (
+            ("", good_route),
+            ("8.8.8.8", good_route),
+            ("10.0.0.10", Mock(returncode=1, stdout=b"")),
+            ("10.0.0.10", Mock(returncode=0, stdout=json.dumps([{"dev": "lo", "prefsrc": "10.0.0.10"}]).encode("utf-8"))),
+            ("10.0.0.10", Mock(returncode=0, stdout=json.dumps([{"type": "local", "dev": "eth1", "prefsrc": "10.0.0.10"}]).encode("utf-8"))),
+            ("10.0.0.10", Mock(returncode=0, stdout=json.dumps([{"dev": "eth1", "prefsrc": "1.2.3.4"}]).encode("utf-8"))),
+        ):
+            with self.subTest(host=host), \
+                 patch.dict(os.environ, {"CPG_HOST": host} if host else {}, clear=True), \
+                 patch("topology.subprocess.run", return_value=proc_ret):
+                with self.assertRaises(ValueError):
+                    topology.private_interface()
 
     def test_unix_interface_returns_zero_nic_bytes(self):
         client_mod = runpy.run_path(str(Path(__file__).with_name("client_monitor.py")))
@@ -93,6 +147,25 @@ class TopologyAndUnixTests(unittest.TestCase):
         self.assertEqual(passed_env["PGHOST"], "/var/run/postgresql")
         self.assertEqual(passed_env["PGPORT"], "55432")
         self.assertNotIn("PGHOSTADDR", passed_env)
+
+    def test_select_monitor_cpu_excludes_smt_siblings_and_fails_when_exhausted(self):
+        # 仅排除逻辑核 0 时，其超线程兄弟核 16 也必须一并排除，避免监控进程与发压核争抢同一物理核。
+        self.assertEqual(
+            topology.select_monitor_cpu("0", allowed={0, 1, 16, 17}, siblings_fn=smt_32_siblings),
+            1,
+        )
+        self.assertEqual(
+            topology.select_monitor_cpu("0", "2-15", allowed=set(range(32)), siblings_fn=smt_32_siblings),
+            1,
+        )
+        # 所有物理核均被发压核或数据库核（含各自 SMT 兄弟核）占用时必须拒绝。
+        with self.assertRaisesRegex(ValueError, "缺少独立物理核心供监控进程使用"):
+            topology.select_monitor_cpu("0", "1", allowed={0, 1, 16, 17}, siblings_fn=smt_32_siblings)
+        # 容器等缺少 sysfs thread_siblings_list 的环境退回按显式列表排除。
+        with patch.object(topology.Path, "is_file", return_value=False):
+            self.assertEqual(topology.select_monitor_cpu("0", allowed={0, 2}), 2)
+            with self.assertRaisesRegex(ValueError, "缺少独立物理核心供监控进程使用"):
+                topology.select_monitor_cpu("0,2", allowed={0, 2})
 
 
 if __name__ == "__main__":

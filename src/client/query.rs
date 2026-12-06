@@ -6,26 +6,34 @@
 //! - 任何值解码失败（如 `UnexpectedNull` 或 `WrongType`）都严格按 `OnError` 处置，不毒化健康连接。
 //! - `RowStream::finish` 仅统计实际交付给调用方的行数，不把丢弃的未读行计入 `rows_returned`。
 
-use std::{alloc::Allocator, borrow::Borrow, fmt, hash, mem::DropGuard, ops::Deref};
+use std::{
+    alloc::Allocator,
+    borrow::Borrow,
+    fmt, hash,
+    mem::DropGuard,
+    ops::{Deref, DerefMut},
+};
 
 use crate::{
     Error, OnError,
     client::{
         boundary::{
-            DrainCompletion, ProtocolCore, drain_to_ready_with_completion, flush_trailing_sends,
+            DrainCompletion, PipelinePhase, ProtocolCore, drain_to_ready_with_completion,
+            flush_trailing_sends, yield_on_transport,
         },
         statement::{PreparedStatement, StatementRegistry},
     },
-    config::QueryLimits,
+    config::{QueryLimits, charge_control},
     error::DatabaseError,
     result::{OwnedBatch, RowLayout, RowView},
-    scheduler::{ExecutionQuantum, ExecutionScheduling, byte_work_units},
+    scheduler::{ExecutionQuantum, ExecutionScheduling, spend_buffered_frame},
     transport::{DrainAction, WireTransport},
     types::{Decode, Parameter, RawValue},
     wire::{
-        BackendMessage, CommandTag, ProtocolError, encode_prepared_bind_execute, parse_backend,
-        parse_command_complete, parse_data_row, parse_ready_for_query, parse_row_description,
-        parse_scalar_data_row, parse_single_column_data_row,
+        BackendMessage, CommandTag, ProtocolError, match_fused_exec_ready,
+        match_fused_one_row_ready, match_fused_select1_ready, match_fused_simple_cmd_ready,
+        parse_backend, parse_command_complete, parse_data_row, parse_ready_for_query,
+        parse_row_description, parse_scalar_data_row, parse_single_column_data_row,
     },
 };
 
@@ -43,7 +51,7 @@ enum CommandTagRepr {
 
 /// 零稳态堆分配的命令完成标签文本（常见 OLTP 标签零拷贝静态引用，其余不超过 30 字节内联存储于栈上，超长回退堆存储）。
 ///
-/// 覆盖 PostgreSQL 全部标准命令标签（如 `SELECT 1`、`INSERT 0 1`、`UPDATE 1`、`COMMIT AND CHAIN`）。
+/// 覆盖 PostgreSQL 全部标准命令标签（如 `SELECT 1`、`INSERT 0 1`、`UPDATE 1`、`REFRESH MATERIALIZED VIEW`）。
 #[derive(Clone)]
 pub struct CommandTagText(CommandTagRepr);
 
@@ -238,15 +246,46 @@ pub struct QueryCompletion {
     pub rows_returned: usize,
 }
 
-/// 内部查询执行选项包（既支持零拷贝借用连接级 `&QueryLimits`，也支持按值覆盖 `QueryOptions`）。
+/// 内部查询执行选项包（既支持零拷贝借用连接级预校验 `&QueryLimits`，也支持按值覆盖并校验 `QueryOptions`）。
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct QueryExecOptions<L> {
+pub(crate) struct QueryExecOptions<L, const PREVALIDATED: bool = false> {
     pub(crate) limits: L,
     pub(crate) scheduling: ExecutionScheduling,
     pub(crate) on_error: OnError,
 }
 
-impl From<QueryOptions> for QueryExecOptions<QueryLimits> {
+impl<L> QueryExecOptions<L, true> {
+    #[inline(always)]
+    pub(crate) const fn prevalidated(
+        limits: L,
+        scheduling: ExecutionScheduling,
+        on_error: OnError,
+    ) -> Self {
+        Self {
+            limits,
+            scheduling,
+            on_error,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<L> QueryExecOptions<L, false> {
+    #[inline(always)]
+    pub(crate) const fn checked(
+        limits: L,
+        scheduling: ExecutionScheduling,
+        on_error: OnError,
+    ) -> Self {
+        Self {
+            limits,
+            scheduling,
+            on_error,
+        }
+    }
+}
+
+impl From<QueryOptions> for QueryExecOptions<QueryLimits, false> {
     #[inline]
     fn from(options: QueryOptions) -> Self {
         Self {
@@ -263,15 +302,32 @@ fn check_command_invalidation(tag: &CommandTag<'_>, registry: &mut StatementRegi
     }
 }
 
+#[cold]
+#[inline(never)]
+fn record_dynamic_command_tag(
+    tag: &CommandTag<'_>,
+    raw: &str,
+    registry: &mut StatementRegistry,
+    static_tag: &mut Option<&'static str>,
+    fallback_tag: &mut Option<CommandTagText>,
+) {
+    check_command_invalidation(tag, registry);
+    *static_tag = None;
+    *fallback_tag = Some(CommandTagText::from_static_or_str(None, raw));
+}
+
 /// 在调用方已校验 runtime 归属后发送单条预备语句执行请求（`Bind` + `Execute(0)` + `Sync`），不克隆 `RowLayout`。
 #[inline]
-fn submit_prepared_query_checked<T: WireTransport>(
+fn submit_prepared_query_checked<
+    const PREVALIDATED: bool,
+    const REQUIRE_SINGLE_COL: bool,
+    T: WireTransport,
+>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     stmt: &PreparedStatement,
     params: &[Parameter<'_>],
-    require_single_column: bool,
     limits: &QueryLimits,
 ) -> Result<(), Error> {
     let tr = transport.as_transport_mut();
@@ -281,52 +337,111 @@ fn submit_prepared_query_checked<T: WireTransport>(
     if core.has_pending_exchange() {
         return Err(Error::Busy);
     }
-    limits.validate()?;
+    if !PREVALIDATED {
+        limits.validate()?;
+    }
     core.sync_statements(registry);
     registry.check_owner(stmt)?;
     stmt.check_column_limit(limits.max_columns)?;
-    if require_single_column && stmt.layout.len() != 1 {
+    if REQUIRE_SINGLE_COL && stmt.col_count() != 1 {
         return Err(Error::InvalidInput(
             "scalar query requires a 1-column result set",
         ));
     }
-    stmt.validate_parameters(params)?;
 
-    let max_req = tr.max_request_len();
+    let raw_max = tr.max_request_len();
     tr.discard_staged();
-    encode_prepared_bind_execute(
-        tr.stage_mut(),
-        &stmt.name,
-        params,
-        &stmt.result_formats,
-        true,
-        max_req,
-    )?;
-    let _ = tr.commit_staged()?;
+    let send_res = {
+        let (stage, read_offset) = tr.stage_with_read_offset();
+        let max_req = read_offset.saturating_add(raw_max);
+        stmt.validate_and_encode(stage, params, true, max_req)
+    }
+    .and_then(|()| tr.commit_staged().map(|_| ()));
+    if let Err(err) = send_res {
+        tr.discard_staged();
+        return Err(err);
+    }
+    tr.clear_optimistic_recv();
     core.published_single_query(stmt.has_rows());
     Ok(())
 }
 
 /// 同步入口发送单条预备语句执行请求（用于非 `async` 的 `RowStream::start_prepared`）。
-fn submit_prepared_query<T: WireTransport>(
+fn submit_prepared_query<const PREVALIDATED: bool, T: WireTransport>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     stmt: &PreparedStatement,
     params: &[Parameter<'_>],
-    require_single_column: bool,
     limits: &QueryLimits,
 ) -> Result<(), Error> {
     transport.as_transport().check_owner()?;
-    submit_prepared_query_checked(
-        transport,
-        core,
-        registry,
-        stmt,
-        params,
-        require_single_column,
-        limits,
+    submit_prepared_query_checked::<PREVALIDATED, false, _>(
+        transport, core, registry, stmt, params, limits,
     )
+}
+
+/// 查询在途期间 Future 被中途丢弃时的零分配栈守卫：
+/// 按本次调用的 `OnError` 与 `QueryLimits` 登记连接恢复策略，确保单次放宽限额可被后续 `recover_to_ready` 继承。
+pub(super) struct QueryCancelGuard<'a> {
+    core: &'a mut ProtocolCore,
+    limits: QueryLimits,
+    on_error: OnError,
+    armed: bool,
+}
+
+impl<'a> QueryCancelGuard<'a> {
+    #[inline(always)]
+    pub(super) const fn new(
+        core: &'a mut ProtocolCore,
+        limits: QueryLimits,
+        on_error: OnError,
+    ) -> Self {
+        Self {
+            core,
+            limits,
+            on_error,
+            armed: true,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Deref for QueryCancelGuard<'_> {
+    type Target = ProtocolCore;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.core
+    }
+}
+
+impl DerefMut for QueryCancelGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.core
+    }
+}
+
+impl Drop for QueryCancelGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.armed
+            && self.core.remaining_boundaries > 0
+            && !self.core.broken
+            && !self.core.discard_only
+        {
+            if self.on_error == OnError::Discard {
+                self.core.mark_discard_only();
+            } else {
+                self.core.record_recovery_limits(self.limits);
+            }
+        }
+    }
 }
 
 /// 按 `OnError` 策略处理查询体内的本地错误（如解码错误、限额错误或回调错误），保持连接复用语义严格一致。
@@ -344,23 +459,40 @@ async fn finish_local_error<T: WireTransport>(
         return primary;
     }
     match on_error {
-        OnError::DrainToReady => {
-            match drain_to_ready_with_completion(transport, core, limits, quantum, completion).await
-            {
-                Ok(()) => primary,
-                Err(cleanup) => {
-                    core.mark_discard_only();
-                    Error::Cleanup {
-                        primary: Box::new(primary),
-                        cleanup: Box::new(cleanup),
-                    }
-                }
-            }
+        OnError::RecoverExplicitly => {
+            core.record_recovery_limits(limits);
+            primary
         }
-        OnError::RecoverExplicitly => primary,
         OnError::Discard => {
             core.mark_discard_only();
             primary
+        }
+        OnError::DrainToReady => {
+            Box::pin(drain_local_error_to_ready(
+                transport, core, primary, limits, quantum, completion,
+            ))
+            .await
+        }
+    }
+}
+
+#[cold]
+async fn drain_local_error_to_ready<T: WireTransport>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    primary: Error,
+    limits: QueryLimits,
+    quantum: &mut ExecutionQuantum,
+    completion: Option<&mut DrainCompletion>,
+) -> Error {
+    match drain_to_ready_with_completion(transport, core, limits, quantum, completion).await {
+        Ok(()) => primary,
+        Err(cleanup) => {
+            core.mark_discard_only();
+            Error::Cleanup {
+                primary: Box::new(primary),
+                cleanup: Box::new(cleanup),
+            }
         }
     }
 }
@@ -397,15 +529,6 @@ enum QueryDrainStop {
     Broken(Error),
     Immediate(Error),
     LocalErr(Error),
-}
-
-#[inline(always)]
-fn charge_control(limit: usize, controls: &mut usize) -> Option<Error> {
-    if *controls >= limit {
-        return Some(Error::Limit(crate::config::CONTROL_LIMIT));
-    }
-    *controls += 1;
-    None
 }
 
 /// 统一冷路径后端帧处理（异步消息、空查询、数据库错误与非法帧），非泛型外置以缩减查询状态机指令缓存占用。
@@ -459,14 +582,14 @@ fn handle_cold_query_frame(
     }
 }
 
-/// 执行无行命令（如 `INSERT`/`UPDATE`/`DELETE`/`DDL`），返回受影响行数。
-pub(crate) async fn execute_prepared<T, L>(
+/// 执行预备语句并返回命令完成摘要（若语句产出数据行则校验限额后直接丢弃载荷）。
+pub(crate) async fn execute_prepared<T, L, const PREVALIDATED: bool>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     stmt: &PreparedStatement,
     params: &[Parameter<'_>],
-    exec: QueryExecOptions<L>,
+    exec: QueryExecOptions<L, PREVALIDATED>,
 ) -> Result<QueryCompletion, Error>
 where
     T: WireTransport,
@@ -479,43 +602,97 @@ where
     } = exec;
     let limits = limits.borrow();
     transport.as_transport().check_owner()?;
-    submit_prepared_query_checked(transport, core, registry, stmt, params, false, limits)?;
+    submit_prepared_query_checked::<PREVALIDATED, false, _>(
+        transport, core, registry, stmt, params, limits,
+    )?;
+    let mut core = QueryCancelGuard::new(core, *limits, on_error);
+    let has_rows = stmt.has_rows;
+    let expected_cols = stmt.col_count();
     let mut controls = 0;
     let mut quantum = ExecutionQuantum::new(scheduling);
-    let mut completion = QueryCompletion {
-        tag: None,
-        rows_affected: None,
-        rows_returned: 0,
-    };
+    let mut static_tag: Option<&'static str> = None;
+    let mut fallback_tag: Option<CommandTagText> = None;
+    let mut rows_affected: Option<u64> = None;
+    let mut rows_returned = 0_usize;
     let mut row_bytes = 0_usize;
     let mut db_error: Option<DatabaseError> = None;
 
     while core.remaining_boundaries > 0 {
         if quantum.is_exhausted() {
-            quantum
-                .yield_on_worker(transport.as_transport().owner())
-                .await?;
+            yield_on_transport(&mut quantum, transport, &mut core).await?;
         }
         let suspended = transport
             .as_transport_mut()
             .next_frame_after_owner_check()
-            .await?;
+            .await
+            .inspect_err(|_| core.mark_broken())?;
         quantum.refill_if(suspended);
 
-        // 在单次借用中连续排空缓冲内全部就绪帧，免去逐帧查帧与游标反复读写。
+        let init_coop_bytes = quantum.remaining_bytes();
+        if !has_rows
+            && core.single_exec_phase() == Some(PipelinePhase::Bind)
+            && core.remaining_boundaries == 1
+            && limits.max_control_messages >= 2
+        {
+            let mut fused_done = false;
+            let fast_res =
+                transport
+                    .as_transport_mut()
+                    .drain_unread_prefix(|unread, max_frame_len| {
+                        let Some((c_payload, status, consumed)) =
+                            match_fused_exec_ready(unread, max_frame_len.saturating_sub(5))
+                        else {
+                            return (0, false);
+                        };
+                        if consumed > init_coop_bytes {
+                            return (0, false);
+                        }
+                        let Ok(cc) = parse_command_complete(c_payload) else {
+                            return (0, false);
+                        };
+                        if let Some(s) = cc.static_tag {
+                            static_tag = Some(s);
+                        } else {
+                            record_dynamic_command_tag(
+                                &cc.tag,
+                                cc.raw,
+                                registry,
+                                &mut static_tag,
+                                &mut fallback_tag,
+                            );
+                        }
+                        rows_affected = cc.tag.rows_affected();
+                        core.set_single_exec_phase(PipelinePhase::Inactive, false);
+                        core.remaining_boundaries = 0;
+                        core.observe_ready(status);
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::frames(3);
+                        fused_done = true;
+                        (consumed, true)
+                    });
+            if let Err(err) = fast_res {
+                core.mark_broken();
+                return Err(err);
+            }
+            if fused_done {
+                break;
+            }
+        }
+
+        // 在单次借用中连续排空缓冲内全部就绪帧，将相位与边界数驻留寄存器，并延迟至返回时一次性构造 QueryCompletion。
         let mut stop = QueryDrainStop::None;
+        let mut phase_opt = core.single_exec_phase();
+        let mut remaining_boundaries = core.remaining_boundaries;
+        let mut coop_bytes = quantum.remaining_bytes();
         let drain_res = {
             let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
             let res = transport.as_transport_mut().drain_buffered_frames(|frame| {
                 let tag = frame.tag;
-                if !core_guard.advance_query_response(tag) {
-                    stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
-                    return DrainAction::KeepAndStop;
-                }
-                let frame_len = frame.payload.len().saturating_add(5);
-                quantum.spend_bytes(frame_len);
-                match tag {
-                    b'2' => {
+                let quantum_exhausted = spend_buffered_frame(&mut coop_bytes, frame.payload.len());
+
+                match (tag, phase_opt) {
+                    (b'2', Some(PipelinePhase::Bind)) => {
+                        phase_opt = Some(PipelinePhase::Execute);
                         if !frame.payload.is_empty() {
                             stop = QueryDrainStop::Broken(Error::protocol(
                                 ProtocolError::TrailingBytes("BindComplete"),
@@ -529,39 +706,55 @@ where
                             return DrainAction::ConsumeAndStop;
                         }
                     }
-                    b'C' => match parse_command_complete(frame.payload) {
-                        Ok(cc) => {
-                            if cc.static_tag.is_none() {
-                                check_command_invalidation(&cc.tag, registry);
+                    (b'C', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) => {
+                        if matches!(phase_opt, Some(PipelinePhase::Execute)) {
+                            phase_opt = Some(PipelinePhase::Ready);
+                        }
+                        match parse_command_complete(frame.payload) {
+                            Ok(cc) => {
+                                if let Some(s) = cc.static_tag {
+                                    static_tag = Some(s);
+                                    if fallback_tag.is_some() {
+                                        fallback_tag = None;
+                                    }
+                                } else {
+                                    record_dynamic_command_tag(
+                                        &cc.tag,
+                                        cc.raw,
+                                        registry,
+                                        &mut static_tag,
+                                        &mut fallback_tag,
+                                    );
+                                }
+                                rows_affected = cc.tag.rows_affected();
+                                if let Some(err) =
+                                    charge_control(limits.max_control_messages, &mut controls)
+                                {
+                                    stop = QueryDrainStop::LocalErr(err);
+                                    return DrainAction::ConsumeAndStop;
+                                }
                             }
-                            completion.rows_affected = cc.tag.rows_affected();
-                            completion.tag =
-                                Some(CommandTagText::from_static_or_str(cc.static_tag, cc.raw));
-                            if let Some(err) =
-                                charge_control(limits.max_control_messages, &mut controls)
-                            {
-                                stop = QueryDrainStop::LocalErr(err);
+                            Err(err) => {
+                                stop = QueryDrainStop::Broken(Error::protocol(err));
                                 return DrainAction::ConsumeAndStop;
                             }
                         }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
+                    }
+                    (b'Z', Some(PipelinePhase::Ready | PipelinePhase::Inactive)) => {
+                        match parse_ready_for_query(frame.payload) {
+                            Ok(status) => {
+                                phase_opt = Some(PipelinePhase::Inactive);
+                                remaining_boundaries = remaining_boundaries.saturating_sub(1);
+                                core_guard.observe_ready(status);
+                                return DrainAction::ConsumeAndStop;
+                            }
+                            Err(err) => {
+                                stop = QueryDrainStop::Broken(Error::protocol(err));
+                                return DrainAction::ConsumeAndStop;
+                            }
                         }
-                    },
-                    b'Z' => match parse_ready_for_query(frame.payload) {
-                        Ok(status) => {
-                            core_guard.observe_ready(status);
-                            core_guard.remaining_boundaries =
-                                core_guard.remaining_boundaries.saturating_sub(1);
-                            return DrainAction::ConsumeAndStop;
-                        }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
-                        }
-                    },
-                    b'D' => {
+                    }
+                    (b'D', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) if has_rows => {
                         let row = match parse_data_row(frame.payload) {
                             Ok(row) => row,
                             Err(err) => {
@@ -569,7 +762,7 @@ where
                                 return DrainAction::ConsumeAndStop;
                             }
                         };
-                        if !stmt.has_rows || row.len() != stmt.layout.len() {
+                        if row.len() != expected_cols {
                             stop = QueryDrainStop::Broken(Error::protocol(
                                 ProtocolError::InvalidField(
                                     "DataRow column count mismatches statement description",
@@ -577,9 +770,9 @@ where
                             ));
                             return DrainAction::ConsumeAndStop;
                         }
-                        completion.rows_returned = completion.rows_returned.saturating_add(1);
+                        rows_returned = rows_returned.saturating_add(1);
                         row_bytes = row_bytes.saturating_add(frame.payload.len());
-                        if completion.rows_returned > limits.max_rows {
+                        if rows_returned > limits.max_rows {
                             stop =
                                 QueryDrainStop::LocalErr(Error::Limit("query exceeded max_rows"));
                             return DrainAction::ConsumeAndStop;
@@ -592,6 +785,16 @@ where
                         }
                     }
                     _ => {
+                        if let Some(phase) = phase_opt {
+                            core_guard.set_single_exec_phase(phase, has_rows);
+                        }
+                        core_guard.remaining_boundaries = remaining_boundaries;
+                        if !core_guard.advance_query_response(tag) {
+                            stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
+                            return DrainAction::KeepAndStop;
+                        }
+                        phase_opt = core_guard.single_exec_phase();
+                        remaining_boundaries = core_guard.remaining_boundaries;
                         let cold_stop = handle_cold_query_frame(
                             &mut core_guard,
                             frame,
@@ -606,15 +809,20 @@ where
                         }
                     }
                 }
-                if quantum.is_exhausted() {
+                if quantum_exhausted {
                     DrainAction::ConsumeAndStop
                 } else {
                     DrainAction::Continue
                 }
             });
+            if let Some(phase) = phase_opt {
+                core_guard.set_single_exec_phase(phase, has_rows);
+            }
+            core_guard.remaining_boundaries = remaining_boundaries;
             let _ = DropGuard::dismiss(core_guard);
             res
         };
+        quantum.set_remaining_bytes(coop_bytes);
         if let Err(err) = drain_res {
             core.mark_broken();
             return Err(err);
@@ -628,32 +836,43 @@ where
             }
             QueryDrainStop::Immediate(err) => return Err(err),
             QueryDrainStop::LocalErr(err) => {
-                return Err(Box::pin(finish_local_error(
+                let err = finish_local_error(
                     transport,
-                    core,
+                    &mut core,
                     err,
                     on_error,
                     *limits,
                     &mut quantum,
                     None,
-                ))
-                .await);
+                )
+                .await;
+                core.disarm();
+                return Err(err);
             }
         }
     }
 
-    flush_trailing_sends(transport, core, db_error).await?;
-    Ok(completion)
+    core.disarm();
+    flush_trailing_sends(transport, &mut core, db_error).await?;
+    let tag = match static_tag {
+        Some(s) => Some(CommandTagText::from_static(s)),
+        None => fallback_tag,
+    };
+    Ok(QueryCompletion {
+        tag,
+        rows_affected,
+        rows_returned,
+    })
 }
 
-/// 标量单行快路径：发包前预检 1 列，直调 `parse_scalar_data_row` 与 `Decode::decode`，零额外分配、零外层 Future 包装与零 `Arc` 克隆。
-pub(crate) async fn query_scalar<T, V, M, L>(
+/// 标量单行快路径：发包前内联预检 1 列，直调 `parse_scalar_data_row` 与 `Decode::decode`，零额外分配、零外层 Future 包装与零 `Arc` 指针追踪。
+pub(crate) async fn query_scalar<T, V, M, L, const PREVALIDATED: bool>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     stmt: &PreparedStatement,
     params: &[Parameter<'_>],
-    exec: QueryExecOptions<L>,
+    exec: QueryExecOptions<L, PREVALIDATED>,
 ) -> Result<M::Output, Error>
 where
     T: WireTransport,
@@ -668,14 +887,11 @@ where
     } = exec;
     let limits = limits.borrow();
     transport.as_transport().check_owner()?;
-    submit_prepared_query_checked(transport, core, registry, stmt, params, true, limits)?;
-    let &col = stmt
-        .layout
-        .wire_specs()
-        .first()
-        .ok_or_else(|| Error::InvalidInput("missing column 0"))?;
-    let col_oid = col.oid;
-    let col_fmt = col.format;
+    submit_prepared_query_checked::<PREVALIDATED, true, _>(
+        transport, core, registry, stmt, params, limits,
+    )?;
+    let mut core = QueryCancelGuard::new(core, *limits, on_error);
+    let (col_oid, col_fmt) = (stmt.first_col_oid, stmt.first_col_format);
 
     let mut controls = 0;
     let mut quantum = ExecutionQuantum::new(scheduling);
@@ -684,30 +900,160 @@ where
 
     while core.remaining_boundaries > 0 {
         if quantum.is_exhausted() {
-            quantum
-                .yield_on_worker(transport.as_transport().owner())
-                .await?;
+            yield_on_transport(&mut quantum, transport, &mut core).await?;
         }
         let suspended = transport
             .as_transport_mut()
             .next_frame_after_owner_check()
-            .await?;
+            .await
+            .inspect_err(|_| core.mark_broken())?;
         quantum.refill_if(suspended);
 
+        let init_coop_bytes = quantum.remaining_bytes();
+        if core.per_stmt_phase() == Some(PipelinePhase::Bind)
+            && core.remaining_boundaries == 1
+            && limits.max_control_messages >= 2
+            && decoded.is_none()
+        {
+            let mut fused_done = false;
+            let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
+            let fast_res =
+                transport
+                    .as_transport_mut()
+                    .drain_unread_prefix(|unread, max_frame_len| {
+                        let max_frame_payload = max_frame_len.saturating_sub(5);
+                        let max_row_payload = max_frame_payload.min(limits.max_row_bytes);
+                        if limits.max_rows >= 1 {
+                            if let Some((d_payload, status, consumed)) =
+                                match_fused_select1_ready(unread, max_row_payload)
+                            {
+                                if consumed > init_coop_bytes {
+                                    return (0, false);
+                                }
+                                let Ok(raw_bytes) = parse_scalar_data_row(d_payload) else {
+                                    return (0, false);
+                                };
+                                let Ok(val) = V::decode(RawValue {
+                                    oid: col_oid,
+                                    format: col_fmt,
+                                    bytes: raw_bytes,
+                                }) else {
+                                    return (0, false);
+                                };
+                                decoded = Some(val);
+                                core_guard.set_per_stmt_phase(PipelinePhase::Inactive);
+                                core_guard.remaining_boundaries = 0;
+                                core_guard.observe_ready(status);
+                                #[cfg(feature = "diagnostics")]
+                                crate::diagnostics::frames(4);
+                                fused_done = true;
+                                return (consumed, true);
+                            }
+                            if let Some((d_payload, c_payload, status, consumed)) =
+                                match_fused_one_row_ready(
+                                    unread,
+                                    max_row_payload,
+                                    max_frame_payload,
+                                )
+                            {
+                                if consumed > init_coop_bytes {
+                                    return (0, false);
+                                }
+                                let Ok(raw_bytes) = parse_scalar_data_row(d_payload) else {
+                                    return (0, false);
+                                };
+                                let mut invalidates = false;
+                                if !matches!(
+                                    c_payload,
+                                    b"UPDATE 1\0" | b"INSERT 0 1\0" | b"DELETE 1\0"
+                                ) {
+                                    let Ok(cc) = parse_command_complete(c_payload) else {
+                                        return (0, false);
+                                    };
+                                    invalidates =
+                                        cc.static_tag.is_none() && cc.tag.invalidates_statements();
+                                }
+                                let Ok(val) = V::decode(RawValue {
+                                    oid: col_oid,
+                                    format: col_fmt,
+                                    bytes: raw_bytes,
+                                }) else {
+                                    return (0, false);
+                                };
+                                if invalidates {
+                                    registry.clear_all();
+                                }
+                                decoded = Some(val);
+                                core_guard.set_per_stmt_phase(PipelinePhase::Inactive);
+                                core_guard.remaining_boundaries = 0;
+                                core_guard.observe_ready(status);
+                                #[cfg(feature = "diagnostics")]
+                                crate::diagnostics::frames(4);
+                                fused_done = true;
+                                return (consumed, true);
+                            }
+                        }
+                        let Some((c_payload, status, consumed)) =
+                            match_fused_exec_ready(unread, max_frame_payload)
+                        else {
+                            return (0, false);
+                        };
+                        if consumed > init_coop_bytes {
+                            return (0, false);
+                        }
+                        if c_payload != b"SELECT 0\0" {
+                            let Ok(cc) = parse_command_complete(c_payload) else {
+                                return (0, false);
+                            };
+                            if cc.static_tag.is_none() {
+                                check_command_invalidation(&cc.tag, registry);
+                            }
+                        }
+                        core_guard.set_per_stmt_phase(PipelinePhase::Inactive);
+                        core_guard.remaining_boundaries = 0;
+                        core_guard.observe_ready(status);
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::frames(3);
+                        fused_done = true;
+                        (consumed, true)
+                    });
+            let _ = DropGuard::dismiss(core_guard);
+            if let Err(err) = fast_res {
+                core.mark_broken();
+                return Err(err);
+            }
+            if fused_done {
+                break;
+            }
+        }
+
         let mut stop = QueryDrainStop::None;
+        let mut phase_opt = core.per_stmt_phase();
+        let mut remaining_boundaries = core.remaining_boundaries;
+        let mut coop_bytes = quantum.remaining_bytes();
         let drain_res = {
             let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
             let res = transport.as_transport_mut().drain_buffered_frames(|frame| {
                 let tag = frame.tag;
-                if !core_guard.advance_query_response(tag) {
-                    stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
-                    return DrainAction::KeepAndStop;
-                }
-                let frame_len = frame.payload.len().saturating_add(5);
-                quantum.spend_bytes(frame_len);
+                let quantum_exhausted = spend_buffered_frame(&mut coop_bytes, frame.payload.len());
 
-                match tag {
-                    b'D' => {
+                match (tag, phase_opt) {
+                    (b'2', Some(PipelinePhase::Bind)) => {
+                        phase_opt = Some(PipelinePhase::Execute);
+                        if !frame.payload.is_empty() {
+                            stop = QueryDrainStop::Broken(Error::protocol(
+                                ProtocolError::TrailingBytes("BindComplete"),
+                            ));
+                            return DrainAction::ConsumeAndStop;
+                        }
+                        if let Some(err) =
+                            charge_control(limits.max_control_messages, &mut controls)
+                        {
+                            stop = QueryDrainStop::LocalErr(err);
+                            return DrainAction::ConsumeAndStop;
+                        }
+                    }
+                    (b'D', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) => {
                         let raw_bytes = match parse_scalar_data_row(frame.payload) {
                             Ok(v) => v,
                             Err(err) => {
@@ -745,12 +1091,22 @@ where
                             }
                         }
                     }
-                    b'2' => {
-                        if !frame.payload.is_empty() {
-                            stop = QueryDrainStop::Broken(Error::protocol(
-                                ProtocolError::TrailingBytes("BindComplete"),
-                            ));
-                            return DrainAction::ConsumeAndStop;
+                    (b'C', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) => {
+                        if matches!(phase_opt, Some(PipelinePhase::Execute)) {
+                            phase_opt = Some(PipelinePhase::Ready);
+                        }
+                        if !matches!(frame.payload, b"SELECT 1\0" | b"SELECT 0\0") {
+                            match parse_command_complete(frame.payload) {
+                                Ok(cc) => {
+                                    if cc.static_tag.is_none() {
+                                        check_command_invalidation(&cc.tag, registry);
+                                    }
+                                }
+                                Err(err) => {
+                                    stop = QueryDrainStop::Broken(Error::protocol(err));
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                            }
                         }
                         if let Some(err) =
                             charge_control(limits.max_control_messages, &mut controls)
@@ -759,36 +1115,31 @@ where
                             return DrainAction::ConsumeAndStop;
                         }
                     }
-                    b'C' => match parse_command_complete(frame.payload) {
-                        Ok(cc) => {
-                            if cc.static_tag.is_none() {
-                                check_command_invalidation(&cc.tag, registry);
+                    (b'Z', Some(PipelinePhase::Ready | PipelinePhase::Inactive)) => {
+                        match parse_ready_for_query(frame.payload) {
+                            Ok(status) => {
+                                phase_opt = Some(PipelinePhase::Inactive);
+                                remaining_boundaries = remaining_boundaries.saturating_sub(1);
+                                core_guard.observe_ready(status);
+                                return DrainAction::ConsumeAndStop;
                             }
-                            if let Some(err) =
-                                charge_control(limits.max_control_messages, &mut controls)
-                            {
-                                stop = QueryDrainStop::LocalErr(err);
+                            Err(err) => {
+                                stop = QueryDrainStop::Broken(Error::protocol(err));
                                 return DrainAction::ConsumeAndStop;
                             }
                         }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
-                        }
-                    },
-                    b'Z' => match parse_ready_for_query(frame.payload) {
-                        Ok(status) => {
-                            core_guard.observe_ready(status);
-                            core_guard.remaining_boundaries =
-                                core_guard.remaining_boundaries.saturating_sub(1);
-                            return DrainAction::ConsumeAndStop;
-                        }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
-                        }
-                    },
+                    }
                     _ => {
+                        if let Some(phase) = phase_opt {
+                            core_guard.set_per_stmt_phase(phase);
+                        }
+                        core_guard.remaining_boundaries = remaining_boundaries;
+                        if !core_guard.advance_query_response(tag) {
+                            stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
+                            return DrainAction::KeepAndStop;
+                        }
+                        phase_opt = core_guard.per_stmt_phase();
+                        remaining_boundaries = core_guard.remaining_boundaries;
                         let cold_stop = handle_cold_query_frame(
                             &mut core_guard,
                             frame,
@@ -803,15 +1154,20 @@ where
                         }
                     }
                 }
-                if quantum.is_exhausted() {
+                if quantum_exhausted {
                     DrainAction::ConsumeAndStop
                 } else {
                     DrainAction::Continue
                 }
             });
+            if let Some(phase) = phase_opt {
+                core_guard.set_per_stmt_phase(phase);
+            }
+            core_guard.remaining_boundaries = remaining_boundaries;
             let _ = DropGuard::dismiss(core_guard);
             res
         };
+        quantum.set_remaining_bytes(coop_bytes);
         if let Err(err) = drain_res {
             core.mark_broken();
             return Err(err);
@@ -825,32 +1181,35 @@ where
             }
             QueryDrainStop::Immediate(err) => return Err(err),
             QueryDrainStop::LocalErr(err) => {
-                return Err(Box::pin(finish_local_error(
+                let err = finish_local_error(
                     transport,
-                    core,
+                    &mut core,
                     err,
                     on_error,
                     *limits,
                     &mut quantum,
                     None,
-                ))
-                .await);
+                )
+                .await;
+                core.disarm();
+                return Err(err);
             }
         }
     }
 
-    flush_trailing_sends(transport, core, db_error).await?;
+    core.disarm();
+    flush_trailing_sends(transport, &mut core, db_error).await?;
     M::finalize(decoded)
 }
 
 /// 单驱动紧凑循环零拷贝遍历每一行，解码或回调错按 `OnError` 排空不破坏连接，回调 panic 由 `DropGuard` 保护。
-pub(crate) async fn query_for_each_prepared<T, F, L>(
+pub(crate) async fn query_for_each_prepared<T, F, L, const PREVALIDATED: bool>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     stmt: &PreparedStatement,
     params: &[Parameter<'_>],
-    exec: QueryExecOptions<L>,
+    exec: QueryExecOptions<L, PREVALIDATED>,
     mut visitor: F,
 ) -> Result<QueryCompletion, Error>
 where
@@ -865,52 +1224,318 @@ where
     } = exec;
     let limits = limits.borrow();
     transport.as_transport().check_owner()?;
-    submit_prepared_query_checked(transport, core, registry, stmt, params, false, limits)?;
+    submit_prepared_query_checked::<PREVALIDATED, false, _>(
+        transport, core, registry, stmt, params, limits,
+    )?;
+    let mut core = QueryCancelGuard::new(core, *limits, on_error);
     let layout = &stmt.layout;
-    let is_single_col = layout.len() == 1;
+    let has_rows = stmt.has_rows;
+    let expected_cols = stmt.col_count();
+    let is_single_col = expected_cols == 1;
     let mut controls = 0;
     let mut quantum = ExecutionQuantum::new(scheduling);
-    let mut completion = QueryCompletion {
-        tag: None,
-        rows_affected: None,
-        rows_returned: 0,
-    };
+    let mut static_tag: Option<&'static str> = None;
+    let mut fallback_tag: Option<CommandTagText> = None;
+    let mut rows_affected: Option<u64> = None;
+    let mut rows_returned = 0_usize;
     let mut row_bytes = 0_usize;
     let mut db_error: Option<DatabaseError> = None;
 
     while core.remaining_boundaries > 0 {
         if quantum.is_exhausted() {
-            quantum
-                .yield_on_worker(transport.as_transport().owner())
-                .await?;
+            yield_on_transport(&mut quantum, transport, &mut core).await?;
         }
         let suspended = transport
             .as_transport_mut()
             .next_frame_after_owner_check()
-            .await?;
+            .await
+            .inspect_err(|_| core.mark_broken())?;
         quantum.refill_if(suspended);
 
-        let mut stop = QueryDrainStop::None;
-        let mut coop_remaining = quantum.cooperative_remaining();
-        let drain_res = {
+        let init_coop_bytes = quantum.remaining_bytes();
+        if has_rows
+            && core.single_exec_phase() == Some(PipelinePhase::Bind)
+            && core.remaining_boundaries == 1
+            && limits.max_rows >= 1
+            && limits.max_control_messages >= 2
+            && rows_returned == 0
+        {
+            let mut fused_done = false;
+            let mut visitor_err: Option<(Error, usize)> = None;
             let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
-            let mut in_rows = core_guard.is_expecting_single_execute_rows();
-            let res = transport.as_transport_mut().drain_buffered_frames(|frame| {
-                let tag = frame.tag;
-                if !(tag == b'D' && in_rows) {
-                    if !core_guard.advance_query_response(tag) {
-                        stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
-                        return DrainAction::KeepAndStop;
-                    }
-                    in_rows = core_guard.is_expecting_single_execute_rows();
-                }
-                if let Some(rem) = &mut coop_remaining {
-                    *rem =
-                        rem.saturating_sub(byte_work_units(frame.payload.len().saturating_add(5)));
-                }
+            let fast_res =
+                transport
+                    .as_transport_mut()
+                    .drain_unread_prefix(|unread, max_frame_len| {
+                        let max_frame_payload = max_frame_len.saturating_sub(5);
+                        let max_row_payload = max_frame_payload.min(limits.max_row_bytes);
+                        let Some((d_payload, c_payload, status, consumed)) =
+                            match_fused_one_row_ready(unread, max_row_payload, max_frame_payload)
+                        else {
+                            return (0, false);
+                        };
+                        if consumed > init_coop_bytes {
+                            return (0, false);
+                        }
+                        let data_row = if is_single_col {
+                            let Ok(r) = parse_single_column_data_row(d_payload) else {
+                                return (0, false);
+                            };
+                            r
+                        } else {
+                            let Ok(r) = parse_data_row(d_payload) else {
+                                return (0, false);
+                            };
+                            if r.len() != expected_cols {
+                                return (0, false);
+                            }
+                            r
+                        };
+                        let (parsed_static, parsed_dynamic, parsed_affected, invalidates) =
+                            if c_payload == b"SELECT 1\0" {
+                                (Some("SELECT 1"), None, Some(1), false)
+                            } else if c_payload == b"UPDATE 1\0" {
+                                (Some("UPDATE 1"), None, Some(1), false)
+                            } else if c_payload == b"INSERT 0 1\0" {
+                                (Some("INSERT 0 1"), None, Some(1), false)
+                            } else if c_payload == b"DELETE 1\0" {
+                                (Some("DELETE 1"), None, Some(1), false)
+                            } else {
+                                let Ok(cc) = parse_command_complete(c_payload) else {
+                                    return (0, false);
+                                };
+                                let inv =
+                                    cc.static_tag.is_none() && cc.tag.invalidates_statements();
+                                let dyn_tag = if cc.static_tag.is_none() {
+                                    Some(CommandTagText::from_static_or_str(None, cc.raw))
+                                } else {
+                                    None
+                                };
+                                (cc.static_tag, dyn_tag, cc.tag.rows_affected(), inv)
+                            };
+                        if let Err(err) = visitor(RowView::new(layout, data_row)) {
+                            let prefix_len = 10 + d_payload.len();
+                            core_guard.set_single_exec_phase(PipelinePhase::Execute, true);
+                            controls = 1;
+                            rows_returned = 1;
+                            row_bytes = d_payload.len();
+                            #[cfg(feature = "diagnostics")]
+                            crate::diagnostics::frames(2);
+                            visitor_err = Some((err, prefix_len));
+                            return (prefix_len, true);
+                        }
+                        if invalidates {
+                            registry.clear_all();
+                        }
+                        static_tag = parsed_static;
+                        fallback_tag = parsed_dynamic;
+                        rows_affected = parsed_affected;
+                        rows_returned = 1;
+                        core_guard.set_single_exec_phase(PipelinePhase::Inactive, true);
+                        core_guard.remaining_boundaries = 0;
+                        core_guard.observe_ready(status);
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::frames(4);
+                        fused_done = true;
+                        (consumed, true)
+                    });
+            let _ = DropGuard::dismiss(core_guard);
+            if let Err(err) = fast_res {
+                core.mark_broken();
+                return Err(err);
+            }
+            if let Some((err, prefix_len)) = visitor_err {
+                quantum.spend_bytes(prefix_len);
+                let err = finish_local_error(
+                    transport,
+                    &mut core,
+                    err,
+                    on_error,
+                    *limits,
+                    &mut quantum,
+                    None,
+                )
+                .await;
+                core.disarm();
+                return Err(err);
+            }
+            if fused_done {
+                break;
+            }
+        }
 
-                match tag {
-                    b'D' => {
+        let mut stop = QueryDrainStop::None;
+        let mut phase_opt = core.single_exec_phase();
+        let mut remaining_boundaries = core.remaining_boundaries;
+        let mut coop_bytes = quantum.remaining_bytes();
+        let drain_res =
+            {
+                let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
+                let mut fast_stopped = false;
+                if has_rows
+                    && remaining_boundaries == 1
+                    && matches!(
+                        phase_opt,
+                        Some(PipelinePhase::Bind | PipelinePhase::Execute)
+                    )
+                {
+                    let fast_res = transport.as_transport_mut().drain_unread_prefix(
+                        |unread, max_frame_len| {
+                            let max_frame_payload = max_frame_len.saturating_sub(5);
+                            let mut cursor = unread;
+                            let mut consumed = 0_usize;
+                            #[cfg(feature = "diagnostics")]
+                            let mut frames_count = 0_usize;
+                            let mut stop_now = false;
+                            if phase_opt == Some(PipelinePhase::Bind) {
+                                let Some((&[b'2', 0, 0, 0, 4], rest)) =
+                                    cursor.split_first_chunk::<5>()
+                                else {
+                                    return (0, false);
+                                };
+                                if rest.first() != Some(&b'D')
+                                    || controls >= limits.max_control_messages
+                                {
+                                    return (0, false);
+                                }
+                                controls += 1;
+                                consumed += 5;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += 1;
+                                }
+                                cursor = rest;
+                                phase_opt = Some(PipelinePhase::Execute);
+                                if spend_buffered_frame(&mut coop_bytes, 0) {
+                                    stop_now = true;
+                                }
+                            }
+                            while !stop_now
+                                && let Some((&[b'D', l0, l1, l2, l3], after_hdr)) =
+                                    cursor.split_first_chunk::<5>()
+                            {
+                                let body = u32::from_be_bytes([l0, l1, l2, l3]);
+                                let Some(payload_u32) = body.checked_sub(4) else {
+                                    break;
+                                };
+                                let Ok(payload_len) = usize::try_from(payload_u32) else {
+                                    break;
+                                };
+                                if payload_len > max_frame_payload {
+                                    break;
+                                }
+                                let Some((d_payload, rest)) =
+                                    after_hdr.split_at_checked(payload_len)
+                                else {
+                                    break;
+                                };
+                                if rows_returned >= limits.max_rows
+                                    || row_bytes.saturating_add(payload_len) > limits.max_row_bytes
+                                {
+                                    break;
+                                }
+                                let data_row = if is_single_col {
+                                    let Ok(r) = parse_single_column_data_row(d_payload) else {
+                                        break;
+                                    };
+                                    r
+                                } else {
+                                    let Ok(r) = parse_data_row(d_payload) else {
+                                        break;
+                                    };
+                                    if r.len() != expected_cols {
+                                        break;
+                                    }
+                                    r
+                                };
+                                rows_returned += 1;
+                                row_bytes += payload_len;
+                                let wire_len = payload_len + 5;
+                                consumed += wire_len;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += 1;
+                                }
+                                let exhausted = spend_buffered_frame(&mut coop_bytes, payload_len);
+                                if let Err(err) = visitor(RowView::new(layout, data_row)) {
+                                    stop = QueryDrainStop::LocalErr(err);
+                                    stop_now = true;
+                                    break;
+                                }
+                                cursor = rest;
+                                if exhausted {
+                                    stop_now = true;
+                                    break;
+                                }
+                            }
+                            if !stop_now
+                                && consumed > 0
+                                && controls < limits.max_control_messages
+                                && let Some((c_payload, status, trailer_len)) =
+                                    match_fused_simple_cmd_ready(cursor, max_frame_payload)
+                                && trailer_len <= coop_bytes
+                                && let Ok(cc) = parse_command_complete(c_payload)
+                            {
+                                if let Some(s) = cc.static_tag {
+                                    static_tag = Some(s);
+                                    if fallback_tag.is_some() {
+                                        fallback_tag = None;
+                                    }
+                                } else {
+                                    record_dynamic_command_tag(
+                                        &cc.tag,
+                                        cc.raw,
+                                        registry,
+                                        &mut static_tag,
+                                        &mut fallback_tag,
+                                    );
+                                }
+                                rows_affected = cc.tag.rows_affected();
+                                controls += 1;
+                                consumed += trailer_len;
+                                if coop_bytes != usize::MAX {
+                                    coop_bytes -= trailer_len;
+                                }
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += 2;
+                                }
+                                phase_opt = Some(PipelinePhase::Inactive);
+                                remaining_boundaries = 0;
+                                core_guard.observe_ready(status);
+                                stop_now = true;
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if frames_count > 0 {
+                                crate::diagnostics::frames(frames_count);
+                            }
+                            (consumed, stop_now)
+                        },
+                    );
+                    match fast_res {
+                        Ok(stopped) => fast_stopped = stopped,
+                        Err(err) => {
+                            if let Some(phase) = phase_opt {
+                                core_guard.set_single_exec_phase(phase, has_rows);
+                            }
+                            core_guard.remaining_boundaries = remaining_boundaries;
+                            let _ = DropGuard::dismiss(core_guard);
+                            quantum.set_remaining_bytes(coop_bytes);
+                            core.mark_broken();
+                            return Err(err);
+                        }
+                    }
+                }
+                let res =
+                    if fast_stopped || !transport.as_transport().has_buffered_rx() {
+                        Ok(())
+                    } else {
+                        transport.as_transport_mut().drain_buffered_frames(|frame| {
+                let tag = frame.tag;
+                let quantum_exhausted = spend_buffered_frame(&mut coop_bytes, frame.payload.len());
+
+                match (tag, phase_opt) {
+                    (b'D', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) if has_rows => {
                         let data_row = if is_single_col {
                             match parse_single_column_data_row(frame.payload) {
                                 Ok(r) => r,
@@ -927,7 +1552,7 @@ where
                                     return DrainAction::ConsumeAndStop;
                                 }
                             };
-                            if !stmt.has_rows || r.len() != layout.len() {
+                            if r.len() != expected_cols {
                                 stop = QueryDrainStop::Broken(Error::protocol(
                                     ProtocolError::InvalidField(
                                         "DataRow column count mismatches RowDescription",
@@ -937,9 +1562,9 @@ where
                             }
                             r
                         };
-                        completion.rows_returned = completion.rows_returned.saturating_add(1);
+                        rows_returned = rows_returned.saturating_add(1);
                         row_bytes = row_bytes.saturating_add(frame.payload.len());
-                        if completion.rows_returned > limits.max_rows {
+                        if rows_returned > limits.max_rows {
                             stop =
                                 QueryDrainStop::LocalErr(Error::Limit("query exceeded max_rows"));
                             return DrainAction::ConsumeAndStop;
@@ -955,7 +1580,8 @@ where
                             return DrainAction::ConsumeAndStop;
                         }
                     }
-                    b'2' => {
+                    (b'2', Some(PipelinePhase::Bind)) => {
+                        phase_opt = Some(PipelinePhase::Execute);
                         if !frame.payload.is_empty() {
                             stop = QueryDrainStop::Broken(Error::protocol(
                                 ProtocolError::TrailingBytes("BindComplete"),
@@ -969,39 +1595,65 @@ where
                             return DrainAction::ConsumeAndStop;
                         }
                     }
-                    b'C' => match parse_command_complete(frame.payload) {
-                        Ok(cc) => {
-                            if cc.static_tag.is_none() {
-                                check_command_invalidation(&cc.tag, registry);
+                    (b'C', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) => {
+                        if matches!(phase_opt, Some(PipelinePhase::Execute)) {
+                            phase_opt = Some(PipelinePhase::Ready);
+                        }
+                        match parse_command_complete(frame.payload) {
+                            Ok(cc) => {
+                                if let Some(s) = cc.static_tag {
+                                    static_tag = Some(s);
+                                    if fallback_tag.is_some() {
+                                        fallback_tag = None;
+                                    }
+                                } else {
+                                    record_dynamic_command_tag(
+                                        &cc.tag,
+                                        cc.raw,
+                                        registry,
+                                        &mut static_tag,
+                                        &mut fallback_tag,
+                                    );
+                                }
+                                rows_affected = cc.tag.rows_affected();
+                                if let Some(err) =
+                                    charge_control(limits.max_control_messages, &mut controls)
+                                {
+                                    stop = QueryDrainStop::LocalErr(err);
+                                    return DrainAction::ConsumeAndStop;
+                                }
                             }
-                            completion.rows_affected = cc.tag.rows_affected();
-                            completion.tag =
-                                Some(CommandTagText::from_static_or_str(cc.static_tag, cc.raw));
-                            if let Some(err) =
-                                charge_control(limits.max_control_messages, &mut controls)
-                            {
-                                stop = QueryDrainStop::LocalErr(err);
+                            Err(err) => {
+                                stop = QueryDrainStop::Broken(Error::protocol(err));
                                 return DrainAction::ConsumeAndStop;
                             }
                         }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
+                    }
+                    (b'Z', Some(PipelinePhase::Ready | PipelinePhase::Inactive)) => {
+                        match parse_ready_for_query(frame.payload) {
+                            Ok(status) => {
+                                phase_opt = Some(PipelinePhase::Inactive);
+                                remaining_boundaries = remaining_boundaries.saturating_sub(1);
+                                core_guard.observe_ready(status);
+                                return DrainAction::ConsumeAndStop;
+                            }
+                            Err(err) => {
+                                stop = QueryDrainStop::Broken(Error::protocol(err));
+                                return DrainAction::ConsumeAndStop;
+                            }
                         }
-                    },
-                    b'Z' => match parse_ready_for_query(frame.payload) {
-                        Ok(status) => {
-                            core_guard.observe_ready(status);
-                            core_guard.remaining_boundaries =
-                                core_guard.remaining_boundaries.saturating_sub(1);
-                            return DrainAction::ConsumeAndStop;
-                        }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
-                        }
-                    },
+                    }
                     _ => {
+                        if let Some(phase) = phase_opt {
+                            core_guard.set_single_exec_phase(phase, has_rows);
+                        }
+                        core_guard.remaining_boundaries = remaining_boundaries;
+                        if !core_guard.advance_query_response(tag) {
+                            stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
+                            return DrainAction::KeepAndStop;
+                        }
+                        phase_opt = core_guard.single_exec_phase();
+                        remaining_boundaries = core_guard.remaining_boundaries;
                         let cold_stop = handle_cold_query_frame(
                             &mut core_guard,
                             frame,
@@ -1016,18 +1668,21 @@ where
                         }
                     }
                 }
-                if coop_remaining == Some(0) {
+                if quantum_exhausted {
                     DrainAction::ConsumeAndStop
                 } else {
                     DrainAction::Continue
                 }
-            });
-            let _ = DropGuard::dismiss(core_guard);
-            res
-        };
-        if let Some(rem) = coop_remaining {
-            quantum.set_cooperative_remaining(rem);
-        }
+            })
+                    };
+                if let Some(phase) = phase_opt {
+                    core_guard.set_single_exec_phase(phase, has_rows);
+                }
+                core_guard.remaining_boundaries = remaining_boundaries;
+                let _ = DropGuard::dismiss(core_guard);
+                res
+            };
+        quantum.set_remaining_bytes(coop_bytes);
         if let Err(err) = drain_res {
             core.mark_broken();
             return Err(err);
@@ -1041,32 +1696,43 @@ where
             }
             QueryDrainStop::Immediate(err) => return Err(err),
             QueryDrainStop::LocalErr(err) => {
-                return Err(Box::pin(finish_local_error(
+                let err = finish_local_error(
                     transport,
-                    core,
+                    &mut core,
                     err,
                     on_error,
                     *limits,
                     &mut quantum,
                     None,
-                ))
-                .await);
+                )
+                .await;
+                core.disarm();
+                return Err(err);
             }
         }
     }
 
-    flush_trailing_sends(transport, core, db_error).await?;
-    Ok(completion)
+    core.disarm();
+    flush_trailing_sends(transport, &mut core, db_error).await?;
+    let tag = match static_tag {
+        Some(s) => Some(CommandTagText::from_static(s)),
+        None => fallback_tag,
+    };
+    Ok(QueryCompletion {
+        tag,
+        rows_affected,
+        rows_returned,
+    })
 }
 
 /// 将预备查询结果收集入可复用的 [`OwnedBatch<A>`]（支持自定义分配器与零分配稳态复用）。
-pub(crate) async fn query_collect_into_prepared<T, A, L>(
+pub(crate) async fn query_collect_into_prepared<T, A, L, const PREVALIDATED: bool>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     stmt: &PreparedStatement,
     params: &[Parameter<'_>],
-    exec: QueryExecOptions<L>,
+    exec: QueryExecOptions<L, PREVALIDATED>,
     batch: &mut OwnedBatch<A>,
 ) -> Result<QueryCompletion, Error>
 where
@@ -1080,65 +1746,283 @@ where
         on_error,
     } = exec;
     let limits = limits.borrow();
+    transport.as_transport().check_owner()?;
     batch.clear_rows_only();
-    if let Err(err) = transport.as_transport().check_owner() {
+    if let Err(err) = submit_prepared_query_checked::<PREVALIDATED, false, _>(
+        transport, core, registry, stmt, params, limits,
+    ) {
         batch.clear_layout();
         return Err(err);
     }
-    if let Err(err) =
-        submit_prepared_query_checked(transport, core, registry, stmt, params, false, limits)
-    {
-        batch.clear_layout();
-        return Err(err);
-    }
+    let mut core = QueryCancelGuard::new(core, *limits, on_error);
     let layout = &stmt.layout;
-    let is_single_col = layout.len() == 1;
+    let has_rows = stmt.has_rows;
+    let expected_cols = stmt.col_count();
+    let is_single_col = expected_cols == 1;
     batch.set_layout_if_changed(layout);
+    let mut batch = DropGuard::new(batch, OwnedBatch::clear_for_reuse);
 
     let mut controls = 0;
     let mut quantum = ExecutionQuantum::new(scheduling);
-    let mut completion = QueryCompletion {
-        tag: None,
-        rows_affected: None,
-        rows_returned: 0,
-    };
+    let mut static_tag: Option<&'static str> = None;
+    let mut fallback_tag: Option<CommandTagText> = None;
+    let mut rows_affected: Option<u64> = None;
+    let mut rows_returned = 0_usize;
     let mut row_bytes = 0_usize;
     let mut db_error: Option<DatabaseError> = None;
 
     while core.remaining_boundaries > 0 {
         if quantum.is_exhausted() {
-            quantum
-                .yield_on_worker(transport.as_transport().owner())
-                .await?;
+            yield_on_transport(&mut quantum, transport, &mut core).await?;
         }
         let suspended = transport
             .as_transport_mut()
             .next_frame_after_owner_check()
-            .await?;
+            .await
+            .inspect_err(|_| core.mark_broken())?;
         quantum.refill_if(suspended);
 
-        // 在单次借用中连续排空缓冲内全部就绪帧，将协作额度与行相位驻留寄存器，免去逐帧查帧与游标反复读写。
-        let mut stop = QueryDrainStop::None;
-        let mut coop_remaining = quantum.cooperative_remaining();
-        let drain_res = {
-            let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
-            let mut in_rows = core_guard.is_expecting_single_execute_rows();
-            let res = transport.as_transport_mut().drain_buffered_frames(|frame| {
-                let tag = frame.tag;
-                if !(tag == b'D' && in_rows) {
-                    if !core_guard.advance_query_response(tag) {
-                        stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
-                        return DrainAction::KeepAndStop;
-                    }
-                    in_rows = core_guard.is_expecting_single_execute_rows();
-                }
-                if let Some(rem) = &mut coop_remaining {
-                    *rem =
-                        rem.saturating_sub(byte_work_units(frame.payload.len().saturating_add(5)));
-                }
+        let init_coop_bytes = quantum.remaining_bytes();
+        if has_rows
+            && core.single_exec_phase() == Some(PipelinePhase::Bind)
+            && core.remaining_boundaries == 1
+            && limits.max_rows >= 1
+            && limits.max_control_messages >= 2
+            && rows_returned == 0
+        {
+            let mut fused_done = false;
+            let fast_res =
+                transport
+                    .as_transport_mut()
+                    .drain_unread_prefix(|unread, max_frame_len| {
+                        let max_row_payload =
+                            max_frame_len.saturating_sub(5).min(limits.max_row_bytes);
+                        let Some((d_payload, status, consumed)) =
+                            match_fused_select1_ready(unread, max_row_payload)
+                        else {
+                            return (0, false);
+                        };
+                        if consumed > init_coop_bytes {
+                            return (0, false);
+                        }
+                        let data_row = if is_single_col {
+                            let Ok(r) = parse_single_column_data_row(d_payload) else {
+                                return (0, false);
+                            };
+                            r
+                        } else {
+                            let Ok(r) = parse_data_row(d_payload) else {
+                                return (0, false);
+                            };
+                            if r.len() != expected_cols {
+                                return (0, false);
+                            }
+                            r
+                        };
+                        if batch.push_row_view(RowView::new(layout, data_row)).is_err() {
+                            return (0, false);
+                        }
+                        static_tag = Some("SELECT 1");
+                        rows_affected = Some(1);
+                        rows_returned = 1;
+                        core.set_single_exec_phase(PipelinePhase::Inactive, true);
+                        core.remaining_boundaries = 0;
+                        core.observe_ready(status);
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::frames(4);
+                        fused_done = true;
+                        (consumed, true)
+                    });
+            if let Err(err) = fast_res {
+                core.mark_broken();
+                return Err(err);
+            }
+            if fused_done {
+                break;
+            }
+        }
 
-                match tag {
-                    b'D' => {
+        // 在单次借用中连续排空缓冲内全部就绪帧，将协作额度与行相位驻留寄存器，并延迟至返回时一次性构造 QueryCompletion。
+        let mut stop = QueryDrainStop::None;
+        let mut phase_opt = core.single_exec_phase();
+        let mut remaining_boundaries = core.remaining_boundaries;
+        let mut coop_bytes = quantum.remaining_bytes();
+        let drain_res =
+            {
+                let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
+                let mut fast_stopped = false;
+                if has_rows
+                    && remaining_boundaries == 1
+                    && matches!(
+                        phase_opt,
+                        Some(PipelinePhase::Bind | PipelinePhase::Execute)
+                    )
+                {
+                    let fast_res = transport.as_transport_mut().drain_unread_prefix(
+                        |unread, max_frame_len| {
+                            let max_frame_payload = max_frame_len.saturating_sub(5);
+                            let mut cursor = unread;
+                            let mut consumed = 0_usize;
+                            #[cfg(feature = "diagnostics")]
+                            let mut frames_count = 0_usize;
+                            let mut stop_now = false;
+                            if phase_opt == Some(PipelinePhase::Bind) {
+                                let Some((&[b'2', 0, 0, 0, 4], rest)) =
+                                    cursor.split_first_chunk::<5>()
+                                else {
+                                    return (0, false);
+                                };
+                                if rest.first() != Some(&b'D')
+                                    || controls >= limits.max_control_messages
+                                {
+                                    return (0, false);
+                                }
+                                controls += 1;
+                                consumed += 5;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += 1;
+                                }
+                                cursor = rest;
+                                phase_opt = Some(PipelinePhase::Execute);
+                                if spend_buffered_frame(&mut coop_bytes, 0) {
+                                    stop_now = true;
+                                }
+                            }
+                            while !stop_now
+                                && let Some((&[b'D', l0, l1, l2, l3], after_hdr)) =
+                                    cursor.split_first_chunk::<5>()
+                            {
+                                let body = u32::from_be_bytes([l0, l1, l2, l3]);
+                                let Some(payload_u32) = body.checked_sub(4) else {
+                                    break;
+                                };
+                                let Ok(payload_len) = usize::try_from(payload_u32) else {
+                                    break;
+                                };
+                                if payload_len > max_frame_payload {
+                                    break;
+                                }
+                                let Some((d_payload, rest)) =
+                                    after_hdr.split_at_checked(payload_len)
+                                else {
+                                    break;
+                                };
+                                if rows_returned >= limits.max_rows
+                                    || row_bytes.saturating_add(payload_len) > limits.max_row_bytes
+                                {
+                                    break;
+                                }
+                                let data_row = if is_single_col {
+                                    let Ok(r) = parse_single_column_data_row(d_payload) else {
+                                        break;
+                                    };
+                                    r
+                                } else {
+                                    let Ok(r) = parse_data_row(d_payload) else {
+                                        break;
+                                    };
+                                    if r.len() != expected_cols {
+                                        break;
+                                    }
+                                    r
+                                };
+                                if rows_returned == 0 && rest.first() == Some(&b'D') {
+                                    batch.hint_initial_grow(
+                                        8,
+                                        cursor.len().min(limits.max_row_bytes),
+                                    );
+                                }
+                                rows_returned += 1;
+                                row_bytes += payload_len;
+                                let wire_len = payload_len + 5;
+                                consumed += wire_len;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += 1;
+                                }
+                                let exhausted = spend_buffered_frame(&mut coop_bytes, payload_len);
+                                if let Err(err) =
+                                    batch.push_validated_fields(data_row.fields_bytes())
+                                {
+                                    stop = QueryDrainStop::LocalErr(err);
+                                    stop_now = true;
+                                    break;
+                                }
+                                cursor = rest;
+                                if exhausted {
+                                    stop_now = true;
+                                    break;
+                                }
+                            }
+                            if !stop_now
+                                && consumed > 0
+                                && controls < limits.max_control_messages
+                                && let Some((c_payload, status, trailer_len)) =
+                                    match_fused_simple_cmd_ready(cursor, max_frame_payload)
+                                && trailer_len <= coop_bytes
+                                && let Ok(cc) = parse_command_complete(c_payload)
+                            {
+                                if let Some(s) = cc.static_tag {
+                                    static_tag = Some(s);
+                                    if fallback_tag.is_some() {
+                                        fallback_tag = None;
+                                    }
+                                } else {
+                                    record_dynamic_command_tag(
+                                        &cc.tag,
+                                        cc.raw,
+                                        registry,
+                                        &mut static_tag,
+                                        &mut fallback_tag,
+                                    );
+                                }
+                                rows_affected = cc.tag.rows_affected();
+                                controls += 1;
+                                consumed += trailer_len;
+                                if coop_bytes != usize::MAX {
+                                    coop_bytes -= trailer_len;
+                                }
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += 2;
+                                }
+                                phase_opt = Some(PipelinePhase::Inactive);
+                                remaining_boundaries = 0;
+                                core_guard.observe_ready(status);
+                                stop_now = true;
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if frames_count > 0 {
+                                crate::diagnostics::frames(frames_count);
+                            }
+                            (consumed, stop_now)
+                        },
+                    );
+                    match fast_res {
+                        Ok(stopped) => fast_stopped = stopped,
+                        Err(err) => {
+                            if let Some(phase) = phase_opt {
+                                core_guard.set_single_exec_phase(phase, has_rows);
+                            }
+                            core_guard.remaining_boundaries = remaining_boundaries;
+                            let _ = DropGuard::dismiss(core_guard);
+                            quantum.set_remaining_bytes(coop_bytes);
+                            core.mark_broken();
+                            return Err(err);
+                        }
+                    }
+                }
+                let res =
+                    if fast_stopped || !transport.as_transport().has_buffered_rx() {
+                        Ok(())
+                    } else {
+                        transport.as_transport_mut().drain_buffered_frames(|frame| {
+                let tag = frame.tag;
+                let quantum_exhausted = spend_buffered_frame(&mut coop_bytes, frame.payload.len());
+
+                match (tag, phase_opt) {
+                    (b'D', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) if has_rows => {
                         let data_row = if is_single_col {
                             match parse_single_column_data_row(frame.payload) {
                                 Ok(r) => r,
@@ -1155,7 +2039,7 @@ where
                                     return DrainAction::ConsumeAndStop;
                                 }
                             };
-                            if !stmt.has_rows || r.len() != layout.len() {
+                            if r.len() != expected_cols {
                                 stop = QueryDrainStop::Broken(Error::protocol(
                                     ProtocolError::InvalidField(
                                         "DataRow column count mismatches RowDescription",
@@ -1165,9 +2049,9 @@ where
                             }
                             r
                         };
-                        completion.rows_returned = completion.rows_returned.saturating_add(1);
+                        rows_returned = rows_returned.saturating_add(1);
                         row_bytes = row_bytes.saturating_add(frame.payload.len());
-                        if completion.rows_returned > limits.max_rows {
+                        if rows_returned > limits.max_rows {
                             stop =
                                 QueryDrainStop::LocalErr(Error::Limit("query exceeded max_rows"));
                             return DrainAction::ConsumeAndStop;
@@ -1183,7 +2067,8 @@ where
                             return DrainAction::ConsumeAndStop;
                         }
                     }
-                    b'2' => {
+                    (b'2', Some(PipelinePhase::Bind)) => {
+                        phase_opt = Some(PipelinePhase::Execute);
                         if !frame.payload.is_empty() {
                             stop = QueryDrainStop::Broken(Error::protocol(
                                 ProtocolError::TrailingBytes("BindComplete"),
@@ -1197,39 +2082,65 @@ where
                             return DrainAction::ConsumeAndStop;
                         }
                     }
-                    b'C' => match parse_command_complete(frame.payload) {
-                        Ok(cc) => {
-                            if cc.static_tag.is_none() {
-                                check_command_invalidation(&cc.tag, registry);
+                    (b'C', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) => {
+                        if matches!(phase_opt, Some(PipelinePhase::Execute)) {
+                            phase_opt = Some(PipelinePhase::Ready);
+                        }
+                        match parse_command_complete(frame.payload) {
+                            Ok(cc) => {
+                                if let Some(s) = cc.static_tag {
+                                    static_tag = Some(s);
+                                    if fallback_tag.is_some() {
+                                        fallback_tag = None;
+                                    }
+                                } else {
+                                    record_dynamic_command_tag(
+                                        &cc.tag,
+                                        cc.raw,
+                                        registry,
+                                        &mut static_tag,
+                                        &mut fallback_tag,
+                                    );
+                                }
+                                rows_affected = cc.tag.rows_affected();
+                                if let Some(err) =
+                                    charge_control(limits.max_control_messages, &mut controls)
+                                {
+                                    stop = QueryDrainStop::LocalErr(err);
+                                    return DrainAction::ConsumeAndStop;
+                                }
                             }
-                            completion.rows_affected = cc.tag.rows_affected();
-                            completion.tag =
-                                Some(CommandTagText::from_static_or_str(cc.static_tag, cc.raw));
-                            if let Some(err) =
-                                charge_control(limits.max_control_messages, &mut controls)
-                            {
-                                stop = QueryDrainStop::LocalErr(err);
+                            Err(err) => {
+                                stop = QueryDrainStop::Broken(Error::protocol(err));
                                 return DrainAction::ConsumeAndStop;
                             }
                         }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
+                    }
+                    (b'Z', Some(PipelinePhase::Ready | PipelinePhase::Inactive)) => {
+                        match parse_ready_for_query(frame.payload) {
+                            Ok(status) => {
+                                phase_opt = Some(PipelinePhase::Inactive);
+                                remaining_boundaries = remaining_boundaries.saturating_sub(1);
+                                core_guard.observe_ready(status);
+                                return DrainAction::ConsumeAndStop;
+                            }
+                            Err(err) => {
+                                stop = QueryDrainStop::Broken(Error::protocol(err));
+                                return DrainAction::ConsumeAndStop;
+                            }
                         }
-                    },
-                    b'Z' => match parse_ready_for_query(frame.payload) {
-                        Ok(status) => {
-                            core_guard.observe_ready(status);
-                            core_guard.remaining_boundaries =
-                                core_guard.remaining_boundaries.saturating_sub(1);
-                            return DrainAction::ConsumeAndStop;
-                        }
-                        Err(err) => {
-                            stop = QueryDrainStop::Broken(Error::protocol(err));
-                            return DrainAction::ConsumeAndStop;
-                        }
-                    },
+                    }
                     _ => {
+                        if let Some(phase) = phase_opt {
+                            core_guard.set_single_exec_phase(phase, has_rows);
+                        }
+                        core_guard.remaining_boundaries = remaining_boundaries;
+                        if !core_guard.advance_query_response(tag) {
+                            stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
+                            return DrainAction::KeepAndStop;
+                        }
+                        phase_opt = core_guard.single_exec_phase();
+                        remaining_boundaries = core_guard.remaining_boundaries;
                         let cold_stop = handle_cold_query_frame(
                             &mut core_guard,
                             frame,
@@ -1244,18 +2155,21 @@ where
                         }
                     }
                 }
-                if coop_remaining == Some(0) {
+                if quantum_exhausted {
                     DrainAction::ConsumeAndStop
                 } else {
                     DrainAction::Continue
                 }
-            });
-            let _ = DropGuard::dismiss(core_guard);
-            res
-        };
-        if let Some(rem) = coop_remaining {
-            quantum.set_cooperative_remaining(rem);
-        }
+            })
+                    };
+                if let Some(phase) = phase_opt {
+                    core_guard.set_single_exec_phase(phase, has_rows);
+                }
+                core_guard.remaining_boundaries = remaining_boundaries;
+                let _ = DropGuard::dismiss(core_guard);
+                res
+            };
+        quantum.set_remaining_bytes(coop_bytes);
         if let Err(err) = drain_res {
             core.mark_broken();
             return Err(err);
@@ -1267,28 +2181,46 @@ where
                 transport.as_transport_mut().break_connection();
                 return Err(err);
             }
-            QueryDrainStop::Immediate(err) => return Err(err),
+            QueryDrainStop::Immediate(err) => {
+                return Err(err);
+            }
             QueryDrainStop::LocalErr(err) => {
-                return Err(Box::pin(finish_local_error(
+                let err = finish_local_error(
                     transport,
-                    core,
+                    &mut core,
                     err,
                     on_error,
                     *limits,
                     &mut quantum,
                     None,
-                ))
-                .await);
+                )
+                .await;
+                core.disarm();
+                return Err(err);
             }
         }
     }
 
-    flush_trailing_sends(transport, core, db_error).await?;
-    Ok(completion)
+    core.disarm();
+    flush_trailing_sends(transport, &mut core, db_error).await?;
+    let _ = DropGuard::dismiss(batch);
+    let tag = match static_tag {
+        Some(s) => Some(CommandTagText::from_static(s)),
+        None => fallback_tag,
+    };
+    Ok(QueryCompletion {
+        tag,
+        rows_affected,
+        rows_returned,
+    })
 }
 
 /// 同步提交简单查询协议请求，使调用方栈上格式化缓冲可在 `.await` 前释放。
-pub(crate) fn submit_simple_query_checked<const CHECK_OWNER: bool, T: WireTransport>(
+pub(crate) fn submit_simple_query_checked<
+    const CHECK_OWNER: bool,
+    const PREVALIDATED: bool,
+    T: WireTransport,
+>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
@@ -1305,17 +2237,25 @@ pub(crate) fn submit_simple_query_checked<const CHECK_OWNER: bool, T: WireTransp
     if core.has_pending_exchange() {
         return Err(Error::Busy);
     }
-    limits.validate()?;
+    if !PREVALIDATED {
+        limits.validate()?;
+    }
     core.submit_simple_query(tr, registry, sql)
 }
 
 /// 简单查询协议执行（支持 DDL、事务控制、`SET`、单句文本查询等，可将结果收集至 `OwnedBatch<A>`）。
-pub(crate) async fn simple_query_collect_into<const CHECK_OWNER: bool, T, A, L>(
+pub(crate) async fn simple_query_collect_into<
+    const CHECK_OWNER: bool,
+    T,
+    A,
+    L,
+    const PREVALIDATED: bool,
+>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
     sql: &str,
-    exec: QueryExecOptions<L>,
+    exec: QueryExecOptions<L, PREVALIDATED>,
     mut batch: Option<&mut OwnedBatch<A>>,
 ) -> Result<QueryCompletion, Error>
 where
@@ -1323,10 +2263,13 @@ where
     A: Allocator,
     L: Borrow<QueryLimits>,
 {
+    if CHECK_OWNER {
+        transport.as_transport().check_owner()?;
+    }
     if let Some(b) = batch.as_mut() {
         b.clear_for_reuse();
     }
-    submit_simple_query_checked::<CHECK_OWNER, _>(
+    submit_simple_query_checked::<false, PREVALIDATED, _>(
         transport,
         core,
         registry,
@@ -1337,12 +2280,12 @@ where
 }
 
 /// 接收已提交简单查询的完整协议响应并收尾。
-pub(crate) async fn finish_simple_query_collect_into<T, A, L>(
+pub(crate) async fn finish_simple_query_collect_into<T, A, L, const PREVALIDATED: bool>(
     transport: &mut T,
     core: &mut ProtocolCore,
     registry: &mut StatementRegistry,
-    exec: QueryExecOptions<L>,
-    mut batch: Option<&mut OwnedBatch<A>>,
+    exec: QueryExecOptions<L, PREVALIDATED>,
+    batch: Option<&mut OwnedBatch<A>>,
 ) -> Result<QueryCompletion, Error>
 where
     T: WireTransport,
@@ -1355,12 +2298,15 @@ where
         on_error,
     } = exec;
     let limits = limits.borrow();
+    let mut core = QueryCancelGuard::new(core, *limits, on_error);
+    let mut batch = batch.map(|b| DropGuard::new(b, OwnedBatch::clear_for_reuse));
     let max_metadata_bytes = registry.limits.max_metadata_bytes;
 
     let mut controls = 0;
     let mut quantum = ExecutionQuantum::new(scheduling);
     let mut expected_cols = None;
     let mut total_rows = 0_usize;
+    let mut last_rows_returned = 0_usize;
     let mut completion = QueryCompletion {
         tag: None,
         rows_affected: None,
@@ -1371,17 +2317,75 @@ where
 
     while core.remaining_boundaries > 0 {
         if quantum.is_exhausted() {
-            quantum
-                .yield_on_worker(transport.as_transport().owner())
-                .await?;
+            yield_on_transport(&mut quantum, transport, &mut core).await?;
         }
         let suspended = transport
             .as_transport_mut()
             .next_frame_after_owner_check()
-            .await?;
+            .await
+            .inspect_err(|_| core.mark_broken())?;
         quantum.refill_if(suspended);
 
+        let init_coop_bytes = quantum.remaining_bytes();
+        if batch.is_none()
+            && core.can_fuse_simple_command_ready()
+            && core.remaining_boundaries == 1
+            && expected_cols.is_none()
+            && db_error.is_none()
+            && controls == 0
+            && limits.max_control_messages >= 1
+        {
+            let mut fused_done = false;
+            let fast_res =
+                transport
+                    .as_transport_mut()
+                    .drain_unread_prefix(|unread, max_frame_len| {
+                        let Some((c_payload, status, consumed)) =
+                            match_fused_simple_cmd_ready(unread, max_frame_len.saturating_sub(5))
+                        else {
+                            return (0, false);
+                        };
+                        if consumed > init_coop_bytes {
+                            return (0, false);
+                        }
+                        if c_payload == b"BEGIN\0" {
+                            completion.tag = Some(CommandTagText::from_static("BEGIN"));
+                            completion.rows_affected = None;
+                        } else if c_payload == b"COMMIT\0" {
+                            completion.tag = Some(CommandTagText::from_static("COMMIT"));
+                            completion.rows_affected = None;
+                        } else if c_payload == b"ROLLBACK\0" {
+                            completion.tag = Some(CommandTagText::from_static("ROLLBACK"));
+                            completion.rows_affected = None;
+                        } else {
+                            let Ok(cc) = parse_command_complete(c_payload) else {
+                                return (0, false);
+                            };
+                            if cc.static_tag.is_none() {
+                                check_command_invalidation(&cc.tag, registry);
+                            }
+                            completion.rows_affected = cc.tag.rows_affected();
+                            completion.tag =
+                                Some(CommandTagText::from_static_or_str(cc.static_tag, cc.raw));
+                        }
+                        last_rows_returned = 0;
+                        core.finish_fused_simple_ready(status);
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::frames(2);
+                        fused_done = true;
+                        (consumed, true)
+                    });
+            if let Err(err) = fast_res {
+                core.mark_broken();
+                return Err(err);
+            }
+            if fused_done {
+                break;
+            }
+        }
+
         let mut stop = QueryDrainStop::None;
+        let mut coop_bytes = quantum.remaining_bytes();
         let drain_res = {
             let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
             let res = transport.as_transport_mut().drain_buffered_frames(|frame| {
@@ -1390,8 +2394,7 @@ where
                     stop = QueryDrainStop::Broken(core_guard.unexpected_query_response());
                     return DrainAction::KeepAndStop;
                 }
-                let frame_len = frame.payload.len().saturating_add(5);
-                quantum.spend_bytes(frame_len);
+                let quantum_exhausted = spend_buffered_frame(&mut coop_bytes, frame.payload.len());
 
                 match tag {
                     b'C' => match parse_command_complete(frame.payload) {
@@ -1400,10 +2403,11 @@ where
                                 check_command_invalidation(&cc.tag, registry);
                             }
                             // 无行结果没有 RowDescription，完成时须清除前一条语句留下的行和列。
-                            if expected_cols.take().is_none()
-                                && let Some(ref mut rows) = batch
-                            {
-                                rows.clear_for_reuse();
+                            if expected_cols.take().is_none() {
+                                last_rows_returned = 0;
+                                if let Some(ref mut rows) = batch {
+                                    rows.clear_for_reuse();
+                                }
                             }
                             completion.rows_affected = cc.tag.rows_affected();
                             completion.tag =
@@ -1433,6 +2437,7 @@ where
                         }
                     },
                     b'T' => {
+                        last_rows_returned = 0;
                         let local_err = if let Some(ref mut b) = batch {
                             match RowLayout::from_wire_payload(
                                 frame.payload,
@@ -1505,6 +2510,7 @@ where
                             return DrainAction::ConsumeAndStop;
                         }
                         total_rows = total_rows.saturating_add(1);
+                        last_rows_returned = last_rows_returned.saturating_add(1);
                         row_bytes = row_bytes.saturating_add(frame.payload.len());
                         if total_rows > limits.max_rows {
                             stop =
@@ -1539,7 +2545,7 @@ where
                         }
                     }
                 }
-                if quantum.is_exhausted() {
+                if quantum_exhausted {
                     DrainAction::ConsumeAndStop
                 } else {
                     DrainAction::Continue
@@ -1548,6 +2554,7 @@ where
             let _ = DropGuard::dismiss(core_guard);
             res
         };
+        quantum.set_remaining_bytes(coop_bytes);
         if let Err(err) = drain_res {
             core.mark_broken();
             return Err(err);
@@ -1559,24 +2566,32 @@ where
                 transport.as_transport_mut().break_connection();
                 return Err(err);
             }
-            QueryDrainStop::Immediate(err) => return Err(err),
+            QueryDrainStop::Immediate(err) => {
+                return Err(err);
+            }
             QueryDrainStop::LocalErr(err) => {
-                return Err(Box::pin(finish_local_error(
+                let err = finish_local_error(
                     transport,
-                    core,
+                    &mut core,
                     err,
                     on_error,
                     *limits,
                     &mut quantum,
                     None,
-                ))
-                .await);
+                )
+                .await;
+                core.disarm();
+                return Err(err);
             }
         }
     }
 
-    flush_trailing_sends(transport, core, db_error).await?;
-    completion.rows_returned = batch.map_or(total_rows, |rows| rows.len());
+    core.disarm();
+    flush_trailing_sends(transport, &mut core, db_error).await?;
+    if let Some(b) = batch {
+        let _ = DropGuard::dismiss(b);
+    }
+    completion.rows_returned = last_rows_returned;
     Ok(completion)
 }
 
@@ -1612,7 +2627,7 @@ pub struct RowStream<'c, T: WireTransport> {
 }
 
 impl<'c, T: WireTransport> RowStream<'c, T> {
-    pub(crate) fn start_prepared(
+    pub(crate) fn start_prepared<const PREVALIDATED: bool>(
         transport: &'c mut T,
         core: &'c mut ProtocolCore,
         registry: &'c mut StatementRegistry,
@@ -1620,16 +2635,17 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
         params: &[Parameter<'_>],
         options: QueryOptions,
     ) -> Result<Self, Error> {
-        submit_prepared_query(
+        submit_prepared_query::<PREVALIDATED, _>(
             transport,
             core,
             registry,
             stmt,
             params,
-            false,
             &options.limits,
         )?;
-        let needs_initial_flush = transport.as_transport().should_flush_before_buffered_read();
+        let tr_ref = transport.as_transport();
+        let needs_initial_flush =
+            !tr_ref.has_buffered_rx() || tr_ref.should_flush_before_buffered_read();
         Ok(Self {
             transport,
             core,
@@ -1656,26 +2672,48 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
         &self.layout
     }
 
+    /// 返回当前行流是否已结束。
+    #[must_use]
+    #[inline]
+    pub const fn is_finished(&self) -> bool {
+        matches!(self.phase, RowStreamPhase::Finished)
+    }
+
     #[cold]
     async fn halt_after_error(&mut self, err: Error) -> Error {
+        if self.core.remaining_boundaries == 0 {
+            self.phase = RowStreamPhase::Finished;
+            return err;
+        }
+        match self.options.on_error {
+            OnError::RecoverExplicitly => {
+                self.core.record_recovery_limits(self.options.limits);
+                self.phase = RowStreamPhase::RecoverableHalted;
+                return err;
+            }
+            OnError::Discard => {
+                self.core.mark_discard_only();
+                self.phase = RowStreamPhase::Finished;
+                return err;
+            }
+            OnError::DrainToReady => {}
+        }
         // 自动排空可能等待后续帧。即使这次读取被取消，下一次读取也不能恢复行交付。
         self.phase = RowStreamPhase::RecoverableHalted;
-        let out = finish_local_error(
+        let out = Box::pin(drain_local_error_to_ready(
             self.transport,
             self.core,
             err,
-            self.options.on_error,
             self.options.limits,
             &mut self.quantum,
             Some(&mut self.completion),
-        )
+        ))
         .await;
-        self.phase =
-            if self.core.remaining_boundaries == 0 || self.options.on_error == OnError::Discard {
-                RowStreamPhase::Finished
-            } else {
-                RowStreamPhase::RecoverableHalted
-            };
+        self.phase = if self.core.remaining_boundaries == 0 || self.core.discard_only {
+            RowStreamPhase::Finished
+        } else {
+            RowStreamPhase::RecoverableHalted
+        };
         out
     }
 
@@ -1704,23 +2742,37 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
             RowStreamPhase::Active => {}
         }
         if self.pending_frame_to_consume {
-            self.transport.as_transport_mut().consume_frame()?;
             self.pending_frame_to_consume = false;
+            if let Err(err) = self.transport.as_transport_mut().consume_frame() {
+                self.core.mark_broken();
+                self.phase = RowStreamPhase::Finished;
+                return Err(err);
+            }
         }
 
         let is_single_col = self.layout.len() == 1;
         while self.core.remaining_boundaries > 0 {
-            if self.quantum.is_exhausted() {
-                self.quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+            if self.quantum.is_exhausted()
+                && let Err(err) =
+                    yield_on_transport(&mut self.quantum, self.transport, self.core).await
+            {
+                self.phase = RowStreamPhase::Finished;
+                return Err(err);
             }
             if self.needs_initial_flush {
-                let suspended = self
+                let suspended = match self
                     .transport
                     .as_transport_mut()
                     .next_frame_after_owner_check()
-                    .await?;
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.core.mark_broken();
+                        self.phase = RowStreamPhase::Finished;
+                        return Err(err);
+                    }
+                };
                 self.quantum.refill_if(suspended);
                 self.needs_initial_flush = self
                     .transport
@@ -1742,9 +2794,14 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
             let had_db_error = self.completion.error.is_some();
             let check = {
                 let tr = self.transport.as_transport_mut();
-                match tr.try_current_frame()? {
-                    None => RowCheck::NeedMore,
-                    Some(frame) => {
+                match tr.try_current_frame() {
+                    Err(err) => {
+                        self.core.mark_broken();
+                        self.phase = RowStreamPhase::Finished;
+                        return Err(err);
+                    }
+                    Ok(None) => RowCheck::NeedMore,
+                    Ok(Some(frame)) => {
                         if let Err(err) = self.core.check_query_response(frame.tag) {
                             tr.break_connection();
                             self.phase = RowStreamPhase::Finished;
@@ -1841,11 +2898,19 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
 
             match check {
                 RowCheck::NeedMore => {
-                    let suspended = self
+                    let suspended = match self
                         .transport
                         .as_transport_mut()
                         .next_frame_after_owner_check()
-                        .await?;
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.core.mark_broken();
+                            self.phase = RowStreamPhase::Finished;
+                            return Err(err);
+                        }
+                    };
                     self.quantum.refill_if(suspended);
                 }
                 RowCheck::Fatal(dbe) => {
@@ -1871,13 +2936,17 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
                     return Err(Error::protocol(err));
                 }
                 RowCheck::HandledControl(frame_len, tag) => {
-                    self.transport.as_transport_mut().consume_frame()?;
+                    if let Err(err) = self.transport.as_transport_mut().consume_frame() {
+                        self.core.mark_broken();
+                        self.phase = RowStreamPhase::Finished;
+                        return Err(err);
+                    }
                     self.quantum.spend_bytes(frame_len);
                     if !(tag == b'E' && !had_db_error)
                         && let Some(err) =
                             self.options.limits.count_control(&mut self.controls, tag)
                     {
-                        return Err(Box::pin(self.halt_after_error(err)).await);
+                        return Err(self.halt_after_error(err).await);
                     }
                 }
                 RowCheck::ValidRow { payload_len } => {
@@ -1891,8 +2960,13 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
                         None
                     };
                     if let Some(err) = limit_err {
-                        self.transport.as_transport_mut().consume_frame()?;
-                        return Err(Box::pin(self.halt_after_error(err)).await);
+                        if let Err(consume_err) = self.transport.as_transport_mut().consume_frame()
+                        {
+                            self.core.mark_broken();
+                            self.phase = RowStreamPhase::Finished;
+                            return Err(consume_err);
+                        }
+                        return Err(self.halt_after_error(err).await);
                     }
                     self.seen_rows = next_rows;
                     self.delivered_rows = self.delivered_rows.saturating_add(1);
@@ -1904,6 +2978,7 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
             }
         }
 
+        self.core.clear_recovery_limits();
         let trailing =
             flush_trailing_sends(self.transport, self.core, self.completion.error.clone()).await;
         self.phase = RowStreamPhase::Finished;
@@ -1924,15 +2999,19 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
 
         while self.core.remaining_boundaries > 0 {
             if self.quantum.is_exhausted() {
-                self.quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+                yield_on_transport(&mut self.quantum, self.transport, self.core)
+                    .await
+                    .inspect_err(|_| self.phase = RowStreamPhase::Finished)?;
             }
             let suspended = self
                 .transport
                 .as_transport_mut()
                 .next_frame_after_owner_check()
-                .await?;
+                .await
+                .inspect_err(|_| {
+                    self.core.mark_broken();
+                    self.phase = RowStreamPhase::Finished;
+                })?;
             self.quantum.refill_if(suspended);
             self.needs_initial_flush = self
                 .transport
@@ -1940,7 +3019,7 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
                 .should_flush_before_buffered_read();
 
             let mut stop = QueryDrainStop::None;
-            let mut coop_remaining = self.quantum.cooperative_remaining();
+            let mut coop_bytes = self.quantum.remaining_bytes();
             let mut in_rows = self.core.is_expecting_single_execute_rows();
             let drain_res = self
                 .transport
@@ -1954,10 +3033,8 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
                         }
                         in_rows = self.core.is_expecting_single_execute_rows();
                     }
-                    if let Some(rem) = &mut coop_remaining {
-                        *rem = rem
-                            .saturating_sub(byte_work_units(frame.payload.len().saturating_add(5)));
-                    }
+                    let quantum_exhausted =
+                        spend_buffered_frame(&mut coop_bytes, frame.payload.len());
 
                     match tag {
                         b'D' => {
@@ -2061,15 +3138,13 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
                             }
                         }
                     }
-                    if coop_remaining == Some(0) {
+                    if quantum_exhausted {
                         DrainAction::ConsumeAndStop
                     } else {
                         DrainAction::Continue
                     }
                 });
-            if let Some(rem) = coop_remaining {
-                self.quantum.set_cooperative_remaining(rem);
-            }
+            self.quantum.set_remaining_bytes(coop_bytes);
             if let Err(err) = drain_res {
                 self.core.mark_broken();
                 self.phase = RowStreamPhase::Finished;
@@ -2088,7 +3163,7 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
                     return Err(err);
                 }
                 QueryDrainStop::LocalErr(err) => {
-                    return Err(Box::pin(self.halt_after_error(err)).await);
+                    return Err(self.halt_after_error(err).await);
                 }
             }
         }
@@ -2121,6 +3196,7 @@ impl<'c, T: WireTransport> RowStream<'c, T> {
             }
             RowStreamPhase::Finished => {}
         }
+        self.core.clear_recovery_limits();
         let trailing =
             flush_trailing_sends(self.transport, self.core, self.completion.error.take()).await;
         self.phase = RowStreamPhase::Finished;
@@ -2141,9 +3217,14 @@ impl<T: WireTransport> Drop for RowStream<'_, T> {
         }
         if self.phase != RowStreamPhase::Finished
             && self.core.remaining_boundaries > 0
-            && self.options.on_error == OnError::Discard
+            && !self.core.broken
+            && !self.core.discard_only
         {
-            self.core.mark_discard_only();
+            if self.options.on_error == OnError::Discard {
+                self.core.mark_discard_only();
+            } else {
+                self.core.record_recovery_limits(self.options.limits);
+            }
         }
     }
 }

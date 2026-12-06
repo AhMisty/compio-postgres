@@ -86,7 +86,7 @@ class SummaryTests(unittest.TestCase):
         self.assertFalse(summarize.any_backend_hint([.1, .4]))
 
     def test_copy_counts_match_encoded_identifiers_and_full_exports(self):
-        row = dict(workload="copy_in", completed="2")
+        row = dict(workload="copy_in", completed=str(2 * 100_009), latency_samples="2")
         encoded = sum(72 + len(str(i % 100_000 + 1)) for i in range(100_009))
         summarize.check_payload(row | {"payload_bytes": str(2 * encoded)}, 100_009, 0)
         row = dict(workload="copy_out", completed="202")
@@ -109,17 +109,17 @@ class SummaryTests(unittest.TestCase):
                 hist.buckets[1025] = n
                 row = hist.statistics(summarize.PERCENTILES)
                 data = hist.data()
-                path.write_text(json.dumps(data))
+                path.write_text(json.dumps(data), encoding="utf-8")
                 copy_segments.Histogram().add(path, row, n, summarize.PERCENTILES)
                 for bad in (1024, 1026):
                     buckets = data["buckets"].copy()
                     buckets[1025] -= 1
                     buckets[bad] += 1
-                    path.write_text(json.dumps(data | {"buckets": buckets}))
+                    path.write_text(json.dumps(data | {"buckets": buckets}), encoding="utf-8")
                     with self.assertRaises(ValueError):
                         copy_segments.Histogram().add(path, row, n, summarize.PERCENTILES)
                 for invalid in ("-1", hist.sum + 0.5, True):
-                    path.write_text(json.dumps(data | {"sum": invalid}))
+                    path.write_text(json.dumps(data | {"sum": invalid}), encoding="utf-8")
                     with self.assertRaises(ValueError):
                         copy_segments.Histogram().add(path, row, n, summarize.PERCENTILES)
 
@@ -169,13 +169,13 @@ class SummaryTests(unittest.TestCase):
             parent = root / "parent"
             service = parent / "postgres.service"
             service.mkdir(parents=True)
-            (service / "cpuset.cpus.effective").write_text("2-4")
-            (service / "cpu.max").write_text("max 100000")
-            (parent / "cpu.max").write_text("150000 100000")
+            (service / "cpuset.cpus.effective").write_text("2-4", encoding="utf-8")
+            (service / "cpu.max").write_text("max 100000", encoding="utf-8")
+            (parent / "cpu.max").write_text("150000 100000", encoding="utf-8")
             allowed = {11: {1, 2, 3}, 12: {3, 4, 5}}
             self.assertEqual(capacity(service, set(allowed), root, allowed.__getitem__),
                              ({2, 3, 4}, 1.5))
-            (parent / "cpu.max").write_text("max 100000")
+            (parent / "cpu.max").write_text("max 100000", encoding="utf-8")
             self.assertEqual(capacity(service, set(allowed), root, allowed.__getitem__),
                              ({2, 3, 4}, 3.0))
 
@@ -183,7 +183,7 @@ class SummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "cpu.csv"
             header = summarize.TS_CLIENT_HEADER
-            with path.open("w", newline="") as out:
+            with path.open("w", encoding="utf-8", newline="") as out:
                 writer = csv.DictWriter(out, fieldnames=header)
                 writer.writeheader()
                 writer.writerow(dict.fromkeys(header, 1))
@@ -194,25 +194,48 @@ class SummaryTests(unittest.TestCase):
 
     def test_lost_network_counter_cannot_be_reported_as_zero_traffic(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "ts.csv"
+            root = Path(directory)
+            path = root / "ts.csv"
             h = summarize.TS_CLIENT_HEADER
             rows = [dict.fromkeys(h, i) for i in (1, 2, 3)]
             rows[-1]["rx_bytes"] = 0
-            with path.open("w", newline="") as f:
+            with path.open("w", encoding="utf-8", newline="") as f:
                 writer = csv.DictWriter(f, fieldnames=h)
                 writer.writeheader()
                 writer.writerows(rows)
             with self.assertRaisesRegex(SystemExit, "倒退"):
                 list(summarize.client_samples(path))
+            for net_field in ("rx_bytes", "tx_bytes"):
+                db_path = root / f"db-{net_field}.csv"
+                db_rows = []
+                for idx in (1, 2, 3):
+                    item = dict.fromkeys(summarize.DB_HEADER, idx * 10)
+                    item.update(
+                        unix_ms=1000 + idx * 200,
+                        monotonic_ns=(1000 + idx * 200) * 1_000_000,
+                        cpu_budget_cores=8,
+                        cpu_mask_hex="ff",
+                    )
+                    db_rows.append(item)
+                db_rows[-1][net_field] = 0
+                with db_path.open("w", encoding="utf-8", newline="") as f:
+                    writer = csv.DictWriter(f, fieldnames=summarize.DB_HEADER)
+                    writer.writeheader()
+                    writer.writerows(db_rows)
+                with self.subTest(net_field=net_field), self.assertRaisesRegex(SystemExit, "倒退"):
+                    summarize.load_db(db_path)
         client = runpy.run_path(str(Path(__file__).with_name("client_monitor.py")))
         with self.assertRaisesRegex(SystemExit, "接口计数不可用"):
             client["net_bytes"]("not-a-benchmark-interface")
+        db_mon = runpy.run_path(str(Path(__file__).with_name("db_monitor.py")))
+        with self.assertRaisesRegex(SystemExit, "接口计数不可用"):
+            db_mon["net_bytes"]("not-a-benchmark-interface")
 
     def test_measured_clock_drift_is_interpolated_and_never_overridden(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             path = directory / "clock-offset-read.csv"
-            with path.open("w", newline="") as out:
+            with path.open("w", encoding="utf-8", newline="") as out:
                 writer = csv.writer(out)
                 writer.writerow(("anchor", "client_send_ms", "db_ms", "client_receive_ms"))
                 for base, offset in ((1000, 10), (3000, 30)):
@@ -250,7 +273,7 @@ class SummaryTests(unittest.TestCase):
             output = root / "combined.csv"
             summarize.write_heap_series([row], root, output)
             baseline = output.read_bytes()
-            with output.open(encoding="utf-8") as f:
+            with output.open(encoding="utf-8", newline="") as f:
                 series = list(csv.DictReader(f))
             self.assertEqual([r["allocations_s"] for r in series], ["10.0"])
             for invalid in (records[:-1], records[:2] + [[1200, 210000000, 1, 1000]] + records[2:]):
@@ -276,6 +299,8 @@ class SummaryTests(unittest.TestCase):
             database, client = tables
             database["cpu_budget_cores"] = [8] * len(times)
             database["cpu_mask_hex"] = [255] * len(times)
+            database["rx_bytes"] = [1000 + i * 2097152 for i in range(len(times))]
+            database["tx_bytes"] = [2000 + i * 1048576 for i in range(len(times))]
             database["host_iowait_jiffies"] = [100 + i * 5 for i in range(len(times))]
             database["host_softirq_jiffies"] = [100 + i * 10 for i in range(len(times))]
             client["host_iowait_jiffies"] = [100 + i * 2 for i in range(len(times))]
@@ -297,7 +322,18 @@ class SummaryTests(unittest.TestCase):
                 self.assertAlmostEqual(first_point["client_host_softirq_cores"], 0.2)
                 self.assertAlmostEqual(first_point["db_host_iowait_cores"], 0.25)
                 self.assertAlmostEqual(first_point["db_host_softirq_cores"], 0.5)
+                self.assertAlmostEqual(first_point["db_rx_mib_s"], 10.0)
+                self.assertAlmostEqual(first_point["db_tx_mib_s"], 5.0)
                 series.close()
+                _, _, ts_for_disk = summarize.build_entries([sample()], database, root, 0, 8)
+                ts_path = root / "timeseries.csv"
+                self.assertGreater(summarize.write_timeseries(ts_for_disk, ts_path), 0)
+                with ts_path.open(encoding="utf-8", newline="") as f:
+                    disk_points = list(csv.DictReader(f))
+                self.assertTrue(disk_points)
+                for pt in disk_points:
+                    self.assertAlmostEqual(float(pt["db_rx_mib_s"]), 10.0)
+                    self.assertAlmostEqual(float(pt["db_tx_mib_s"]), 5.0)
                 # 验证显式 client_hz 覆盖（例如跨主机报告生成时读取 CLIENT_CLK_TCK=250）。
                 groups_250, _, series_250 = summarize.build_entries(
                     [sample()], database, root, 0, 8, client_hz=250.0
@@ -313,8 +349,14 @@ class SummaryTests(unittest.TestCase):
                 )
             self.assertFalse(warnings)
             path = root / "summary.csv"
-            summarize.write_summary(summarize.summarize_groups(groups), path, "read", 200000)
-            with path.open(encoding="utf-8") as f:
+            summarized = summarize.summarize_groups(groups)
+            summarize.write_summary(summarized, path, "read", 200000)
+            tables_md = root / "tables.md"
+            summarize.write_tables(summarized, warnings, "0.0 ms", tables_md, "read")
+            tables_text = tables_md.read_text(encoding="utf-8")
+            self.assertIn("DB RX/TX B/op", tables_text)
+            self.assertIn("| 0.2/0.1 |", tables_text)
+            with path.open(encoding="utf-8", newline="") as f:
                 row = next(csv.DictReader(f))
             self.assertEqual(row["sample_unit"], "query")
             self.assertEqual(row["payload_bytes_s"], "200000000.000")
@@ -325,6 +367,8 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual(row["client_host_softirq_cores"], "0.200")
             self.assertEqual(row["db_host_iowait_cores"], "0.250")
             self.assertEqual(row["db_host_softirq_cores"], "0.500")
+            self.assertAlmostEqual(float(row["db_rx_bytes_per_query"]), 0.2, places=1)
+            self.assertAlmostEqual(float(row["db_tx_bytes_per_query"]), 0.1, places=1)
             for workload, depth, per_stmt in (("copy_out", 1, False), ("copy_in", 1, False), ("write", 1, False),
                                                ("tls_connect", 1, False), ("read", 1, False), ("read", 8, True),
                                                ("tls", 64, True)):
@@ -346,13 +390,40 @@ class SummaryTests(unittest.TestCase):
                 summaries = summarize.summarize_groups(groups)
                 summaries[0].update(workload="tls_connect", client=client_name)
                 summarize.write_summary(summaries, path, "tls_connect", 200000)
-                with path.open(encoding="utf-8") as file:
+                with path.open(encoding="utf-8", newline="") as file:
                     connection = next(csv.DictReader(file))
                 self.assertEqual(connection["sample_unit"], unit)
                 self.assertEqual(connection["wire_request"], "3.2" if client_name == "pgx" else "3.0")
                 self.assertEqual(connection["tls_auth_policy"], "SCRAM-SHA-256-PLUS" if client_name == "pgx" else "SCRAM-SHA-256")
                 self.assertEqual(connection["sql_statements_s"], "")
                 self.assertEqual(connection["requests_s"], row["requests_s"])
+            copy_entries = [groups[next(iter(groups))][0] | dict(
+                workload="copy_in", completed=100_000_000, latency_samples=100_000,
+                rate=50_000_000.0, inclusive_rate=40_000_000.0, inclusive_batches_s=40_000.0,
+                inclusive_payload_bytes_s=3_000_000_000.0, segments=10,
+            )]
+            copy_summaries = summarize.summarize_groups({("copy_in", "compio", 1, 1): copy_entries})
+            summarize.write_summary(copy_summaries, path, "copy_in", 200000, copy_in_rows=1000)
+            with path.open(encoding="utf-8", newline="") as file:
+                copy_row = next(csv.DictReader(file))
+            self.assertEqual(copy_row["sample_unit"], "committed_row")
+            self.assertEqual(copy_row["requests_s"], "50000.000")
+            self.assertEqual(copy_row["inclusive_batches_s"], "40000.000")
+            self.assertEqual(copy_row["resolvable_p99999"], "1")
+            self.assertEqual(copy_row["resolvable_p999999"], "0")
+            self.assertEqual(copy_row["p999999_us"], "")
+            self.assertEqual(summarize.protocol_policy("pgx-tx-pipeline", "write"), ("3.2", ""))
+            self.assertEqual(summarize.DISPLAY["pgx-tx-pipeline"], "pgx (Go, pgconn pipeline tx, 1 RTT)")
+
+    def test_verify_db_cpu_affinity_enforces_declared_mask_and_client_disjointness(self):
+        database = {"cpu_mask_hex": [0x0c]}  # 对应逻辑 CPU 2,3
+        summarize.verify_db_cpu_affinity({"CPG_DB_CPUS": "2-5", "CLIENT_CPUS": "0,1"}, database)
+        with self.assertRaisesRegex(SystemExit, "越出声明"):
+            summarize.verify_db_cpu_affinity({"CPG_DB_CPUS": "2", "CLIENT_CPUS": "0,1"}, database)
+        with self.assertRaisesRegex(SystemExit, "重叠"):
+            summarize.verify_db_cpu_affinity({"CPG_DB_CPUS": "2-5", "CLIENT_CPUS": "1,2"}, database)
+        with self.assertRaisesRegex(SystemExit, "CPG_DB_CPUS"):
+            summarize.verify_db_cpu_affinity({"TRANSPORT": "unix", "CLIENT_CPUS": "0,1"}, database)
 
 
 if __name__ == "__main__":

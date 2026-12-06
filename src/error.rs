@@ -1,6 +1,6 @@
 //! 错误模型与本地错误处置策略。
 
-use std::{collections::TryReserveError, fmt, io};
+use std::{collections::TryReserveError, fmt, io, sync::Arc};
 
 /// 本地错误的处理策略。
 ///
@@ -9,7 +9,7 @@ use std::{collections::TryReserveError, fmt, io};
 /// - [`Self::DrainToReady`]：返回错误前排空服务端已接纳的协议响应，尽量保持连接可复用。
 /// - [`Self::RecoverExplicitly`]：立即返回错误，由调用方后续显式恢复连接。
 /// - [`Self::Discard`]：不做协议排空，最快结束错误路径，但连接不可复用。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OnError {
     /// 返回本地错误前清理已接纳的协议工作，清理期间不调用应用回调。
     DrainToReady,
@@ -39,26 +39,16 @@ struct FieldRange {
 
 impl FieldRange {
     #[inline]
-    fn from_bounds(start: usize, end: usize) -> Option<Self> {
-        if start > end {
-            return None;
+    const fn from_raw_span(span: crate::wire::RawFieldSpan) -> Self {
+        Self {
+            start: span.start,
+            end: span.end,
         }
-        let start = u32::try_from(start).ok()?;
-        let end = u32::try_from(end).ok().filter(|&e| e < u32::MAX)?;
-        Some(Self { start, end })
     }
 
     #[inline]
     fn is_present(self) -> bool {
         self.end >= self.start
-    }
-
-    #[inline]
-    const fn absent() -> Self {
-        Self {
-            start: u32::MAX,
-            end: 0,
-        }
     }
 
     #[inline]
@@ -77,10 +67,9 @@ impl FieldRange {
     }
 }
 
-/// 单次堆分配内联保存的原始错误帧上限（212 字节贴合 256 B 分配槽，覆盖绝大多数常规 PostgreSQL 错误）。
-const INLINE_ERROR_BYTES: usize = 212;
+/// 单次堆分配内联保存的原始错误帧上限（196 字节使含 `Arc` 计数头的整块严格落入 256 B 分配槽，覆盖常规 PostgreSQL 错误）。
+const INLINE_ERROR_BYTES: usize = 196;
 
-#[derive(Clone)]
 enum ErrorPayload {
     Inline {
         len: u16,
@@ -115,7 +104,6 @@ impl ErrorPayload {
     }
 }
 
-#[derive(Clone)]
 struct DatabaseErrorInner {
     field_count: u32,
     severity: FieldRange,
@@ -125,12 +113,14 @@ struct DatabaseErrorInner {
     payload: ErrorPayload,
 }
 
+const _: () = assert!(size_of::<DatabaseErrorInner>() <= 240);
+
 /// 从完整协议帧解析的 PostgreSQL 服务端错误。
 ///
-/// 整体装箱为 8 字节瘦指针，移动此错误仅拷贝单字指针；212 字节以内的常见错误内联于同一堆块，
-/// 仅需单次堆分配。`Display` 与字段访问器可能包含 SQL 片段或业务数据，应用应按自身日志脱敏策略输出。
+/// 整体由引用计数瘦指针持有，移动与克隆均为 O(1) 零堆分配；196 字节以内的常见错误内联于同一堆块，
+/// 构造仅需单次堆分配。`Display` 与字段访问器可能包含 SQL 片段或业务数据，应用应按自身日志脱敏策略输出。
 #[derive(Clone)]
-pub struct DatabaseError(Box<DatabaseErrorInner>);
+pub struct DatabaseError(Arc<DatabaseErrorInner>);
 
 impl PartialEq for DatabaseError {
     fn eq(&self, other: &Self) -> bool {
@@ -140,47 +130,34 @@ impl PartialEq for DatabaseError {
 
 impl Eq for DatabaseError {}
 
+impl std::hash::Hash for DatabaseError {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.field_count.hash(state);
+        self.encoded_fields().hash(state);
+    }
+}
+
+impl<'a> From<crate::wire::ErrorResponse<'a>> for DatabaseError {
+    #[cold]
+    #[inline]
+    fn from(response: crate::wire::ErrorResponse<'a>) -> Self {
+        Self::from_response(response)
+    }
+}
+
 impl DatabaseError {
     #[cold]
     pub(crate) fn from_response(response: crate::wire::ErrorResponse<'_>) -> Self {
         let field_count = u32::try_from(response.len()).unwrap_or(0);
         let raw = response.encoded();
-        let mut severity = FieldRange::absent();
-        let mut localized_severity = FieldRange::absent();
-        let mut code = FieldRange::absent();
-        let mut message = FieldRange::absent();
+        let (v, s, c, m) = response.preindexed_spans();
 
-        let mut offset = 0_usize;
-        while let Some(&tag) = raw.get(offset) {
-            if tag == 0 {
-                break;
-            }
-            let value_start = offset.saturating_add(1);
-            let Some(rest) = raw.get(value_start..) else {
-                break;
-            };
-            let Ok(cstr) = std::ffi::CStr::from_bytes_until_nul(rest) else {
-                break;
-            };
-            let value_end = value_start.saturating_add(cstr.to_bytes().len());
-            if let Some(range) = FieldRange::from_bounds(value_start, value_end) {
-                match tag {
-                    b'V' if !severity.is_present() => severity = range,
-                    b'S' if !localized_severity.is_present() => localized_severity = range,
-                    b'C' if !code.is_present() => code = range,
-                    b'M' if !message.is_present() => message = range,
-                    _ => {}
-                }
-            }
-            offset = value_end.saturating_add(1);
-        }
-
-        Self(Box::new(DatabaseErrorInner {
+        Self(Arc::new(DatabaseErrorInner {
             field_count,
-            severity,
-            localized_severity,
-            code,
-            message,
+            severity: FieldRange::from_raw_span(v),
+            localized_severity: FieldRange::from_raw_span(s),
+            code: FieldRange::from_raw_span(c),
+            message: FieldRange::from_raw_span(m),
             payload: ErrorPayload::from_slice(raw),
         }))
     }
@@ -517,14 +494,24 @@ impl Error {
         Self::Protocol(Box::new(error))
     }
 
-    /// 当错误为 [`Error::Database`] 时返回内部 [`DatabaseError`] 引用。
+    /// 当错误为 [`Error::Database`] 或 [`Error::Cleanup`] 内包含服务端错误时返回 [`DatabaseError`] 引用。
     #[must_use]
     #[inline]
     pub fn as_database(&self) -> Option<&DatabaseError> {
         match self {
             Self::Database(error) => Some(error),
+            Self::Cleanup { primary, cleanup } => {
+                primary.as_database().or_else(|| cleanup.as_database())
+            }
             _ => None,
         }
+    }
+
+    /// 当错误包含服务端 [`DatabaseError`] 时返回其 5 字符 SQLSTATE 代码。
+    #[must_use]
+    #[inline]
+    pub fn sqlstate(&self) -> Option<&str> {
+        self.as_database().map(DatabaseError::code)
     }
 }
 
@@ -606,6 +593,14 @@ impl From<TryReserveError> for Error {
     }
 }
 
+impl From<DatabaseError> for Error {
+    #[cold]
+    #[inline]
+    fn from(error: DatabaseError) -> Self {
+        Self::Database(error)
+    }
+}
+
 impl From<crate::wire::ProtocolError> for Error {
     #[cold]
     #[inline(never)]
@@ -618,5 +613,49 @@ impl From<!> for Error {
     #[inline]
     fn from(never: !) -> Self {
         match never {}
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "单元测试允许使用 unwrap 校验断言")]
+mod tests {
+    use super::*;
+    use crate::wire::{BackendMessage, Frame, parse_backend};
+
+    fn sample_database_error(code: &[u8]) -> DatabaseError {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"VERROR\0SERROR\0C");
+        payload.extend_from_slice(code);
+        payload.extend_from_slice(b"\0Mboom\0\0");
+        match parse_backend(Frame {
+            tag: b'E',
+            payload: &payload,
+        })
+        .unwrap()
+        {
+            BackendMessage::ErrorResponse(resp) => Some(DatabaseError::from_response(resp)),
+            _ => None,
+        }
+        .unwrap()
+    }
+
+    #[test]
+    fn from_database_error_and_as_database_unwrap_cleanup_chain() {
+        let db1 = sample_database_error(b"23505");
+        let err: Error = db1.clone().into();
+        assert_eq!(err.as_database(), Some(&db1));
+
+        let primary_cleanup = Error::Cleanup {
+            primary: Box::new(Error::from(db1.clone())),
+            cleanup: Box::new(Error::Broken),
+        };
+        assert_eq!(primary_cleanup.as_database(), Some(&db1));
+
+        let db2 = sample_database_error(b"40001");
+        let secondary_cleanup = Error::Cleanup {
+            primary: Box::new(Error::Limit("exceeded")),
+            cleanup: Box::new(Error::from(db2.clone())),
+        };
+        assert_eq!(secondary_cleanup.as_database(), Some(&db2));
     }
 }

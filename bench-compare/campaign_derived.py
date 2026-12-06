@@ -35,7 +35,7 @@ def _unit(receipt, phase):
     spec = f"{identity['client']}:{identity['inflight']}"
     if phase == "concurrency":
         spec += ":" + identity["concurrency"]
-    if receipt["spec"] != spec or identity["workload"] != ("read" if phase == "group_batch" else phase):
+    if receipt["spec"] != spec or identity["workload"] != {"group_batch": "read", "tx_pipeline": "write"}.get(phase, phase):
         raise ValueError("诊断收据的配置或工作负载不符")
     if phase != "concurrency" and int(identity["concurrency"]) != int(identity["connections"]) * int(identity["inflight"]):
         raise ValueError("诊断收据的实际并发与连接数及深度不符")

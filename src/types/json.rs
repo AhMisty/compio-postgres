@@ -5,6 +5,30 @@ use super::{
     err_invalid_utf8,
 };
 
+#[inline]
+fn strip_version_1<'a>(
+    bytes: &'a [u8],
+    truncated_msg: &'static str,
+    version_msg: &'static str,
+) -> Result<&'a [u8], CodecError> {
+    let (&version, rest) = bytes
+        .split_first()
+        .ok_or_else(|| err_invalid(truncated_msg))?;
+    if version != 1 {
+        return Err(err_invalid(version_msg));
+    }
+    Ok(rest)
+}
+
+#[inline]
+fn strip_jsonb_version(bytes: &[u8]) -> Result<&[u8], CodecError> {
+    strip_version_1(
+        bytes,
+        "truncated jsonb version byte",
+        "unsupported jsonb binary version",
+    )
+}
+
 /// 零拷贝 `json` / `jsonb` 文本借用视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JsonText<'a>(pub &'a str);
@@ -25,21 +49,6 @@ impl<'a> JsonText<'a> {
     }
 }
 
-impl<'a> TypedParameter<'a> for JsonText<'a> {
-    const DEFAULT_OID: Oid = Oid::JSONB;
-    #[inline]
-    fn into_parameter(self) -> Parameter<'a> {
-        self.as_jsonb_parameter()
-    }
-}
-
-impl<'a> From<JsonText<'a>> for Parameter<'a> {
-    #[inline]
-    fn from(value: JsonText<'a>) -> Self {
-        value.as_jsonb_parameter()
-    }
-}
-
 impl<'a> Decode<'a> for JsonText<'a> {
     #[inline]
     fn accepts(oid: Oid, _format: Format) -> bool {
@@ -50,13 +59,7 @@ impl<'a> Decode<'a> for JsonText<'a> {
     fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
         let bytes = value.non_null(&[Oid::JSON, Oid::JSONB], false)?;
         let payload = if value.oid == Oid::JSONB && value.format == Format::Binary {
-            let (&version, rest) = bytes
-                .split_first()
-                .ok_or_else(|| err_invalid("truncated jsonb version byte"))?;
-            if version != 1 {
-                return Err(err_invalid("unsupported jsonb binary version"));
-            }
-            rest
+            strip_jsonb_version(bytes)?
         } else {
             bytes
         };
@@ -81,7 +84,6 @@ impl<'a> JsonPath<'a> {
 
 impl<'a> TypedParameter<'a> for JsonPath<'a> {
     const DEFAULT_OID: Oid = Oid::JSONPATH;
-    const DEFAULT_FORMAT: Format = Format::Text;
     #[inline]
     fn into_parameter(self) -> Parameter<'a> {
         self.as_parameter()
@@ -105,13 +107,11 @@ impl<'a> Decode<'a> for JsonPath<'a> {
     fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
         let bytes = value.non_null(&[Oid::JSONPATH], false)?;
         let payload = if value.format == Format::Binary {
-            let (&version, rest) = bytes
-                .split_first()
-                .ok_or_else(|| err_invalid("truncated jsonpath version byte"))?;
-            if version != 1 {
-                return Err(err_invalid("unsupported jsonpath binary version"));
-            }
-            rest
+            strip_version_1(
+                bytes,
+                "truncated jsonpath version byte",
+                "unsupported jsonpath binary version",
+            )?
         } else {
             bytes
         };
@@ -127,16 +127,96 @@ mod serde_compat {
 
     use serde_core::{Deserialize, Serialize};
 
-    use super::{CodecError, Decode, Format, JsonText, Oid, RawValue, err_invalid};
-    use crate::types::EncodedValue;
+    use super::{
+        CodecError, Decode, Format, JsonText, Oid, Parameter, RawValue, TypedParameter,
+        strip_jsonb_version,
+    };
+    use crate::{
+        Error,
+        types::{EncodedValue, INLINE_ENCODED_CAP, JsonStreamPayload},
+    };
 
-    /// 零 DOM 泛型 `json` 解码包装：严格匹配 `Oid::JSON`，直接将协议帧字节反序列化为 `T`，跳过 `serde_json::Value` 树构造。
+    /// 零 DOM 泛型 `json` 编解码包装：严格匹配 `Oid::JSON`，直接流式序列化与反序列化 `T`，跳过 `serde_json::Value` 树构造。
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Json<T>(pub T);
 
-    /// 零 DOM 泛型 `jsonb` 解码包装：严格匹配 `Oid::JSONB`，直接将协议帧字节反序列化为 `T`，跳过 `serde_json::Value` 树构造。
+    impl<T> Json<T> {
+        /// 将内部值流式序列化为有界二进制 `json`（`Oid::JSON`）。
+        #[inline]
+        pub fn encode(&self, max_bytes: usize) -> Result<EncodedValue, CodecError>
+        where
+            T: Serialize,
+        {
+            encode_json(&self.0, max_bytes)
+        }
+
+        /// 构造零堆分配流式 `Oid::JSON` 绑定参数，在编码 `Bind` 报文时直接序列化入连接发送环。
+        #[must_use]
+        #[inline]
+        pub fn as_parameter(&self) -> Parameter<'_>
+        where
+            T: Serialize,
+        {
+            Parameter::json_stream(&self.0)
+        }
+    }
+
+    impl<'a, T: Serialize> TypedParameter<'a> for &'a Json<T> {
+        const DEFAULT_OID: Oid = Oid::JSON;
+
+        #[inline]
+        fn into_parameter(self) -> Parameter<'a> {
+            self.as_parameter()
+        }
+    }
+
+    impl<'a, T: Serialize> From<&'a Json<T>> for Parameter<'a> {
+        #[inline]
+        fn from(value: &'a Json<T>) -> Self {
+            value.as_parameter()
+        }
+    }
+
+    /// 零 DOM 泛型 `jsonb` 编解码包装：严格匹配 `Oid::JSONB`，直接流式序列化与反序列化 `T`，跳过 `serde_json::Value` 树构造。
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Jsonb<T>(pub T);
+
+    impl<T> Jsonb<T> {
+        /// 将内部值流式序列化为有界二进制 `jsonb`（`Oid::JSONB`，含版本前缀 `0x01`）。
+        #[inline]
+        pub fn encode(&self, max_bytes: usize) -> Result<EncodedValue, CodecError>
+        where
+            T: Serialize,
+        {
+            encode_jsonb(&self.0, max_bytes)
+        }
+
+        /// 构造零堆分配流式 `Oid::JSONB` 绑定参数，在编码 `Bind` 报文时自动前置 `0x01` 并直接序列化入连接发送环。
+        #[must_use]
+        #[inline]
+        pub fn as_parameter(&self) -> Parameter<'_>
+        where
+            T: Serialize,
+        {
+            Parameter::jsonb_stream(&self.0)
+        }
+    }
+
+    impl<'a, T: Serialize> TypedParameter<'a> for &'a Jsonb<T> {
+        const DEFAULT_OID: Oid = Oid::JSONB;
+
+        #[inline]
+        fn into_parameter(self) -> Parameter<'a> {
+            self.as_parameter()
+        }
+    }
+
+    impl<'a, T: Serialize> From<&'a Jsonb<T>> for Parameter<'a> {
+        #[inline]
+        fn from(value: &'a Jsonb<T>) -> Self {
+            value.as_parameter()
+        }
+    }
 
     #[inline]
     fn decode_json_slice<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, CodecError> {
@@ -175,13 +255,7 @@ mod serde_compat {
         fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
             let bytes = value.non_null(&[Oid::JSONB], false)?;
             let payload = if value.format == Format::Binary {
-                let (&version, rest) = bytes
-                    .split_first()
-                    .ok_or_else(|| err_invalid("truncated jsonb version byte"))?;
-                if version != 1 {
-                    return Err(err_invalid("unsupported jsonb binary version"));
-                }
-                rest
+                strip_jsonb_version(bytes)?
             } else {
                 bytes
             };
@@ -199,13 +273,7 @@ mod serde_compat {
         fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
             let bytes = value.non_null(&[Oid::JSON, Oid::JSONB], false)?;
             let payload = if value.oid == Oid::JSONB && value.format == Format::Binary {
-                let (&version, rest) = bytes
-                    .split_first()
-                    .ok_or_else(|| err_invalid("truncated jsonb version byte"))?;
-                if version != 1 {
-                    return Err(err_invalid("unsupported jsonb binary version"));
-                }
-                rest
+                strip_jsonb_version(bytes)?
             } else {
                 bytes
             };
@@ -213,7 +281,155 @@ mod serde_compat {
         }
     }
 
+    struct OutVecWriter<'a> {
+        out: &'a mut Vec<u8>,
+        start: usize,
+        max_payload_bytes: usize,
+        limit_exceeded: bool,
+        alloc_failed: bool,
+    }
+
+    impl OutVecWriter<'_> {
+        #[inline]
+        fn append(&mut self, data: &[u8]) -> io::Result<()> {
+            let cur = self.out.len().saturating_sub(self.start);
+            let Some(next) = cur.checked_add(data.len()) else {
+                self.limit_exceeded = true;
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            };
+            if next > self.max_payload_bytes {
+                self.limit_exceeded = true;
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            if data.len() > self.out.capacity().saturating_sub(self.out.len())
+                && self.out.try_reserve(data.len().max(64)).is_err()
+            {
+                self.alloc_failed = true;
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            self.out.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    impl io::Write for OutVecWriter<'_> {
+        #[inline]
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.append(data)?;
+            Ok(data.len())
+        }
+
+        #[inline]
+        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+            self.append(data)
+        }
+
+        #[inline]
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CountingJsonWriter {
+        len: usize,
+        max_payload_bytes: usize,
+        limit_exceeded: bool,
+    }
+
+    impl io::Write for CountingJsonWriter {
+        #[inline]
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let Some(next) = self.len.checked_add(data.len()) else {
+                self.limit_exceeded = true;
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            };
+            if next > self.max_payload_bytes {
+                self.limit_exceeded = true;
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            self.len = next;
+            Ok(data.len())
+        }
+
+        #[inline]
+        fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+            let _ = self.write(data)?;
+            Ok(())
+        }
+
+        #[inline]
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<T: Serialize> JsonStreamPayload for T {
+        fn stream_to_vec(
+            &self,
+            out: &mut Vec<u8>,
+            max_payload_bytes: usize,
+            is_jsonb: bool,
+        ) -> Result<(), Error> {
+            let effective_max =
+                max_payload_bytes.min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
+            if (is_jsonb && effective_max < 2) || (!is_jsonb && effective_max == 0) {
+                return Err(Error::Limit("frontend request exceeds max_request_len"));
+            }
+            let start = out.len();
+            if is_jsonb {
+                if out.capacity() == out.len() && out.try_reserve(64).is_err() {
+                    return Err(Error::from(CodecError::Allocation));
+                }
+                out.push(1);
+            }
+            let mut writer = OutVecWriter {
+                out,
+                start,
+                max_payload_bytes: effective_max,
+                limit_exceeded: false,
+                alloc_failed: false,
+            };
+            if let Err(err) = serde_json::to_writer(&mut writer, self) {
+                let limit_exceeded = writer.limit_exceeded;
+                let alloc_failed = writer.alloc_failed;
+                out.truncate(start);
+                if limit_exceeded {
+                    return Err(Error::Limit("frontend request exceeds max_request_len"));
+                }
+                if alloc_failed {
+                    return Err(Error::from(CodecError::Allocation));
+                }
+                return Err(Error::from(CodecError::Conversion(Box::new(err))));
+            }
+            Ok(())
+        }
+
+        fn count_bytes(&self, max_payload_bytes: usize, is_jsonb: bool) -> Result<usize, Error> {
+            let effective_max =
+                max_payload_bytes.min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
+            let init = usize::from(is_jsonb);
+            if (is_jsonb && effective_max < 2) || (!is_jsonb && effective_max == 0) {
+                return Err(Error::Limit("frontend request exceeds max_request_len"));
+            }
+            let mut counter = CountingJsonWriter {
+                len: init,
+                max_payload_bytes: effective_max,
+                limit_exceeded: false,
+            };
+            if let Err(err) = serde_json::to_writer(&mut counter, self) {
+                if counter.limit_exceeded {
+                    return Err(Error::Limit("frontend request exceeds max_request_len"));
+                }
+                return Err(Error::from(CodecError::Conversion(Box::new(err))));
+            }
+            Ok(counter.len)
+        }
+    }
+
     struct BoundedVecWriter {
+        inline_buf: [u8; INLINE_ENCODED_CAP],
+        inline_len: u8,
+        spilled: bool,
         buf: Vec<u8>,
         max_bytes: usize,
         limit_exceeded: bool,
@@ -228,6 +444,17 @@ mod serde_compat {
                 .max(self.buf.capacity().saturating_mul(2))
                 .max(64)
                 .min(self.max_bytes);
+            if !self.spilled {
+                if self.buf.try_reserve_exact(target).is_err() {
+                    self.alloc_failed = true;
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
+                if let Some(prefix) = self.inline_buf.get(..usize::from(self.inline_len)) {
+                    self.buf.extend_from_slice(prefix);
+                }
+                self.spilled = true;
+                return Ok(());
+            }
             let add = target.saturating_sub(self.buf.len());
             if self.buf.try_reserve_exact(add).is_err() {
                 self.alloc_failed = true;
@@ -238,7 +465,12 @@ mod serde_compat {
 
         #[inline]
         fn append(&mut self, data: &[u8]) -> io::Result<()> {
-            let Some(next) = self.buf.len().checked_add(data.len()) else {
+            let cur_len = if self.spilled {
+                self.buf.len()
+            } else {
+                usize::from(self.inline_len)
+            };
+            let Some(next) = cur_len.checked_add(data.len()) else {
                 self.limit_exceeded = true;
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             };
@@ -246,7 +478,15 @@ mod serde_compat {
                 self.limit_exceeded = true;
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
-            if next > self.buf.capacity() {
+            if !self.spilled
+                && next <= INLINE_ENCODED_CAP
+                && let Some(dst) = self.inline_buf.get_mut(cur_len..next)
+            {
+                dst.copy_from_slice(data);
+                self.inline_len = u8::try_from(next).unwrap_or(self.inline_len);
+                return Ok(());
+            }
+            if !self.spilled || next > self.buf.capacity() {
                 self.grow(next)?;
             }
             self.buf.extend_from_slice(data);
@@ -280,25 +520,19 @@ mod serde_compat {
     ) -> Result<EncodedValue, CodecError> {
         let effective_max = max_bytes.min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
         let mut writer = BoundedVecWriter {
+            inline_buf: [0_u8; INLINE_ENCODED_CAP],
+            inline_len: 0,
+            spilled: false,
             buf: Vec::new(),
             max_bytes: effective_max,
             limit_exceeded: false,
             alloc_failed: false,
         };
-        if effective_max == 0 {
-            return Err(CodecError::Limit(if prefix_version {
-                "encoded jsonb exceeds max_bytes"
-            } else {
-                "encoded json exceeds max_bytes"
-            }));
-        }
-        // 使用精确预留避免 1 <= effective_max < 8 时摊还扩容超限导致 EncodedValue::from_raw 误拒。
-        writer
-            .buf
-            .try_reserve_exact(64.min(effective_max))
-            .map_err(|_| CodecError::Allocation)?;
         if prefix_version {
-            writer.buf.push(1);
+            if let Some(first) = writer.inline_buf.first_mut() {
+                *first = 1;
+            }
+            writer.inline_len = 1;
         }
         if let Err(err) = serde_json::to_writer(&mut writer, value) {
             if writer.limit_exceeded {
@@ -313,6 +547,14 @@ mod serde_compat {
             }
             return Err(CodecError::Conversion(Box::new(err)));
         }
+        if !writer.spilled {
+            return Ok(EncodedValue::from_inline(
+                oid,
+                Format::Binary,
+                writer.inline_len,
+                writer.inline_buf,
+            ));
+        }
         EncodedValue::from_raw(oid, Format::Binary, Some(writer.buf), effective_max)
     }
 
@@ -321,6 +563,9 @@ mod serde_compat {
         value: &T,
         max_bytes: usize,
     ) -> Result<EncodedValue, CodecError> {
+        if max_bytes == 0 {
+            return Err(CodecError::Limit("encoded json exceeds max_bytes"));
+        }
         encode_serde_json(Oid::JSON, false, value, max_bytes)
     }
 
@@ -329,6 +574,9 @@ mod serde_compat {
         value: &T,
         max_bytes: usize,
     ) -> Result<EncodedValue, CodecError> {
+        if max_bytes < 2 {
+            return Err(CodecError::Limit("encoded jsonb exceeds max_bytes"));
+        }
         encode_serde_json(Oid::JSONB, true, value, max_bytes)
     }
 }

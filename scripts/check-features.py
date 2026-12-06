@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""对每种不同的 Cargo 特性组合运行严格 Clippy 检查。"""
+"""对每种唯一有效的 Cargo 特性组合运行严格 Clippy 与可选 rustdoc 检查。"""
 
 import argparse
 import itertools
@@ -32,6 +32,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shards", type=int, default=1, help="并行任务总数")
     parser.add_argument("--shard", type=int, default=0, help="当前任务序号，从 0 开始")
+    parser.add_argument(
+        "--with-rustdoc",
+        action="store_true",
+        help="同时对每个特性组合运行 cargo rustdoc --lib -- -D warnings",
+    )
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     metadata = subprocess.check_output(
@@ -42,10 +47,32 @@ def main():
         parser.error("任务序号或任务总数超出可用组合范围")
     subset = combinations[args.shard::args.shards]
     for selection in subset:
-        command = ["cargo", "clippy", "--locked", "--all-targets", "--no-default-features"]
-        if selection:
-            command.extend(["--features", ",".join(selection)])
-        subprocess.run(command + ["--", "-D", "warnings"], cwd=root, check=True)
+        feature_args = ["--features", ",".join(selection)] if selection else []
+        clippy_cmd = [
+            "cargo",
+            "clippy",
+            "--locked",
+            "--all-targets",
+            "--no-default-features",
+            *feature_args,
+            "--",
+            "-D",
+            "warnings",
+        ]
+        subprocess.run(clippy_cmd, cwd=root, check=True)
+        if args.with_rustdoc:
+            doc_cmd = [
+                "cargo",
+                "rustdoc",
+                "--locked",
+                "--lib",
+                "--no-default-features",
+                *feature_args,
+                "--",
+                "-D",
+                "warnings",
+            ]
+            subprocess.run(doc_cmd, cwd=root, check=True)
     print(f"已检查 {len(subset)} 种 Cargo 特性组合，共 {len(combinations)} 种。")
 
 

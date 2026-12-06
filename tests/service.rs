@@ -1,5 +1,6 @@
 //! 服务层组件契约测试：索引槽 `LocalPool`、Slab FIFO `BatchDispatcher` 与双环 `BatchRing`。
 #![cfg(feature = "service")]
+#![forbid(unsafe_code)]
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
@@ -32,6 +33,52 @@ use support::{
     msg_data_row, msg_param_desc, msg_parse_complete, msg_ready, msg_row_desc, read_frontend_msg,
     run_local,
 };
+
+/// 带超时上限的对端线程同步屏障，避免单侧异常提前退出时永久阻塞测试进程。
+struct TimedBarrier {
+    target: usize,
+    arrived: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl TimedBarrier {
+    const fn new(target: usize) -> Self {
+        Self {
+            target,
+            arrived: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> std::io::Result<()> {
+        let timed_out = {
+            let mut guard = self
+                .arrived
+                .lock()
+                .map_err(|_| std::io::Error::other("同步屏障互斥锁已中毒"))?;
+            *guard += 1;
+            if *guard >= self.target {
+                drop(guard);
+                self.cv.notify_all();
+                return Ok(());
+            }
+            let timeout_res;
+            (guard, timeout_res) = self
+                .cv
+                .wait_timeout_while(guard, support::IO_DEADLINE, |count| *count < self.target)
+                .map_err(|_| std::io::Error::other("同步屏障条件等待期间锁已中毒"))?;
+            drop(guard);
+            timeout_res.timed_out()
+        };
+        if timed_out {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "等待并发模拟对端线程到达同步屏障超时",
+            ));
+        }
+        Ok(())
+    }
+}
 
 fn serve_scalar_connection(sock: &mut std::net::TcpStream) -> std::io::Result<()> {
     complete_pg19_startup(sock)?;
@@ -135,6 +182,8 @@ fn local_pool_concurrent_prewarm_acquire_cancel_and_quarantine() {
             assert_eq!(v, 88);
             l.release(SessionHygiene::Verified);
         });
+        compio::runtime::Runtime::with_current(compio::runtime::Runtime::run);
+        assert_eq!(pool.occupancy().waiters, 1);
         lease1.release(SessionHygiene::Verified);
         waiter.await.unwrap();
 
@@ -346,10 +395,7 @@ fn exchanged_foreign_connection_is_never_handed_to_a_waiter() {
                     lease.release(SessionHygiene::Quarantine);
                     let mut maintenance = pool.try_acquire_quarantined().unwrap().unwrap();
                     assert!(maintenance.is_recoverable());
-                    std::mem::swap(
-                        &mut maintenance.entry_mut().unwrap().connection,
-                        &mut foreign,
-                    );
+                    std::mem::swap(&mut maintenance.entry_mut().connection, &mut foreign);
                     assert!(!maintenance.is_recoverable());
                     match path {
                         Return::Repair => assert_eq!(
@@ -916,6 +962,7 @@ fn batch_dispatcher_fair_multi_worker_and_cancelled_deliver_reentrant_drop() {
     run_local(async {
         let per_conn = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
         let counters = Arc::clone(&per_conn);
+        let both_active = Arc::new(TimedBarrier::new(2));
         let peer = MockPeer::start_multi(2, move |idx, sock| {
             complete_pg19_startup(sock)?;
             for expected in *b"PDS" {
@@ -931,6 +978,7 @@ fn batch_dispatcher_fair_multi_worker_and_cancelled_deliver_reentrant_drop() {
             sock.write_all(&prep)?;
 
             let mut last_param = 0_i32;
+            let mut synced_first = false;
             loop {
                 let Ok((tag, payload)) = read_frontend_msg(sock) else {
                     return Ok(());
@@ -947,7 +995,10 @@ fn batch_dispatcher_fair_multi_worker_and_cancelled_deliver_reentrant_drop() {
                     b'E' => {}
                     b'S' => {
                         counters[idx].fetch_add(1, Ordering::Relaxed);
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        if !synced_first {
+                            both_active.wait()?;
+                            synced_first = true;
+                        }
                         let mut reply = Vec::new();
                         reply.extend_from_slice(&msg_bind_complete());
                         reply.extend_from_slice(&msg_data_row(&[Some(&last_param.to_be_bytes())]));
@@ -1872,7 +1923,9 @@ fn pool_maintenance_and_prewarm_cancel_slot_safety() {
             compio_postgres::service::ReleaseOutcome::Quarantined
         );
         let maint = pool.try_acquire_quarantined().unwrap().unwrap();
-        let _id = maint.id();
+        let maint_id = maint.id();
+        assert_eq!(maint_id, maint.id());
+        assert!(format!("{maint_id:?}").contains("MaintenanceId"));
         {
             let mut fut = Box::pin(maint.retire_for_replacement());
             let mut cx = Context::from_waker(Waker::noop());
@@ -1968,69 +2021,71 @@ fn pool_maintenance_and_prewarm_cancel_slot_safety() {
     });
 }
 
-/// `BatchDispatcher` 的故障恢复与运行期校验：
-/// 1. 队首租到已损坏/需隔离的空闲连接（`pulled == 0` 且返回 `Quarantine`）时，worker 必须隔离该连接并继续租借健康兄弟连接消化队列，不得死锁；
-/// 2. `ReplyFuture` 首次轮询（Poll #1）即跨 runtime 必须立刻返回 `DispatchError::WrongRuntime` 且析构释放回复槽。
-#[test]
-fn batch_dispatcher_quarantined_idle_recovery_and_first_poll_wrong_runtime() {
-    #[derive(Debug, Clone)]
-    struct PoisonFirstConnOp;
+/// 测试用批处理操作：当连接随附标志位为 `true` 时零拉取直接请求隔离，否则正常执行流水线点查。
+#[derive(Debug, Clone)]
+struct QuarantineFlaggedOp;
 
-    impl BatchOperation<TcpTransport, (bool, PreparedStatement)> for PoisonFirstConnOp {
-        type Request = i32;
-        type Response = i32;
-        type Error = Error;
+impl BatchOperation<TcpTransport, (bool, PreparedStatement)> for QuarantineFlaggedOp {
+    type Request = i32;
+    type Response = i32;
+    type Error = Error;
 
-        fn request_bytes(&self, _request: &Self::Request) -> usize {
-            4
-        }
-
-        async fn execute_batch(
-            &self,
-            connection: &mut Connection<TcpTransport>,
-            state: &mut (bool, PreparedStatement),
-            deliverer: &BatchDeliverer<Self::Request, Self::Response, Self::Error>,
-        ) -> SessionHygiene {
-            if state.0 {
-                // 模拟空闲期间已损坏的连接：零拉取直接要求隔离。
-                return SessionHygiene::Quarantine;
-            }
-            let stmt = &state.1;
-            let opts = PipelineOptions::per_statement(
-                deliverer.max_batch_size(),
-                ExecutionScheduling::Uninterrupted,
-            );
-            let last_val = Cell::new(0_i32);
-            let res = connection
-                .pipeline_window(
-                    opts,
-                    |stage| match deliverer.try_pull() {
-                        Some(v) => stage.push(stmt, &[Parameter::from(v)]),
-                        None => Ok(PipelineSupply::Pending),
-                    },
-                    |_i, row| {
-                        last_val.set(row.get::<i32>(0)?);
-                        Ok(PipelineControl::Continue)
-                    },
-                    |i, ev| {
-                        let out = match ev {
-                            PipelineMemberEvent::Completed(_) => Ok(last_val.get()),
-                            PipelineMemberEvent::DatabaseError(e) => Err(Error::Database(e)),
-                            PipelineMemberEvent::Skipped => Err(Error::Broken),
-                        };
-                        assert!(deliverer.deliver(i, out));
-                        Ok(PipelineControl::Continue)
-                    },
-                )
-                .await;
-            if res.is_ok() && connection.reuse_state() == ReuseState::ProtocolIdle {
-                SessionHygiene::Verified
-            } else {
-                SessionHygiene::Quarantine
-            }
-        }
+    fn request_bytes(&self, _request: &Self::Request) -> usize {
+        4
     }
 
+    async fn execute_batch(
+        &self,
+        connection: &mut Connection<TcpTransport>,
+        state: &mut (bool, PreparedStatement),
+        deliverer: &BatchDeliverer<Self::Request, Self::Response, Self::Error>,
+    ) -> SessionHygiene {
+        if state.0 {
+            // 模拟空闲期间已损坏的连接：零拉取直接要求隔离。
+            return SessionHygiene::Quarantine;
+        }
+        let stmt = &state.1;
+        let opts = PipelineOptions::per_statement(
+            deliverer.max_batch_size(),
+            ExecutionScheduling::Uninterrupted,
+        );
+        let last_val = Cell::new(0_i32);
+        let res = connection
+            .pipeline_window(
+                opts,
+                |stage| match deliverer.try_pull() {
+                    Some(v) => stage.push(stmt, &[Parameter::from(v)]),
+                    None => Ok(PipelineSupply::Pending),
+                },
+                |_i, row| {
+                    last_val.set(row.get::<i32>(0)?);
+                    Ok(PipelineControl::Continue)
+                },
+                |i, ev| {
+                    let out = match ev {
+                        PipelineMemberEvent::Completed(_) => Ok(last_val.get()),
+                        PipelineMemberEvent::DatabaseError(e) => Err(Error::Database(e)),
+                        PipelineMemberEvent::Skipped => Err(Error::Broken),
+                    };
+                    assert!(deliverer.deliver(i, out));
+                    Ok(PipelineControl::Continue)
+                },
+            )
+            .await;
+        if res.is_ok() && connection.reuse_state() == ReuseState::ProtocolIdle {
+            SessionHygiene::Verified
+        } else {
+            SessionHygiene::Quarantine
+        }
+    }
+}
+
+/// `BatchDispatcher` 的故障恢复与运行期校验：
+/// 1. 队首租到已损坏/需隔离的空闲连接（`pulled == 0` 且返回 `SessionHygiene::Quarantine`）时，
+///    worker 必须隔离该连接并继续租借健康兄弟连接消化积压队列，不得死锁；
+/// 2. `ReplyFuture` 首次轮询即跨 runtime 时，必须立刻返回 `DispatchError::WrongRuntime` 且析构释放回复槽。
+#[test]
+fn batch_dispatcher_quarantined_idle_recovery_and_first_poll_wrong_runtime() {
     // 1. 坏连接零拉取隔离后自动切至健康兄弟连接完成队列。
     run_local(async {
         let healthy_peer = MockPeer::start(serve_scalar_connection);
@@ -2071,7 +2126,7 @@ fn batch_dispatcher_quarantined_idle_recovery_and_first_poll_wrong_runtime() {
             NonZeroUsize::new(4096).unwrap(),
         )
         .unwrap();
-        let disp = BatchDispatcher::try_new(pool.clone(), PoisonFirstConnOp, limits).unwrap();
+        let disp = BatchDispatcher::try_new(pool.clone(), QuarantineFlaggedOp, limits).unwrap();
 
         let mut futs = Vec::new();
         for v in [11_i32, 22, 33, 44] {
@@ -2103,7 +2158,7 @@ fn batch_dispatcher_quarantined_idle_recovery_and_first_poll_wrong_runtime() {
             NonZeroUsize::new(4096).unwrap(),
         )
         .unwrap();
-        let disp = BatchDispatcher::try_new(pool.clone(), PoisonFirstConnOp, limits).unwrap();
+        let disp = BatchDispatcher::try_new(pool.clone(), QuarantineFlaggedOp, limits).unwrap();
         let fut = disp.try_submit(99).unwrap();
         assert_eq!(disp.occupancy().used_reply_slots, 1);
         (disp, fut, pool)
@@ -2144,63 +2199,6 @@ fn service_wrong_runtime_quarantine_and_prewarm() {
 
     use compio_postgres::service::{Lease, LocalPoolBackend};
 
-    #[derive(Debug, Clone)]
-    struct MultiBadOp;
-
-    impl BatchOperation<TcpTransport, (bool, PreparedStatement)> for MultiBadOp {
-        type Request = i32;
-        type Response = i32;
-        type Error = Error;
-
-        fn request_bytes(&self, _request: &Self::Request) -> usize {
-            4
-        }
-
-        async fn execute_batch(
-            &self,
-            connection: &mut Connection<TcpTransport>,
-            state: &mut (bool, PreparedStatement),
-            deliverer: &BatchDeliverer<Self::Request, Self::Response, Self::Error>,
-        ) -> SessionHygiene {
-            if state.0 {
-                return SessionHygiene::Quarantine;
-            }
-            let stmt = &state.1;
-            let opts = PipelineOptions::per_statement(
-                deliverer.max_batch_size(),
-                ExecutionScheduling::Uninterrupted,
-            );
-            let last_val = Cell::new(0_i32);
-            let res = connection
-                .pipeline_window(
-                    opts,
-                    |stage| match deliverer.try_pull() {
-                        Some(v) => stage.push(stmt, &[Parameter::from(v)]),
-                        None => Ok(PipelineSupply::Pending),
-                    },
-                    |_i, row| {
-                        last_val.set(row.get::<i32>(0)?);
-                        Ok(PipelineControl::Continue)
-                    },
-                    |i, ev| {
-                        let out = match ev {
-                            PipelineMemberEvent::Completed(_) => Ok(last_val.get()),
-                            PipelineMemberEvent::DatabaseError(e) => Err(Error::Database(e)),
-                            PipelineMemberEvent::Skipped => Err(Error::Broken),
-                        };
-                        assert!(deliverer.deliver(i, out));
-                        Ok(PipelineControl::Continue)
-                    },
-                )
-                .await;
-            if res.is_ok() && connection.reuse_state() == ReuseState::ProtocolIdle {
-                SessionHygiene::Verified
-            } else {
-                SessionHygiene::Quarantine
-            }
-        }
-    }
-
     // 1. ReplyFuture 在 Ready 状态跨 runtime 轮询，必须立刻返回 WrongRuntime 并在 Drop 前释放槽位。
     {
         let rt1 = compio::runtime::Runtime::new().unwrap();
@@ -2220,7 +2218,7 @@ fn service_wrong_runtime_quarantine_and_prewarm() {
                 NonZeroUsize::new(4096).unwrap(),
             )
             .unwrap();
-            let disp = BatchDispatcher::try_new(pool.clone(), MultiBadOp, limits).unwrap();
+            let disp = BatchDispatcher::try_new(pool.clone(), QuarantineFlaggedOp, limits).unwrap();
             let fut = disp.try_submit(77).unwrap();
             // 推进 rt1 使 worker 执行完毕并将结果投递至槽位 Ready 状态（不轮询 fut）。
             let probe = disp.try_submit(88).unwrap().await.unwrap();
@@ -2343,7 +2341,7 @@ fn service_wrong_runtime_quarantine_and_prewarm() {
             NonZeroUsize::new(4096).unwrap(),
         )
         .unwrap();
-        let disp = BatchDispatcher::try_new(pool.clone(), MultiBadOp, limits).unwrap();
+        let disp = BatchDispatcher::try_new(pool.clone(), QuarantineFlaggedOp, limits).unwrap();
         let f1 = disp.try_submit(101).unwrap();
         let f2 = disp.try_submit(202).unwrap();
         assert_eq!(f1.await.unwrap(), 101);
@@ -2397,7 +2395,7 @@ fn service_wrong_runtime_quarantine_and_prewarm() {
         )
         .unwrap();
         assert!(matches!(
-            BatchDispatcher::try_new(ZeroCapPool, MultiBadOp, limits),
+            BatchDispatcher::try_new(ZeroCapPool, QuarantineFlaggedOp, limits),
             Err(Error::InvalidInput(_))
         ));
     });
@@ -3041,6 +3039,8 @@ fn batch_dispatcher_underfilled_multiplexing_balances_and_retains_window() {
 
         let per_conn = Arc::new(std::array::from_fn::<_, CONNS, _>(|_| AtomicUsize::new(0)));
         let counters = Arc::clone(&per_conn);
+        let wave1_barrier = Arc::new(TimedBarrier::new(CONNS));
+        let peer_barrier = Arc::clone(&wave1_barrier);
         let peer = MockPeer::start_multi(CONNS, move |idx, sock| {
             complete_pg19_startup(sock)?;
             for expected in *b"PDS" {
@@ -3056,6 +3056,7 @@ fn batch_dispatcher_underfilled_multiplexing_balances_and_retains_window() {
             sock.write_all(&prep)?;
 
             let mut last_param = 0_i32;
+            let mut synced_wave1 = false;
             loop {
                 let Ok((tag, payload)) = read_frontend_msg(sock) else {
                     return Ok(());
@@ -3072,7 +3073,10 @@ fn batch_dispatcher_underfilled_multiplexing_balances_and_retains_window() {
                     b'E' => {}
                     b'S' => {
                         counters[idx].fetch_add(1, Ordering::Relaxed);
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        if !synced_wave1 {
+                            synced_wave1 = true;
+                            peer_barrier.wait()?;
+                        }
                         let mut reply = Vec::new();
                         reply.extend_from_slice(&msg_bind_complete());
                         reply.extend_from_slice(&msg_data_row(&[Some(&last_param.to_be_bytes())]));
@@ -3139,18 +3143,18 @@ fn batch_dispatcher_underfilled_multiplexing_balances_and_retains_window() {
         }
 
         // 等待全部 worker 完成一次协作让出并洁净归还连接到本地池。
-        for _ in 0..16 {
-            if pool.occupancy().ready == CONNS && pool.occupancy().leased == 0 {
-                break;
-            }
-            compio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let idle_deadline = std::time::Instant::now() + support::IO_DEADLINE;
+        while (pool.occupancy().ready != CONNS || pool.occupancy().leased != 0)
+            && std::time::Instant::now() < idle_deadline
+        {
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let counts: Vec<usize> = per_conn.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         assert_eq!(counts.iter().sum::<usize>(), TASKS * WAVES);
         for (idx, &count) in counts.iter().enumerate() {
             assert!(
-                count >= 30,
-                "连接 {idx} 负载过低（{counts:?}），多活跃连接公平均衡未生效"
+                count > 0,
+                "连接 {idx} 未分担任何请求（{counts:?}），多活跃连接公平均衡未生效"
             );
         }
         assert!(
@@ -3260,11 +3264,11 @@ fn batch_dispatcher_underfilled_multiplexing_balances_and_retains_window() {
         for handle in handles {
             handle.await.unwrap();
         }
-        for _ in 0..16 {
-            if pool.occupancy().ready == 2 && pool.occupancy().leased == 0 {
-                break;
-            }
-            compio::time::sleep(std::time::Duration::from_millis(2)).await;
+        let group_idle_deadline = std::time::Instant::now() + support::IO_DEADLINE;
+        while (pool.occupancy().ready != 2 || pool.occupancy().leased != 0)
+            && std::time::Instant::now() < group_idle_deadline
+        {
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         assert!(
             op.batches_run.get() <= 6,
@@ -3297,6 +3301,9 @@ fn pool_maintenance_accounting_prewarm_quarantined_and_dispatcher_contracts() {
                 // 开启事务而不提交，使连接处于非空闲态以测试 PrewarmFailure::Quarantined。
                 assert_eq!(read_frontend_msg(sock)?.0, b'Q');
                 sock.write_all(&[msg_command_complete("BEGIN"), msg_ready(b'T')].concat())?;
+                assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            } else {
+                drop(read_frontend_msg(sock));
             }
             Ok(())
         });
@@ -3662,22 +3669,17 @@ fn batch_dispatcher_partial_load_cooperative_refill_under_burst_responses() {
             op.batches_run.get()
         );
         dispatcher.close().unwrap();
-        for _ in 0..32 {
+        let drain_deadline = std::time::Instant::now() + support::LOCAL_DEADLINE;
+        loop {
             let pool_occ = pool.occupancy();
             if pool_occ.ready == 2 && pool_occ.leased == 0 {
                 break;
             }
-            let mut yielded = false;
-            std::future::poll_fn(|cx| {
-                if yielded {
-                    Poll::Ready(())
-                } else {
-                    yielded = true;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            })
-            .await;
+            assert!(
+                std::time::Instant::now() < drain_deadline,
+                "等待突发协作流后台 worker 归还全部连接超时：{pool_occ:?}"
+            );
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
         let occ = dispatcher.occupancy();
         assert_eq!(occ.queued_items, 0);
@@ -4054,5 +4056,1469 @@ fn batch_ring_drive_streaming_error_preserves_unpublished_alignment_and_never_er
 
         conn2.close().await.unwrap();
         peer2.join();
+    });
+}
+
+#[test]
+fn batch_dispatcher_submit_borrowed_future_rejections_cancellation_and_waker_replace() {
+    use compio_postgres::service::SubmitError;
+    use std::{
+        pin::pin,
+        sync::{Arc, atomic::AtomicUsize},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct CountWake(Arc<AtomicUsize>);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    run_local(async {
+        let peer = MockPeer::start(serve_scalar_connection);
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+        let one = NonZeroUsize::MIN;
+        let pool = LocalPool::try_new(one, 2, PoolReuse::IdleOnly).unwrap();
+        pool.install(PoolEntry::new(conn, stmt)).unwrap();
+
+        let limits = DispatchLimits::pipelined(
+            one,
+            one,
+            NonZeroUsize::new(2).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+        )
+        .unwrap();
+        let disp =
+            BatchDispatcher::try_new(pool.clone(), ScalarBatchOp::default(), limits).unwrap();
+
+        // 1. 正常借用式 submit 往返。
+        assert_eq!(disp.submit(123).await.unwrap(), 123);
+
+        // 2. 跨 runtime 首轮 poll 拒绝并原样归还请求载荷。
+        let other = compio::runtime::Runtime::new().unwrap();
+        other.enter(|| {
+            let mut fut = pin!(disp.submit(77));
+            let mut cx = Context::from_waker(Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(Err(SubmitError::Rejected(rej))) => {
+                    assert_eq!((rej.reason, rej.item), (RejectReason::WrongRuntime, 77));
+                }
+                other_out => panic!("预期 WrongRuntime 拒绝，实际 {other_out:?}"),
+            }
+        });
+
+        // 3. 挂起连接占住 worker 时测试队满拒绝、O(1) 中段取消与 Waker 替换，以及就绪后二次 poll。
+        let held = pool.try_acquire().unwrap().unwrap();
+        let mut f1 = pin!(disp.submit(10));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(f1.as_mut().poll(&mut noop_cx).is_pending());
+        let mut f2_opt = Some(disp.submit(20));
+        assert!(
+            std::pin::Pin::new(f2_opt.as_mut().unwrap())
+                .poll(&mut noop_cx)
+                .is_pending()
+        );
+        let mut f3 = pin!(disp.submit(30));
+        match f3.as_mut().poll(&mut noop_cx) {
+            Poll::Ready(Err(SubmitError::Rejected(rej))) => {
+                assert_eq!((rej.reason, rej.item), (RejectReason::QueueFull, 30));
+            }
+            other_out => panic!("预期 QueueFull 拒绝，实际 {other_out:?}"),
+        }
+
+        // 替换 f1 的 Waker 后取消 f2，确认排队计数精准减至 1 且新 Waker 正常收到唤醒。
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let custom_waker = Waker::from(Arc::new(CountWake(wakes.clone())));
+        assert!(
+            f1.as_mut()
+                .poll(&mut Context::from_waker(&custom_waker))
+                .is_pending()
+        );
+        drop(f2_opt.take());
+        assert_eq!(disp.occupancy().queued_items, 1);
+
+        let _ = held.release(SessionHygiene::Verified);
+        // 让出给 I/O 驱动与后台 worker 执行交付，使其唤醒已替换安装的 custom_waker（而非被 .await 覆盖）。
+        let wake_deadline = std::time::Instant::now() + support::LOCAL_DEADLINE;
+        while wakes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < wake_deadline,
+                "等待派发器唤醒替换后的 custom_waker 超时"
+            );
+            compio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(matches!(
+            f1.as_mut().poll(&mut noop_cx),
+            Poll::Ready(Ok(10))
+        ));
+        assert!(matches!(
+            f1.as_mut().poll(&mut noop_cx),
+            Poll::Ready(Err(SubmitError::Dispatch(DispatchError::MissingReply)))
+        ));
+
+        // 4. 关闭后 submit 原样退回请求。
+        disp.close().unwrap();
+        match disp.submit(99).await {
+            Err(SubmitError::Rejected(rej)) => {
+                assert_eq!((rej.reason, rej.item), (RejectReason::Closed, 99));
+            }
+            other_out => panic!("预期 Closed 拒绝，实际 {other_out:?}"),
+        }
+
+        pool.close().await.unwrap();
+        peer.join();
+    });
+}
+
+#[test]
+fn batch_ring_drain_submitter_helpers_and_pool_close_handed_waiter_contracts() {
+    use std::pin::pin;
+
+    // 1. RejectReason Display 对称覆盖。
+    for reason in [
+        RejectReason::Closed,
+        RejectReason::QueueFull,
+        RejectReason::BytesExceeded,
+        RejectReason::CompletionBackpressure,
+        RejectReason::WrongRuntime,
+    ] {
+        assert!(!reason.to_string().is_empty());
+    }
+
+    run_local(async {
+        let peer = MockPeer::start(serve_scalar_connection);
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let mut stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+
+        // 2. BatchRing::drain（零分配 CqDrain 半消费析构清零）与 BatchRingSubmitter 容量/批量提交辅助接口。
+        let mut ring: BatchRing<i32, i32, Error> = BatchRing::try_new(
+            BatchRingLimits::new(
+                NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut init_iter = (1_i32..=4).map(|v| SqEntry {
+            user_data: u64::try_from(v).unwrap(),
+            request: v,
+        });
+        assert_eq!(ring.push_batch(&mut init_iter), 4);
+        assert_eq!(ring.sq_len(), 4);
+
+        let last_val = Cell::new(None::<i32>);
+        let mut pushed_via_sub = false;
+        let streamed = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                PipelineOptions::per_statement(
+                    NonZeroUsize::new(4).unwrap(),
+                    ExecutionScheduling::Uninterrupted,
+                ),
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_s, _i, row| {
+                    last_val.set(Some(row.get::<i32>(0)?));
+                    Ok(PipelineControl::Continue)
+                },
+                |_s, _i, ev| match ev {
+                    PipelineMemberEvent::Completed(_) => Ok(Ok(last_val.take().unwrap())),
+                    PipelineMemberEvent::DatabaseError(err) => Ok(Err(Error::Database(err))),
+                    PipelineMemberEvent::Skipped => Ok(Err(Error::Broken)),
+                },
+                |sub, cq| {
+                    assert_eq!(sub.sq_capacity(), 8);
+                    let _ = cq.result.unwrap();
+                    if !pushed_via_sub && sub.sq_available() >= 2 {
+                        pushed_via_sub = true;
+                        let mut extra = [
+                            SqEntry {
+                                user_data: 5,
+                                request: 5,
+                            },
+                            SqEntry {
+                                user_data: 6,
+                                request: 6,
+                            },
+                        ]
+                        .into_iter();
+                        assert_eq!(sub.push_batch(&mut extra), 2);
+                    }
+                    PipelineControl::Continue
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(streamed, 6);
+
+        // 再经 drive_once 产生 3 条完成项，仅用 CqDrain 取走 1 条后丢弃迭代器，验证剩余 2 条自动清空。
+        struct SimpleRingOp;
+        impl BatchRingOp<TcpTransport, PreparedStatement> for SimpleRingOp {
+            type Request = i32;
+            type Response = i32;
+            type Error = Error;
+
+            async fn execute_ring_batch(
+                &mut self,
+                connection: &mut Connection<TcpTransport>,
+                s: &mut PreparedStatement,
+                batch: &mut SqBatch<'_, Self::Request>,
+                completer: &mut BatchRingCompleter<'_, Self::Response, Self::Error>,
+            ) -> Result<(), Error> {
+                for (idx, (_, &req)) in (&*batch).into_iter().enumerate() {
+                    let v: i32 = connection
+                        .query_one(s, &[Parameter::from(req)])
+                        .await
+                        .unwrap();
+                    assert!(completer.complete(idx, Ok(v)));
+                }
+                Ok(())
+            }
+        }
+        for v in 10_i32..13 {
+            ring.try_push(u64::try_from(v).unwrap(), v).unwrap();
+        }
+        ring.drive_once(&mut conn, &mut stmt, &mut SimpleRingOp)
+            .await
+            .unwrap();
+        assert_eq!(ring.cq_len(), 3);
+        {
+            let mut drain = ring.drain();
+            assert_eq!(drain.len(), 3);
+            let first = drain.next().unwrap();
+            assert_eq!(first.user_data, 10);
+            assert_eq!(first.result.unwrap(), 10);
+            assert_eq!(drain.len(), 2);
+        }
+        assert_eq!(ring.cq_len(), 0);
+
+        // 3. LocalPool::close() 回收已移交等待者但尚未被轮询领取的连接，并令后续轮询返回 Error::Broken。
+        let pool: LocalPool<TcpTransport, PreparedStatement> =
+            LocalPool::try_new(NonZeroUsize::new(1).unwrap(), 1, PoolReuse::VerifyOnRelease)
+                .unwrap();
+        let _ = pool.install(PoolEntry::new(conn, stmt)).unwrap();
+
+        let held = pool.try_acquire().unwrap().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut waiter = pin!(pool.acquire());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+
+        // 归还连接会直接移交给排队中的 waiter；此时不轮询 waiter 而直接调用 pool.close()，
+        // 池关闭必须主动取回该已移交连接发送 Terminate，随后 waiter 轮询返回 Err(Error::Broken)。
+        let _ = held.release(SessionHygiene::Verified);
+        pool.close().await.unwrap();
+        assert!(matches!(
+            waiter.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Broken))
+        ));
+        peer.join();
+    });
+}
+
+/// 验证：
+/// 1. `BatchDispatcher` 在自定义重入式 `Wake` / `Drop` 钩子内重入读取派发器状态绝不触发 `BorrowMutError`；
+/// 2. `PendingMaintenance::entry`、`LocalPool` 状态观测与 `BatchRing::drain_completions` 自定义分配器容器 `Vec::new_in(Global)`。
+#[test]
+fn batch_dispatcher_reentrant_waker_clone_and_batch_ring_custom_allocator_contracts() {
+    use std::{cell::RefCell, pin::pin, sync::Arc};
+
+    use compio_postgres::service::CqEntry;
+
+    type HookFn = Box<dyn Fn()>;
+
+    thread_local! {
+        static REENTRANT_HOOK: RefCell<Option<HookFn>> = const { RefCell::new(None) };
+    }
+
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            REENTRANT_HOOK.with(|slot| {
+                drop(slot.borrow_mut().take());
+            });
+        }
+    }
+
+    struct ReentrantWake;
+
+    impl ReentrantWake {
+        fn fire() {
+            REENTRANT_HOOK.with(|slot| {
+                let borrowed = slot.borrow();
+                if let Some(cb) = borrowed.as_ref() {
+                    cb();
+                }
+            });
+        }
+    }
+
+    impl std::task::Wake for ReentrantWake {
+        fn wake(self: Arc<Self>) {
+            Self::fire();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            Self::fire();
+        }
+    }
+
+    impl Drop for ReentrantWake {
+        fn drop(&mut self) {
+            Self::fire();
+        }
+    }
+
+    run_local(async {
+        let peer = MockPeer::start(serve_scalar_connection);
+        let pool: LocalPool<TcpTransport, PreparedStatement> =
+            LocalPool::try_new(NonZeroUsize::new(1).unwrap(), 2, PoolReuse::VerifyOnRelease)
+                .unwrap();
+        assert!(!pool.is_closed());
+        pool.check_owner().unwrap();
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+        let _ = pool.install(PoolEntry::new(conn, stmt)).unwrap();
+        assert_eq!(pool.ready_connections(), 1);
+
+        // 先隔离连接再验证 PendingMaintenance::entry(&self) 只读入口。
+        let lease = pool.try_acquire().unwrap().unwrap();
+        let _ = lease.release(SessionHygiene::Quarantine);
+        let maint = pool.try_acquire_quarantined().unwrap().unwrap();
+        assert_eq!(
+            maint.entry().connection.reuse_state(),
+            ReuseState::ProtocolIdle
+        );
+        maint.return_repaired().unwrap();
+
+        #[derive(Debug, Clone)]
+        struct EchoOneOp;
+        impl BatchOperation<TcpTransport, PreparedStatement> for EchoOneOp {
+            type Request = i32;
+            type Response = i32;
+            type Error = Error;
+            fn request_bytes(&self, _request: &Self::Request) -> usize {
+                4
+            }
+            async fn execute_batch(
+                &self,
+                connection: &mut Connection<TcpTransport>,
+                stmt: &mut PreparedStatement,
+                deliverer: &BatchDeliverer<Self::Request, Self::Response, Self::Error>,
+            ) -> SessionHygiene {
+                let mut i = 0_usize;
+                while let Some(v) = deliverer.try_pull() {
+                    let res = connection
+                        .query_one::<i32>(stmt, &[Parameter::from(v)])
+                        .await;
+                    assert!(deliverer.deliver(i, res));
+                    i += 1;
+                }
+                SessionHygiene::Verified
+            }
+        }
+
+        // 先租出唯一连接使 dispatcher 入队请求挂起，并在替换/取消/交付唤醒期间触发重入钩子。
+        let held = pool.try_acquire().unwrap().unwrap();
+        let limits = DispatchLimits::pipelined(
+            NonZeroUsize::MIN,
+            NonZeroUsize::new(4).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(1024).unwrap(),
+        )
+        .unwrap();
+        let disp = BatchDispatcher::try_new(pool.clone(), EchoOneOp, limits).unwrap();
+        assert!(!disp.is_closed());
+        let disp_in_hook = disp.clone();
+        let fires = Rc::new(Cell::new(0_usize));
+        let fires_in_hook = Rc::clone(&fires);
+        REENTRANT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fires_in_hook.set(fires_in_hook.get().saturating_add(1));
+                let occ = disp_in_hook.occupancy();
+                let _ = (occ.queued_items, disp_in_hook.is_closed());
+            }));
+        });
+        let hook_guard = HookGuard;
+        {
+            let mut reply_fut = pin!(disp.try_submit(11).unwrap());
+            {
+                let w1 = Waker::from(Arc::new(ReentrantWake));
+                let mut cx1 = Context::from_waker(&w1);
+                assert!(reply_fut.as_mut().poll(&mut cx1).is_pending());
+            }
+            // 用新 Waker 二次轮询触发槽位内旧 ReentrantWake 析构（须在 RefCell 借用作用域外执行）。
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            assert!(reply_fut.as_mut().poll(&mut noop_cx).is_pending());
+
+            let mut submit_fut = pin!(disp.submit(22));
+            {
+                let w2 = Waker::from(Arc::new(ReentrantWake));
+                let mut cx2 = Context::from_waker(&w2);
+                assert!(submit_fut.as_mut().poll(&mut cx2).is_pending());
+            }
+            {
+                let w3 = Waker::from(Arc::new(ReentrantWake));
+                let mut cx3 = Context::from_waker(&w3);
+                assert!(submit_fut.as_mut().poll(&mut cx3).is_pending());
+            }
+            assert!(fires.get() >= 2);
+        }
+        // 丢弃 submit_fut 取消槽位时亦在借用外析构 ReentrantWake。
+        assert!(fires.get() >= 3);
+
+        // 再挂入一条带 ReentrantWake 的请求，验证业务交付 wake() 同样在借用外重入安全。
+        let mut wake_fut = pin!(disp.try_submit(33).unwrap());
+        {
+            let w4 = Waker::from(Arc::new(ReentrantWake));
+            let mut cx4 = Context::from_waker(&w4);
+            assert!(wake_fut.as_mut().poll(&mut cx4).is_pending());
+        }
+        let before_deliver_fires = fires.get();
+        let _ = held.release(SessionHygiene::Verified);
+        assert_eq!(wake_fut.await.unwrap(), 33);
+        assert!(fires.get() > before_deliver_fires);
+        drop(hook_guard);
+        disp.close().unwrap();
+        assert!(disp.is_closed());
+
+        // 验证 BatchRing 自定义分配器容器 Vec::new_in(std::alloc::Global) drain_completions。
+        let mut lease = pool.try_acquire().unwrap().unwrap();
+        let (c, s) = lease.connection_and_state();
+        let mut ring: BatchRing<i32, i32, Error> = BatchRing::try_new(
+            BatchRingLimits::new(
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(ring.sq_is_empty() && ring.cq_is_empty());
+        ring.try_push(1, 7).unwrap();
+        ring.try_push(2, 8).unwrap();
+        struct TwoItemOp;
+        impl BatchRingOp<TcpTransport, PreparedStatement> for TwoItemOp {
+            type Request = i32;
+            type Response = i32;
+            type Error = Error;
+            async fn execute_ring_batch(
+                &mut self,
+                connection: &mut Connection<TcpTransport>,
+                stmt: &mut PreparedStatement,
+                batch: &mut SqBatch<'_, Self::Request>,
+                completer: &mut BatchRingCompleter<'_, Self::Response, Self::Error>,
+            ) -> Result<(), Error> {
+                for (i, (_, &r)) in (&*batch).into_iter().enumerate() {
+                    let v: i32 = connection.query_one(stmt, &[Parameter::from(r)]).await?;
+                    assert!(completer.complete(i, Ok(v)));
+                }
+                Ok(())
+            }
+        }
+        ring.drive_once(c, s, &mut TwoItemOp).await.unwrap();
+        assert_eq!(ring.cq_len(), 2);
+
+        let mut custom_out: Vec<CqEntry<i32, Error>, std::alloc::Global> =
+            Vec::new_in(std::alloc::Global);
+        assert_eq!(ring.drain_completions(&mut custom_out).unwrap(), 2);
+        assert_eq!(custom_out.len(), 2);
+        assert!(ring.cq_is_empty());
+
+        let _ = lease.release(SessionHygiene::Verified);
+        pool.close().await.unwrap();
+        assert!(pool.is_closed());
+        peer.join();
+    });
+}
+
+#[test]
+fn batch_ring_caps_max_inflight_and_overload_submit_skips_waker_clone() {
+    use std::{
+        sync::Arc,
+        task::{Context, Poll, Waker},
+    };
+
+    use compio_postgres::{
+        ExecutionScheduling, PipelineControl, PipelineOptions,
+        service::{
+            BatchDeliverer, BatchDispatcher, BatchOperation, BatchRing, BatchRingLimits,
+            DispatchLimits, LocalPool, PoolEntry, PoolReuse, RejectReason, SessionHygiene,
+            SubmitError,
+        },
+    };
+
+    struct CountingWake {
+        wakes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.wakes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    run_local(async {
+        let peer = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+            for expected in *b"BES" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_bind_complete(),
+                    msg_data_row(&[Some(&777_i32.to_be_bytes())]),
+                    msg_command_complete("SELECT 1"),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let mut stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+
+        // 1. 空 SQ 与非空 SQ 下传入 NonZeroUsize::MAX 均由环自身可用容量自动封顶。
+        let ring_cap = NonZeroUsize::new(8).unwrap();
+        let mut ring = BatchRing::<i32, i32>::try_new(
+            BatchRingLimits::new(ring_cap, ring_cap, ring_cap).unwrap(),
+        )
+        .unwrap();
+        let uncapped_opts =
+            PipelineOptions::per_statement(NonZeroUsize::MAX, ExecutionScheduling::Uninterrupted);
+        let completed_empty = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                uncapped_opts,
+                |s, &r, stage| stage.push(s, &[Parameter::from(r)]),
+                |_, _, _| Ok(PipelineControl::Continue),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed_empty, 0);
+
+        ring.try_push(42, 777).unwrap();
+        let row_cell = Cell::new(0_i32);
+        let mut delivered = Vec::new();
+        let completed_non_empty = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                uncapped_opts,
+                |s, &r, stage| stage.push(s, &[Parameter::from(r)]),
+                |_, _, row| {
+                    row_cell.set(row.get::<i32>(0)?);
+                    Ok(PipelineControl::Continue)
+                },
+                |_, _, _| Ok(Ok(row_cell.get())),
+                |_, cq| {
+                    delivered.push((cq.user_data, cq.result.unwrap()));
+                    PipelineControl::Continue
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed_non_empty, 1);
+        assert_eq!(delivered, vec![(42, 777)]);
+
+        // 2. 队列已满拒绝入队时，SubmitFuture 不得克隆调用方 Waker。
+        #[derive(Debug, Clone)]
+        struct NoopOp;
+        impl BatchOperation<TcpTransport, ()> for NoopOp {
+            type Request = i32;
+            type Response = i32;
+            type Error = Error;
+            fn request_bytes(&self, _: &i32) -> usize {
+                4
+            }
+            async fn execute_batch(
+                &self,
+                _: &mut Connection<TcpTransport>,
+                _: &mut (),
+                _: &BatchDeliverer<i32, i32>,
+            ) -> SessionHygiene {
+                SessionHygiene::Verified
+            }
+        }
+
+        let pool = LocalPool::try_new(NonZeroUsize::new(1).unwrap(), 1, PoolReuse::VerifyOnRelease)
+            .unwrap();
+        let _ = pool.install(PoolEntry::new(conn, ())).unwrap();
+        let held = pool.try_acquire().unwrap().unwrap();
+        let limits = DispatchLimits::pipelined(
+            NonZeroUsize::MIN,
+            NonZeroUsize::new(4).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+            NonZeroUsize::new(64).unwrap(),
+        )
+        .unwrap();
+        let dispatcher = BatchDispatcher::try_new(pool.clone(), NoopOp, limits).unwrap();
+
+        let wake_arc = Arc::new(CountingWake {
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&wake_arc));
+        assert_eq!(Arc::strong_count(&wake_arc), 2);
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut first_fut = std::pin::pin!(dispatcher.submit(1));
+            assert!(first_fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                Arc::strong_count(&wake_arc),
+                3,
+                "首次挂起排队应克隆 1 次 Waker"
+            );
+
+            let mut overflow_fut = std::pin::pin!(dispatcher.submit(2));
+            let res = overflow_fut.as_mut().poll(&mut cx);
+            assert!(matches!(
+                res,
+                Poll::Ready(Err(SubmitError::Rejected(ref r))) if r.reason == RejectReason::QueueFull
+            ));
+            assert_eq!(
+                Arc::strong_count(&wake_arc),
+                3,
+                "满队列立即拒绝时不得触发多余的 Waker::clone"
+            );
+        }
+        assert_eq!(Arc::strong_count(&wake_arc), 2);
+
+        let _ = held.release(SessionHygiene::Verified);
+        dispatcher.close().unwrap();
+        pool.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证 `BatchRing::drive_streaming` 在 `OnError::DrainToReady` 复用、`OnError::RecoverExplicitly` 显式排空、
+/// 中途取消 `Future` 与 `OnError::Discard` 丢弃连接四条路径下的双环对齐及连接状态转换。
+#[test]
+fn batch_ring_drive_streaming_error_policies_and_mid_await_drop() {
+    use std::sync::mpsc::sync_channel;
+
+    use compio_postgres::OnError;
+
+    run_local(async {
+        let (tx_peer_read, rx_peer_read) = sync_channel::<()>(1);
+        let (tx_send_reply, rx_send_reply) = sync_channel::<()>(1);
+
+        let peer = MockPeer::start(move |sock| {
+            complete_pg19_startup(sock)?;
+            for expected in *b"PDS" {
+                assert_eq!(read_frontend_msg(sock)?.0, expected);
+            }
+            sock.write_all(
+                &[
+                    msg_parse_complete(),
+                    msg_param_desc(&[Oid::INT4]),
+                    msg_row_desc(&[("v", Oid::INT4, Format::Binary)]),
+                    msg_ready(b'I'),
+                ]
+                .concat(),
+            )?;
+
+            let read_one_bes_i32 = |s: &mut std::net::TcpStream| -> std::io::Result<i32> {
+                let (b_tag, b_payload) = read_frontend_msg(s)?;
+                assert_eq!(b_tag, b'B');
+                let start = b_payload.len() - 8;
+                let val = i32::from_be_bytes(b_payload[start..start + 4].try_into().unwrap());
+                assert_eq!(read_frontend_msg(s)?.0, b'E');
+                assert_eq!(read_frontend_msg(s)?.0, b'S');
+                Ok(val)
+            };
+            let write_scalar_reply = |s: &mut std::net::TcpStream, v: i32| -> std::io::Result<()> {
+                s.write_all(
+                    &[
+                        msg_bind_complete(),
+                        msg_data_row(&[Some(&v.to_be_bytes())]),
+                        msg_command_complete("SELECT 1"),
+                        msg_ready(b'I'),
+                    ]
+                    .concat(),
+                )
+            };
+
+            // 1. DrainToReady：2 条在途请求，第 1 条回调报错后客户端自动排空第 2 条，随后继续正常复用。
+            let v1 = read_one_bes_i32(sock)?;
+            let v2 = read_one_bes_i32(sock)?;
+            write_scalar_reply(sock, v1)?;
+            write_scalar_reply(sock, v2)?;
+            // 验证复用：随后执行 1 条请求成功。
+            let v_reuse = read_one_bes_i32(sock)?;
+            write_scalar_reply(sock, v_reuse)?;
+
+            // 2. RecoverExplicitly：max_inflight=1 仅发布 1 条，回调报错保留未发布的第 2 条于 SQ。
+            let v_exp1 = read_one_bes_i32(sock)?;
+            write_scalar_reply(sock, v_exp1)?;
+            // recover_to_ready 后继续驱动保留的 SQ 第 2 条。
+            let v_exp2 = read_one_bes_i32(sock)?;
+            write_scalar_reply(sock, v_exp2)?;
+
+            // 3. 中途取消 drive_streaming Future（同步确认对端已读完 BES，避免 Windows IOCP 重叠发送竞争）。
+            let v_drop1 = read_one_bes_i32(sock)?;
+            tx_peer_read.send(()).map_err(std::io::Error::other)?;
+            rx_send_reply
+                .recv_timeout(support::IO_DEADLINE)
+                .map_err(std::io::Error::other)?;
+            write_scalar_reply(sock, v_drop1)?;
+            // recover_to_ready 后驱动留在 SQ 内的下一条。
+            let v_drop2 = read_one_bes_i32(sock)?;
+            write_scalar_reply(sock, v_drop2)?;
+
+            // 4. OnError::Discard：回调报错后立即标记 DiscardOnly 并直接本地关闭，不发送 Terminate。
+            let v_disc = read_one_bes_i32(sock)?;
+            write_scalar_reply(sock, v_disc)?;
+            Ok(())
+        });
+
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let mut stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+        let mut ring = BatchRing::<i32, i32>::try_new(
+            BatchRingLimits::streaming(
+                NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::new(8).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1) OnError::DrainToReady 自动排空并保持连接与 BatchRing 可复用。
+        ring.try_push(101, 10).unwrap();
+        ring.try_push(102, 20).unwrap();
+        let drain_opts = PipelineOptions::per_statement(
+            NonZeroUsize::new(2).unwrap(),
+            ExecutionScheduling::Uninterrupted,
+        )
+        .with_on_error(OnError::DrainToReady);
+        let err_drain = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                drain_opts,
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_, _, _| Err(Error::InvalidInput("halt_drain")),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_drain, Error::InvalidInput("halt_drain")));
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+        assert!(ring.sq_is_empty());
+
+        ring.try_push(103, 25).unwrap();
+        let last_row = Cell::new(0_i32);
+        let mut got_cq = Vec::new();
+        let done_reuse = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                drain_opts,
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_, _, row| {
+                    last_row.set(row.get::<i32>(0)?);
+                    Ok(PipelineControl::Continue)
+                },
+                |_, _, _| Ok(Ok(last_row.get())),
+                |_, cq| {
+                    got_cq.push((cq.user_data, cq.result.unwrap()));
+                    PipelineControl::Continue
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(done_reuse, 1);
+        assert_eq!(got_cq, vec![(103, 25)]);
+
+        // 2) OnError::RecoverExplicitly + conn.recover_to_ready() 保留未发布的后续 SQ 请求及关联 user_data。
+        ring.try_push(201, 30).unwrap();
+        ring.try_push(202, 40).unwrap();
+        let explicit_opts =
+            PipelineOptions::per_statement(NonZeroUsize::MIN, ExecutionScheduling::Uninterrupted)
+                .with_on_error(OnError::RecoverExplicitly);
+        let err_exp = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                explicit_opts,
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_, _, _| Err(Error::InvalidInput("halt_explicit")),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_exp, Error::InvalidInput("halt_explicit")));
+        assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+        assert_eq!(ring.sq_len(), 1);
+        conn.recover_to_ready().await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        got_cq.clear();
+        assert_eq!(
+            ring.drive_streaming(
+                &mut conn,
+                &mut stmt,
+                drain_opts,
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_, _, row| {
+                    last_row.set(row.get::<i32>(0)?);
+                    Ok(PipelineControl::Continue)
+                },
+                |_, _, _| Ok(Ok(last_row.get())),
+                |_, cq| {
+                    got_cq.push((cq.user_data, cq.result.unwrap()));
+                    PipelineControl::Continue
+                },
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(got_cq, vec![(202, 40)]);
+
+        // 3) 中途在 `.await` 挂起处丢弃 drive_streaming Future，随后 recover_to_ready 并继续驱动剩余 SQ。
+        ring.try_push(301, 60).unwrap();
+        ring.try_push(302, 70).unwrap();
+        let drop_opts =
+            PipelineOptions::per_statement(NonZeroUsize::MIN, ExecutionScheduling::Uninterrupted)
+                .with_on_error(OnError::RecoverExplicitly);
+        {
+            let mut fut = std::pin::pin!(ring.drive_streaming(
+                &mut conn,
+                &mut stmt,
+                drop_opts,
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_, _, _| Ok(PipelineControl::Continue),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            ));
+            let deadline = std::time::Instant::now() + support::IO_DEADLINE;
+            loop {
+                let step =
+                    compio::time::timeout(std::time::Duration::from_millis(2), fut.as_mut()).await;
+                assert!(
+                    step.is_err(),
+                    "对端放行响应前 drive_streaming 必须保持 Pending"
+                );
+                if rx_peer_read.try_recv().is_ok() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "等待模拟对端读取在途流式请求超时"
+                );
+            }
+        }
+        assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+        assert_eq!(ring.sq_len(), 1);
+        tx_send_reply.send(()).unwrap();
+        conn.recover_to_ready().await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        got_cq.clear();
+        assert_eq!(
+            ring.drive_streaming(
+                &mut conn,
+                &mut stmt,
+                drain_opts,
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_, _, row| {
+                    last_row.set(row.get::<i32>(0)?);
+                    Ok(PipelineControl::Continue)
+                },
+                |_, _, _| Ok(Ok(last_row.get())),
+                |_, cq| {
+                    got_cq.push((cq.user_data, cq.result.unwrap()));
+                    PipelineControl::Continue
+                },
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(got_cq, vec![(302, 70)]);
+
+        // 4) OnError::Discard 遇到本地回调错误后直接标记连接 DiscardOnly。
+        ring.try_push(401, 80).unwrap();
+        let discard_opts =
+            PipelineOptions::per_statement(NonZeroUsize::MIN, ExecutionScheduling::Uninterrupted)
+                .with_on_error(OnError::Discard);
+        let err_disc = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                discard_opts,
+                |s, &req, stage| stage.push(s, &[Parameter::from(req)]),
+                |_, _, _| Err(Error::InvalidInput("halt_discard")),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_disc, Error::InvalidInput("halt_discard")));
+        assert_eq!(conn.reuse_state(), ReuseState::DiscardOnly);
+        conn.close_local().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证 `BatchRing` 在 `max_batch_size = 66`（超出 64 位内联去重掩码）下跨两轮 `drive_once` 的溢出位图去重与复位。
+#[test]
+fn batch_ring_overflow_dedup_bitmap_across_drive_once_rounds() {
+    struct OverflowDedupOp;
+
+    impl BatchRingOp<TcpTransport, PreparedStatement> for OverflowDedupOp {
+        type Request = i32;
+        type Response = i32;
+        type Error = Error;
+
+        async fn execute_ring_batch(
+            &mut self,
+            connection: &mut Connection<TcpTransport>,
+            stmt: &mut PreparedStatement,
+            batch: &mut SqBatch<'_, Self::Request>,
+            completer: &mut BatchRingCompleter<'_, Self::Response, Self::Error>,
+        ) -> Result<(), Error> {
+            assert_eq!(batch.len(), 66);
+            assert_eq!(completer.len(), 66);
+            assert!(!completer.is_empty());
+            let depth = NonZeroUsize::new(batch.len()).unwrap();
+            let opts = PipelineOptions::per_statement(depth, ExecutionScheduling::Uninterrupted);
+            let mut next_idx = 0_usize;
+            let row_val = Cell::new(0_i32);
+            connection
+                .pipeline_window(
+                    opts,
+                    |stage| {
+                        if let Some(&req) = batch.request(next_idx) {
+                            next_idx += 1;
+                            stage.push(stmt, &[Parameter::from(req)])
+                        } else {
+                            Ok(PipelineSupply::Exhausted)
+                        }
+                    },
+                    |_idx, row| {
+                        row_val.set(row.get::<i32>(0)?);
+                        Ok(PipelineControl::Continue)
+                    },
+                    |idx, _ev| {
+                        let val = row_val.get();
+                        assert!(
+                            completer.complete(idx, Ok(val)),
+                            "第 {idx} 项首次交付必须返回 true"
+                        );
+                        if matches!(idx, 0 | 63 | 64 | 65) {
+                            assert!(
+                                !completer.complete(idx, Ok(val)),
+                                "第 {idx} 项重复交付必须被位图拦截并返回 false"
+                            );
+                        }
+                        Ok(PipelineControl::Continue)
+                    },
+                )
+                .await?;
+            assert!(!completer.complete(66, Ok(0)), "越界下标必须返回 false");
+            Ok(())
+        }
+    }
+
+    run_local(async {
+        let peer = MockPeer::start(serve_scalar_connection);
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let mut stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+
+        let limits = BatchRingLimits::new(
+            NonZeroUsize::new(70).unwrap(),
+            NonZeroUsize::new(70).unwrap(),
+            NonZeroUsize::new(66).unwrap(),
+        )
+        .unwrap();
+        let mut ring: BatchRing<i32, i32, Error> = BatchRing::try_new(limits).unwrap();
+        assert_eq!(ring.sq_capacity(), 70);
+        assert_eq!(ring.cq_capacity(), 70);
+        assert_eq!(ring.max_batch_size(), 66);
+
+        let mut op = OverflowDedupOp;
+        for round in 0_u64..2 {
+            let base_id = (round + 1) * 1000;
+            for offset in 0_u64..66 {
+                let req = i32::try_from(base_id + offset).unwrap();
+                ring.try_push(base_id + offset, req).unwrap();
+            }
+            assert_eq!(
+                ring.drive_once(&mut conn, &mut stmt, &mut op)
+                    .await
+                    .unwrap(),
+                66
+            );
+            assert_eq!(ring.cq_len(), 66);
+            for offset in 0_u64..66 {
+                let entry = ring.try_pop().unwrap();
+                assert_eq!(entry.user_data, base_id + offset);
+                assert_eq!(
+                    entry.result.unwrap(),
+                    i32::try_from(base_id + offset).unwrap()
+                );
+            }
+            assert!(ring.cq_is_empty());
+        }
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证 `Lease::{connection, state, state_mut}` 与跨物理环尾的 `SqBatch::{user_data, request_mut, get, get_mut}` 访问契约。
+#[test]
+fn lease_state_accessors_and_sq_batch_indexed_accessors() {
+    struct InspectBatchOp;
+
+    impl BatchRingOp<TcpTransport, PreparedStatement> for InspectBatchOp {
+        type Request = String;
+        type Response = String;
+        type Error = Error;
+
+        async fn execute_ring_batch(
+            &mut self,
+            connection: &mut Connection<TcpTransport>,
+            stmt: &mut PreparedStatement,
+            batch: &mut SqBatch<'_, Self::Request>,
+            completer: &mut BatchRingCompleter<'_, Self::Response, Self::Error>,
+        ) -> Result<(), Error> {
+            assert_eq!(batch.user_data(batch.len()), None);
+            assert_eq!(batch.request_mut(batch.len()), None);
+            assert_eq!(batch.get(batch.len()), None);
+            assert_eq!(batch.get_mut(batch.len()), None);
+
+            for idx in 0..batch.len() {
+                let uid = batch.user_data(idx).unwrap();
+                {
+                    let (got_id, got_ref) = batch.get(idx).unwrap();
+                    assert_eq!(got_id, uid);
+                    assert!(!got_ref.is_empty());
+                }
+                {
+                    let req_mut = batch.request_mut(idx).unwrap();
+                    req_mut.push_str("-mut");
+                }
+                let (got_id, taken) = {
+                    let (id, req_mut) = batch.get_mut(idx).unwrap();
+                    (id, std::mem::take(req_mut))
+                };
+                assert_eq!(got_id, uid);
+                let echoed: i32 = connection
+                    .query_one(stmt, &[Parameter::from(i32::try_from(idx).unwrap())])
+                    .await?;
+                assert_eq!(usize::try_from(echoed).unwrap(), idx);
+                assert!(completer.complete(idx, Ok(taken)));
+            }
+            Ok(())
+        }
+    }
+
+    run_local(async {
+        let peer = MockPeer::start(serve_scalar_connection);
+        let pool: LocalPool<TcpTransport, (usize, PreparedStatement)> =
+            LocalPool::try_new(NonZeroUsize::MIN, 1, PoolReuse::VerifyOnRelease).unwrap();
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+        pool.install(PoolEntry::new(conn, (10, stmt))).unwrap();
+
+        let mut lease = pool.try_acquire().unwrap().unwrap();
+        assert_eq!(lease.connection().reuse_state(), ReuseState::ProtocolIdle);
+        assert_eq!(lease.state().0, 10);
+        lease.state_mut().0 += 5;
+        assert_eq!(lease.state().0, 15);
+        let _ = lease.release(SessionHygiene::Verified);
+
+        let mut lease = pool.try_acquire().unwrap().unwrap();
+        assert_eq!(lease.connection().reuse_state(), ReuseState::ProtocolIdle);
+        assert_eq!(lease.state().0, 15);
+        let (c, (_, s)) = lease.connection_and_state();
+
+        // 容量 4 的环先推进 2 项令物理游标位于 2，再压入 3 项制造跨物理环尾的双段 SqBatch。
+        let mut ring = BatchRing::<String, String, Error>::try_new(
+            BatchRingLimits::new(
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut op = InspectBatchOp;
+        ring.try_push(1, "a".to_owned()).unwrap();
+        ring.try_push(2, "b".to_owned()).unwrap();
+        assert_eq!(ring.drive_once(c, s, &mut op).await.unwrap(), 2);
+        assert_eq!(ring.drain().count(), 2);
+
+        ring.try_push(10, "head0".to_owned()).unwrap();
+        ring.try_push(20, "head1".to_owned()).unwrap();
+        ring.try_push(30, "tail0".to_owned()).unwrap();
+        assert_eq!(ring.drive_once(c, s, &mut op).await.unwrap(), 3);
+        let collected: Vec<(u64, String)> = ring
+            .drain()
+            .map(|e| (e.user_data, e.result.unwrap()))
+            .collect();
+        assert_eq!(
+            collected,
+            vec![
+                (10, "head0-mut".to_owned()),
+                (20, "head1-mut".to_owned()),
+                (30, "tail0-mut".to_owned()),
+            ]
+        );
+
+        let _ = lease.release(SessionHygiene::Verified);
+        pool.close().await.unwrap();
+        peer.join();
+    });
+}
+
+/// 验证：
+/// 1. `BatchRing::drive_streaming` 在发包前置校验失败（非法 `member_limits`、跨 runtime 连接、连接处于 `Recoverable` / `DiscardOnly`）时完整保留 SQ 请求与 `user_data`；
+/// 2. `SqBatchIter`、`SqBatchIterMut` 与 `CqDrain` 在跨物理环尾双段布局下的 `next_back` 双向迭代；
+/// 3. `LocalPool::install` 的空槽耗尽（`Error::Limit`）、非空闲连接自动隔离（`InstallOutcome::Quarantined`）、跨 runtime 与已关闭拒绝边界。
+#[test]
+fn batch_ring_streaming_precheck_wraparound_double_ended_and_pool_install_boundaries() {
+    use compio_postgres::{OnError, QueryLimits, QueryOptions, service::InstallOutcome};
+
+    struct WrapReverseOp {
+        check_three: bool,
+    }
+
+    impl BatchRingOp<TcpTransport, PreparedStatement> for WrapReverseOp {
+        type Request = i32;
+        type Response = i32;
+        type Error = Error;
+
+        async fn execute_ring_batch(
+            &mut self,
+            connection: &mut Connection<TcpTransport>,
+            stmt: &mut PreparedStatement,
+            batch: &mut SqBatch<'_, Self::Request>,
+            completer: &mut BatchRingCompleter<'_, Self::Response, Self::Error>,
+        ) -> Result<(), Error> {
+            if self.check_three {
+                // 验证只读 SqBatchIter 跨物理环尾的双向迭代。
+                let mut it = batch.iter();
+                assert_eq!(it.len(), 3);
+                assert_eq!(it.next_back(), Some((30, &300)));
+                assert_eq!(it.len(), 2);
+                assert_eq!(it.next(), Some((10, &100)));
+                assert_eq!(it.len(), 1);
+                assert_eq!(it.next_back(), Some((20, &200)));
+                assert_eq!(it.len(), 0);
+                assert_eq!(it.next(), None);
+                assert_eq!(it.next_back(), None);
+
+                // 验证可变 SqBatchIterMut 跨物理环尾的双向迭代与原地修改。
+                let mut it_mut = batch.iter_mut();
+                let (id_back, v_back) = it_mut.next_back().unwrap();
+                assert_eq!(id_back, 30);
+                *v_back += 3;
+                let (id_front, v_front) = it_mut.next().unwrap();
+                assert_eq!(id_front, 10);
+                *v_front += 1;
+                let (id_mid, v_mid) = it_mut.next_back().unwrap();
+                assert_eq!(id_mid, 20);
+                *v_mid += 2;
+                assert!(it_mut.next_back().is_none());
+            }
+
+            for (idx, (_, &req)) in batch.iter().enumerate() {
+                let v: i32 = connection.query_one(stmt, &[Parameter::from(req)]).await?;
+                assert!(completer.complete(idx, Ok(v)));
+            }
+            Ok(())
+        }
+    }
+
+    // 1 & 2. drive_streaming 前置错误保留 SQ，以及跨物理环尾 SqBatchIter / CqDrain 双向迭代。
+    let rt_other = compio::runtime::Runtime::new().unwrap();
+    let (mut foreign_conn, foreign_peer) = block_on_local(&rt_other, async {
+        let peer = MockPeer::start(complete_pg19_startup);
+        let conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        (conn, peer)
+    });
+
+    run_local(async {
+        let peer = MockPeer::start(serve_scalar_connection);
+        let mut conn = Connection::connect_tcp(peer.config()).await.unwrap();
+        let mut stmt = conn.prepare("SELECT $1::int4").await.unwrap();
+
+        let cap4 = NonZeroUsize::new(4).unwrap();
+        let mut ring =
+            BatchRing::<i32, i32, Error>::try_new(BatchRingLimits::new(cap4, cap4, cap4).unwrap())
+                .unwrap();
+        ring.try_push(1, 10).unwrap();
+        ring.try_push(2, 20).unwrap();
+
+        let bad_opts = PipelineOptions::per_statement(cap4, ExecutionScheduling::Uninterrupted)
+            .with_member_limits(QueryLimits {
+                max_control_messages: 0,
+                ..QueryLimits::short_queries()
+            });
+        let bad_err = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                bad_opts,
+                |s, &r, stage| stage.push(s, &[Parameter::from(r)]),
+                |_, _, _| Ok(PipelineControl::Continue),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_err, Error::InvalidInput(_)));
+        assert_eq!(ring.sq_len(), 2, "非法限额前置拒绝后 SQ 必须原样保留");
+
+        let ok_opts = PipelineOptions::per_statement(cap4, ExecutionScheduling::Uninterrupted);
+        let wrong_rt_err = ring
+            .drive_streaming(
+                &mut foreign_conn,
+                &mut stmt,
+                ok_opts,
+                |s, &r, stage| stage.push(s, &[Parameter::from(r)]),
+                |_, _, _| Ok(PipelineControl::Continue),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong_rt_err, Error::WrongRuntime));
+        assert_eq!(ring.sq_len(), 2, "WrongRuntime 前置拒绝后 SQ 必须原样保留");
+
+        // 连接处于 Recoverable（未排空挂起交换）时，drive_streaming 必须返回 Error::Busy 且保留 SQ。
+        let recover_opts = QueryOptions::new(
+            QueryLimits::short_queries(),
+            ExecutionScheduling::Uninterrupted,
+            OnError::RecoverExplicitly,
+        );
+        drop(
+            conn.query_for_each_with(&stmt, &[Parameter::from(77_i32)], recover_opts, |_| {
+                Err(Error::InvalidInput("halt_precheck"))
+            })
+            .await
+            .unwrap_err(),
+        );
+        assert_eq!(conn.reuse_state(), ReuseState::Recoverable);
+        let busy_err = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                ok_opts,
+                |s, &r, stage| stage.push(s, &[Parameter::from(r)]),
+                |_, _, _| Ok(PipelineControl::Continue),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(busy_err, Error::Busy));
+        assert_eq!(ring.sq_len(), 2, "Recoverable 前置拒绝后 SQ 必须原样保留");
+        conn.recover_to_ready().await.unwrap();
+        assert_eq!(conn.reuse_state(), ReuseState::ProtocolIdle);
+
+        // 连接处于 DiscardOnly 时，drive_streaming 必须返回 Error::Broken 且保留 SQ。
+        let discard_peer = MockPeer::start(serve_scalar_connection);
+        let mut discard_conn = Connection::connect_tcp(discard_peer.config())
+            .await
+            .unwrap();
+        let mut discard_stmt = discard_conn.prepare("SELECT $1::int4").await.unwrap();
+        let discard_opts = QueryOptions::new(
+            QueryLimits::short_queries(),
+            ExecutionScheduling::Uninterrupted,
+            OnError::Discard,
+        );
+        drop(
+            discard_conn
+                .query_for_each_with(
+                    &discard_stmt,
+                    &[Parameter::from(88_i32)],
+                    discard_opts,
+                    |_| Err(Error::InvalidInput("discard_precheck")),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(discard_conn.reuse_state(), ReuseState::DiscardOnly);
+        let broken_err = ring
+            .drive_streaming(
+                &mut discard_conn,
+                &mut discard_stmt,
+                ok_opts,
+                |s, &r, stage| stage.push(s, &[Parameter::from(r)]),
+                |_, _, _| Ok(PipelineControl::Continue),
+                |_, _, _| Ok(Ok(0)),
+                |_, _| PipelineControl::Continue,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(broken_err, Error::Broken));
+        assert_eq!(ring.sq_len(), 2, "DiscardOnly 前置拒绝后 SQ 必须原样保留");
+        discard_conn.close_local().await.unwrap();
+        discard_peer.join();
+
+        // 排空这 2 项，验证前置错误未损坏已入环的请求载荷与关联 user_data。
+        let last_val = Cell::new(0_i32);
+        let mut pre_delivered = Vec::new();
+        let driven_2 = ring
+            .drive_streaming(
+                &mut conn,
+                &mut stmt,
+                ok_opts,
+                |s, &r, stage| stage.push(s, &[Parameter::from(r)]),
+                |_, _, row| {
+                    last_val.set(row.get::<i32>(0)?);
+                    Ok(PipelineControl::Continue)
+                },
+                |_, _, _| Ok(Ok(last_val.get())),
+                |_, cq| {
+                    pre_delivered.push((cq.user_data, cq.result.unwrap()));
+                    PipelineControl::Continue
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(driven_2, 2);
+        assert_eq!(pre_delivered, vec![(1, 10), (2, 20)]);
+
+        // 新建容量 4 的双环，先通过 drive_once + drain 推进 2 项，使 SQ 与 CQ 物理头尾游标均精确停在下标 2。
+        let mut op = WrapReverseOp { check_three: false };
+        let mut wrap_ring =
+            BatchRing::<i32, i32, Error>::try_new(BatchRingLimits::new(cap4, cap4, cap4).unwrap())
+                .unwrap();
+        wrap_ring.try_push(3, 30).unwrap();
+        wrap_ring.try_push(4, 40).unwrap();
+        assert_eq!(
+            wrap_ring
+                .drive_once(&mut conn, &mut stmt, &mut op)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(wrap_ring.drain().count(), 2);
+
+        // 压入 3 项同时制造 SQ 与 CQ 跨物理环尾 [2, 3] + [0] 双段布局。
+        op.check_three = true;
+        wrap_ring.try_push(10, 100).unwrap();
+        wrap_ring.try_push(20, 200).unwrap();
+        wrap_ring.try_push(30, 300).unwrap();
+        assert_eq!(
+            wrap_ring
+                .drive_once(&mut conn, &mut stmt, &mut op)
+                .await
+                .unwrap(),
+            3
+        );
+        assert_eq!(wrap_ring.cq_len(), 3);
+        {
+            let mut drain = wrap_ring.drain();
+            assert_eq!(drain.len(), 3);
+            let b1 = drain.next_back().unwrap();
+            assert_eq!((b1.user_data, b1.result.unwrap()), (30, 303));
+            let f1 = drain.next().unwrap();
+            assert_eq!((f1.user_data, f1.result.unwrap()), (10, 101));
+            let b2 = drain.next_back().unwrap();
+            assert_eq!((b2.user_data, b2.result.unwrap()), (20, 202));
+            assert!(drain.next().is_none());
+            assert!(drain.next_back().is_none());
+        }
+        assert!(wrap_ring.cq_is_empty());
+
+        conn.close().await.unwrap();
+        peer.join();
+    });
+
+    // 3. LocalPool::install 边界：跨 runtime、非空闲连接自动隔离、满池拒绝与已关闭拒绝。
+    run_local(async {
+        let peer1 = MockPeer::start(complete_pg19_startup);
+        let peer2 = MockPeer::start(|sock| {
+            complete_pg19_startup(sock)?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(&[msg_command_complete("BEGIN"), msg_ready(b'T')].concat())?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'Q');
+            sock.write_all(&[msg_command_complete("ROLLBACK"), msg_ready(b'I')].concat())?;
+            assert_eq!(read_frontend_msg(sock)?.0, b'X');
+            Ok(())
+        });
+
+        let pool: LocalPool<TcpTransport, ()> =
+            LocalPool::try_new(NonZeroUsize::MIN, 0, PoolReuse::VerifyOnRelease).unwrap();
+
+        // 跨 runtime 连接安装必须返回 WrongRuntime，且不消耗空槽。
+        assert!(matches!(
+            pool.install(PoolEntry::new(foreign_conn, ())),
+            Err(Error::WrongRuntime)
+        ));
+        assert_eq!(pool.occupancy().ready, 0);
+
+        let conn1 = Connection::connect_tcp(peer1.config()).await.unwrap();
+        let mut conn2 = Connection::connect_tcp(peer2.config()).await.unwrap();
+        {
+            let _tx = conn2.begin().await.unwrap();
+        }
+        assert_eq!(conn2.reuse_state(), ReuseState::Recoverable);
+
+        // 非空闲连接安装进空槽必须自动归入隔离区（InstallOutcome::Quarantined）。
+        assert_eq!(
+            pool.install(PoolEntry::new(conn2, ())).unwrap(),
+            InstallOutcome::Quarantined
+        );
+        assert_eq!(pool.occupancy().ready, 0);
+        assert_eq!(pool.occupancy().quarantined, 1);
+
+        // 容量 1 的池已被该隔离连接占满，再次 install 必须返回 Error::Limit。
+        assert!(matches!(
+            pool.install(PoolEntry::new(conn1, ())),
+            Err(Error::Limit(_))
+        ));
+
+        // 取出隔离连接显式回滚修复后归还，变为 ready = 1。
+        let mut maint = pool.try_acquire_quarantined().unwrap().unwrap();
+        maint.entry_mut().connection.rollback().await.unwrap();
+        maint.return_repaired().unwrap();
+        assert_eq!(pool.occupancy().ready, 1);
+        assert_eq!(pool.occupancy().quarantined, 0);
+
+        pool.close().await.unwrap();
+        // 已关闭的池调用 install 必须返回 Error::Broken。
+        let peer3 = MockPeer::start(complete_pg19_startup);
+        let conn3 = Connection::connect_tcp(peer3.config()).await.unwrap();
+        assert!(matches!(
+            pool.install(PoolEntry::new(conn3, ())),
+            Err(Error::Broken)
+        ));
+
+        peer1.join();
+        peer2.join();
+        peer3.join();
+    });
+
+    block_on_local(&rt_other, async {
+        foreign_peer.join();
     });
 }

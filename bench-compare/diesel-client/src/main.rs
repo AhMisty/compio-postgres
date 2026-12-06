@@ -1,30 +1,33 @@
 //! diesel-async（AsyncPgConnection 与 deadpool 池化）对照基准客户端。
-#![cfg_attr(not(any(test, feature = "alloc-stats")), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     forbid(
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason,
         clippy::unwrap_used,
+        clippy::unwrap_in_result,
         clippy::expect_used,
         clippy::panic,
+        clippy::panic_in_result_fn,
+        clippy::unreachable,
         clippy::indexing_slicing,
+        clippy::missing_asserts_for_indexing,
         clippy::todo,
         clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_in_result,
         clippy::dbg_macro,
         clippy::exit,
-        clippy::mem_forget
+        clippy::mem_forget,
+        clippy::empty_drop,
+        clippy::infinite_loop,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block
     )
 )]
 
-#[path = "../../common/latency.rs"]
-mod latency;
-#[path = "../../common/pqc_tls.rs"]
-mod pqc_tls;
-#[path = "../../common/tokio_login.rs"]
-mod tokio_login;
-#[path = "../../common/tokio_snapshot.rs"]
-mod tokio_snapshot;
+use bench_common::{latency, pqc_tls, tokio_login, tokio_snapshot};
 
 #[cfg(feature = "libpq-copy")]
 mod native_copy;
@@ -57,8 +60,8 @@ use diesel_async::pooled_connection::{
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use latency::{
     CSV_HEADER, MeasurementClock, RunConfig, RunWindow, SharedQuota, ThreadLocalLatencyCollector,
-    Workload, diff_process, elapsed_nanos, env_string, record_thread_local, sample_process,
-    tls_settings, write_key, write_rows,
+    Workload, diff_process, duration_nanos, elapsed_nanos, env_string, record_thread_local,
+    sample_process, tls_settings, write_key, write_rows,
 };
 use tokio::sync::Barrier;
 use tokio_postgres::{NoTls, config::ChannelBinding, tls::MakeTlsConnect};
@@ -107,7 +110,7 @@ enum Endpoint {
 struct LoginConfig {
     endpoint: Endpoint,
     pg: tokio_postgres::Config,
-    tls: Option<(String, MakeRustlsConnect)>,
+    tls: Option<(String, MakeRustlsConnect, Arc<pqc_tls::Mlkem1024Verifier>)>,
 }
 
 impl LoginConfig {
@@ -137,7 +140,9 @@ impl LoginConfig {
         let host = env_string("CPG_HOST", "127.0.0.1");
         let port = env_string("CPG_PORT", "5432")
             .parse::<u16>()
-            .map_err(|_| "无效的数据库端口")?;
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or("无效的数据库端口")?;
         let endpoint = (host.as_str(), port)
             .to_socket_addrs()
             .map_err(|_| "无法解析数据库端点")?
@@ -145,10 +150,10 @@ impl LoginConfig {
             .ok_or("数据库端点为空")?;
         let tls = if tls {
             let (name, pem) = tls_settings().map_err(|_| "无法读取 TLS 配置")?;
-            let config = pqc_tls::build_pure_pqc_client_config(&pem)?;
+            let (config, verifier) = pqc_tls::build_pure_pqc_client_config_verified(&pem)?;
             pg.ssl_mode(tokio_postgres::config::SslMode::Require)
                 .channel_binding(ChannelBinding::Require);
-            Some((name, MakeRustlsConnect::new(config)))
+            Some((name, MakeRustlsConnect::new(config), verifier))
         } else {
             pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
             None
@@ -189,7 +194,7 @@ impl LoginConfig {
                 socket
                     .set_nodelay(true)
                     .map_err(|_| "无法设置 TCP_NODELAY")?;
-                if let Some((name, connector)) = &self.tls {
+                if let Some((name, connector, verifier)) = &self.tls {
                     let tls = MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(
                         &mut connector.clone(),
                         name,
@@ -200,6 +205,11 @@ impl LoginConfig {
                         .connect_raw(socket, tls)
                         .await
                         .map_err(|_| "TLS 登录失败")?;
+                    if let Err(err) = verifier.verify_handshake() {
+                        drop(client);
+                        drop(connection.await);
+                        return Err(err);
+                    }
                     (client, tokio::spawn(connection))
                 } else {
                     let (client, connection) = self
@@ -343,9 +353,13 @@ async fn async_main(config: &RunConfig) -> Result<RunWindow, String> {
         lanes.extend((0..total_tasks).map(|_| Lane::Pool(pool.clone())));
     } else {
         for _ in 0..config.connections {
-            let (conn, driver) = settings.connect().await?;
+            let (mut conn, driver) = settings.connect().await?;
             direct_drivers.push(driver);
             if config.workload == Workload::Write {
+                match update_balance(0).get_result::<(i64, i32)>(&mut conn).await {
+                    Ok(_) | Err(diesel::result::Error::NotFound) => {}
+                    Err(_) => return Err("diesel 预热写语句缓存失败".to_owned()),
+                }
                 lanes.push(Lane::Write(Box::new(conn)));
             } else {
                 // 在派生任务前填充连接自身的语句缓存。每个任务只保留一个未完成查询，
@@ -397,8 +411,8 @@ async fn async_main(config: &RunConfig) -> Result<RunWindow, String> {
             let dl = Instant::now() + Duration::from_secs(seconds);
             let hard = Instant::now() + Duration::from_secs(max_seconds);
             let mut count = 0_u64;
+            let mut start = Instant::now();
             loop {
-                let start = Instant::now();
                 if !lane_quota.should_continue_at(start, dl, hard, count) {
                     break;
                 }
@@ -411,7 +425,9 @@ async fn async_main(config: &RunConfig) -> Result<RunWindow, String> {
                     return Err(err);
                 }
                 count += 1;
-                record_thread_local(elapsed_nanos(start));
+                let finished = Instant::now();
+                record_thread_local(duration_nanos(start, finished));
+                start = finished;
             }
             end_gate.finish().await;
             let bytes = if matches!(lane, Lane::Write(_)) {

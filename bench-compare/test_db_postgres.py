@@ -61,6 +61,17 @@ class IndicatorTests(unittest.TestCase):
             self.assertEqual(sampler.sample(), pg.empty_sample("unavailable"))
             self.assertIsNone(sampler.backend_pid)
 
+    def test_reset_copy_out_table_validates_rows_and_emits_freeze_checkpoint(self):
+        ddl = pg.reset_copy_out_table(200_000)
+        self.assertIn("DROP TABLE IF EXISTS cpg_bench_copy_out;", ddl)
+        self.assertIn("CREATE TABLE cpg_bench_copy_out (id int4 NOT NULL, tag text NOT NULL, payload text NOT NULL);", ddl)
+        self.assertIn("generate_series(1, 200000)", ddl)
+        self.assertIn("VACUUM (FREEZE, ANALYZE) cpg_bench_copy_out;", ddl)
+        self.assertTrue(ddl.endswith("CHECKPOINT;"))
+        for invalid in (0, -1, True, False, "200000", "1); DROP TABLE x; --", 1.5):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                pg.reset_copy_out_table(invalid)
+
 
 @unittest.skipUnless(os.environ.get("CPG_TEST_DB_POSTGRES") in ("1", "native"), "需要显式启用 PG19 真库夹具")
 class PostgresLiveTests(unittest.TestCase):
@@ -78,7 +89,7 @@ class PostgresLiveTests(unittest.TestCase):
         env = dict(os.environ)
         if not shutil.which("postgres") and Path("/usr/lib/postgresql/19/bin/postgres").is_file():
             env["PATH"] = f"/usr/lib/postgresql/19/bin:{env.get('PATH', '')}"
-        version = subprocess.check_output(["postgres", "--version"], env=env, text=True)
+        version = subprocess.check_output(["postgres", "--version"], env=env, text=True, encoding="utf-8")
         if not version.startswith("postgres (PostgreSQL) 19."):
             raise RuntimeError("原生夹具需要 PostgreSQL 19 工具")
         as_root = hasattr(os, "geteuid") and os.geteuid() == 0
@@ -118,7 +129,7 @@ class PostgresLiveTests(unittest.TestCase):
         ident = subprocess.check_output(
             ["docker", "run", "--pull=never", "--rm", "-d", "--network", "none", "-e", "POSTGRES_PASSWORD",
              image(), "-c", "track_io_timing=on", "-c", "track_wal_io_timing=on", "-c", "deadlock_timeout=100ms"],
-            env=env, text=True, stderr=subprocess.DEVNULL).strip()
+            env=env, text=True, encoding="utf-8", stderr=subprocess.DEVNULL).strip()
         if not re.fullmatch(r"[0-9a-f]{64}", ident):
             raise RuntimeError("无法识别本次测试的容器")
         cls.addClassCleanup(subprocess.run, ["docker", "stop", "-t", "4", ident],
@@ -137,11 +148,12 @@ class PostgresLiveTests(unittest.TestCase):
     @classmethod
     def sql(cls, statements, check=True):
         return subprocess.run([*cls.base, "-XqAtw", "-v", "ON_ERROR_STOP=1"], input=statements,
-                              text=True, capture_output=True, check=check, timeout=15).stdout
+                              text=True, encoding="utf-8", capture_output=True, check=check, timeout=15).stdout
 
     def session(self):
         proc = subprocess.Popen([*self.base, "-XqAtw", "-v", "ON_ERROR_STOP=1"],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, encoding="utf-8")
         def close():
             proc.stdin.close()
             try:
@@ -231,10 +243,12 @@ class PostgresLiveTests(unittest.TestCase):
     def test_target_expression_matches_client_and_distinguishes_databases(self):
         provision = Path(__file__).with_name("provision-role.sql").read_text(encoding="utf-8")
         self.sql("CREATE ROLE cpg LOGIN;\n" + provision)
-        expr = subprocess.check_output([sys.executable, "-B", pg.__file__, "--target-expression"], text=True).strip()
+        expr = subprocess.check_output([sys.executable, "-B", pg.__file__, "--target-expression"],
+                                       text=True, encoding="utf-8").strip()
         self.assertEqual(expr, pg.TARGET_EXPR)
         self.assertEqual(len(expr.splitlines()), 1)
-        query = subprocess.check_output([sys.executable, "-B", pg.__file__, "--baseline-query"], text=True).strip()
+        query = subprocess.check_output([sys.executable, "-B", pg.__file__, "--baseline-query"],
+                                        text=True, encoding="utf-8").strip()
         self.assertEqual(query, pg.BASELINE_SQL.strip())
         self.assertEqual(self.sql(query).strip(), "")  # 本夹具仅启用本地 Unix 套接字明文连接。
         restricted = "SET ROLE cpg; SET jit=on;"

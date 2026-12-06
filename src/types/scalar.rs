@@ -7,9 +7,11 @@ use std::{
     str::FromStr,
 };
 
+#[cfg(feature = "uuid")]
+use super::value_storage;
 use super::{
     CodecError, Decode, EncodedValue, Format, Oid, Parameter, RawValue, TypedParameter, add_length,
-    err_invalid, value_storage,
+    err_invalid,
 };
 
 /// 8 字节对象标识（PostgreSQL 19 新增 `oid8`，OID 6437）。
@@ -315,7 +317,7 @@ macro_rules! define_reg_type {
                 let bytes = value.non_null(&[Oid::$oid], true)?;
                 let chunk: [u8; 4] = bytes
                     .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid reg* binary length"))?;
+                    .map_err(|_| err_invalid("invalid reg* binary length"))?;
                 Ok(Self(u32::from_be_bytes(chunk)))
             }
         }
@@ -339,57 +341,57 @@ macro_rules! define_reg_type {
 }
 
 define_reg_type!(
-    /// `regproc`（OID 24）。
+    /// PostgreSQL 函数对象标识类型 `regproc`（OID 24）。
     RegProc,
     REGPROC
 );
 define_reg_type!(
-    /// `regprocedure`（OID 2202）。
+    /// PostgreSQL 带参数签名的函数对象标识类型 `regprocedure`（OID 2202）。
     RegProcedure,
     REGPROCEDURE
 );
 define_reg_type!(
-    /// `regoper`（OID 2203）。
+    /// PostgreSQL 操作符对象标识类型 `regoper`（OID 2203）。
     RegOper,
     REGOPER
 );
 define_reg_type!(
-    /// `regoperator`（OID 2204）。
+    /// PostgreSQL 带操作数签名的操作符对象标识类型 `regoperator`（OID 2204）。
     RegOperator,
     REGOPERATOR
 );
 define_reg_type!(
-    /// `regclass`（OID 2205）。
+    /// PostgreSQL 关系（表、索引、序列或视图）对象标识类型 `regclass`（OID 2205）。
     RegClass,
     REGCLASS
 );
 define_reg_type!(
-    /// `regtype`（OID 2206）。
+    /// PostgreSQL 数据类型对象标识类型 `regtype`（OID 2206）。
     RegType,
     REGTYPE
 );
 define_reg_type!(
-    /// `regconfig`（OID 3734）。
+    /// PostgreSQL 全文检索配置对象标识类型 `regconfig`（OID 3734）。
     RegConfig,
     REGCONFIG
 );
 define_reg_type!(
-    /// `regdictionary`（OID 3769）。
+    /// PostgreSQL 全文检索词典对象标识类型 `regdictionary`（OID 3769）。
     RegDictionary,
     REGDICTIONARY
 );
 define_reg_type!(
-    /// `regnamespace`（OID 4089）。
+    /// PostgreSQL 模式（命名空间）对象标识类型 `regnamespace`（OID 4089）。
     RegNamespace,
     REGNAMESPACE
 );
 define_reg_type!(
-    /// `regrole`（OID 4096）。
+    /// PostgreSQL 角色（用户或组）对象标识类型 `regrole`（OID 4096）。
     RegRole,
     REGROLE
 );
 define_reg_type!(
-    /// `regcollation`（OID 4191）。
+    /// PostgreSQL 排序规则对象标识类型 `regcollation`（OID 4191）。
     RegCollation,
     REGCOLLATION
 );
@@ -400,7 +402,7 @@ define_reg_type!(
 );
 
 /// PostgreSQL `inet` / `cidr` 网络地址。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Network {
     /// IP 地址（IPv4 或 IPv6）。
     address: IpAddr,
@@ -410,21 +412,73 @@ pub struct Network {
     is_cidr: bool,
 }
 
+impl PartialOrd for Network {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Network {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        match (self.address, other.address) {
+            (IpAddr::V4(_), IpAddr::V6(_)) => Ordering::Less,
+            (IpAddr::V6(_), IpAddr::V4(_)) => Ordering::Greater,
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                let a_bits = u32::from(a);
+                let b_bits = u32::from(b);
+                let common = self.prefix_len.min(other.prefix_len);
+                let mask = if common == 0 {
+                    0_u32
+                } else {
+                    !0_u32 << (32_u32.saturating_sub(u32::from(common)))
+                };
+                (a_bits & mask)
+                    .cmp(&(b_bits & mask))
+                    .then_with(|| self.prefix_len.cmp(&other.prefix_len))
+                    .then_with(|| a_bits.cmp(&b_bits))
+                    .then_with(|| self.is_cidr.cmp(&other.is_cidr))
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                let a_bits = u128::from(a);
+                let b_bits = u128::from(b);
+                let common = self.prefix_len.min(other.prefix_len);
+                let mask = if common == 0 {
+                    0_u128
+                } else {
+                    !0_u128 << (128_u32.saturating_sub(u32::from(common)))
+                };
+                (a_bits & mask)
+                    .cmp(&(b_bits & mask))
+                    .then_with(|| self.prefix_len.cmp(&other.prefix_len))
+                    .then_with(|| a_bits.cmp(&b_bits))
+                    .then_with(|| self.is_cidr.cmp(&other.is_cidr))
+            }
+        }
+    }
+}
+
 impl Network {
     /// IP 地址。
     #[must_use]
+    #[inline]
     pub const fn address(&self) -> IpAddr {
         self.address
     }
 
     /// 子网前缀长度。
     #[must_use]
+    #[inline]
     pub const fn prefix_len(&self) -> u8 {
         self.prefix_len
     }
 
     /// 是否为 CIDR 网络地址。
     #[must_use]
+    #[inline]
     pub const fn is_cidr(&self) -> bool {
         self.is_cidr
     }
@@ -436,10 +490,10 @@ impl Network {
             IpAddr::V6(_) => 128,
         };
         if prefix_len > max_bits {
-            return Err(CodecError::Invalid("network prefix length out of range"));
+            return Err(err_invalid("network prefix length out of range"));
         }
         if is_cidr && !host_bits_zero(address, prefix_len) {
-            return Err(CodecError::Invalid("CIDR value has non-zero host bits"));
+            return Err(err_invalid("CIDR value has non-zero host bits"));
         }
         Ok(Self {
             address,
@@ -484,11 +538,20 @@ pub struct MacAddress(pub [u8; 6]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MacAddress8(pub [u8; 8]);
 
-/// 零拷贝位串视图（`bit` / `varbit`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// 零拷贝位串视图（`bit` / `varbit`，先按大端位载荷比较再按有效位长度打破平局，匹配 PostgreSQL `bitcmp` 语义）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BitString<'a> {
-    bit_len: u32,
     bytes: &'a [u8],
+    bit_len: u32,
+}
+
+impl fmt::Debug for BitString<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitString")
+            .field("bit_len", &self.bit_len)
+            .field("byte_len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> BitString<'a> {
@@ -512,17 +575,19 @@ impl<'a> BitString<'a> {
                 return Err(CodecError::Invalid("bit string has non-zero trailing bits"));
             }
         }
-        Ok(Self { bit_len, bytes })
+        Ok(Self { bytes, bit_len })
     }
 
     /// 有效位长度。
     #[must_use]
+    #[inline]
     pub const fn bit_len(&self) -> u32 {
         self.bit_len
     }
 
     /// 大端位载荷，末尾未用位为零。
     #[must_use]
+    #[inline]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
     }
@@ -533,7 +598,7 @@ impl<'a> BitString<'a> {
     }
 }
 
-/// 编码 `bit` / `varbit` 二进制参数。
+/// 编码 `bit` / `varbit` 二进制参数（`<= 168` 位即 `<= 25` 字节直接栈内联，零堆分配）。
 pub fn encode_bits(
     oid: Oid,
     bit_len: u32,
@@ -548,23 +613,33 @@ pub fn encode_bits(
     }
     let bits = BitString::new(bit_len, bytes)?;
     let total = add_length(4, bits.as_bytes().len())?;
-    let mut out = value_storage(total, max_bytes)?;
+    let mut out = super::EncodedBuf::with_capacity(total, max_bytes)?;
     out.extend_from_slice(&bits.bit_len().to_be_bytes());
     out.extend_from_slice(bits.as_bytes());
-    EncodedValue::from_raw(oid, Format::Binary, Some(out), max_bytes)
+    out.into_encoded(oid, Format::Binary, max_bytes)
 }
 
 /// PostgreSQL 全文检索 `tsvector` 中的单条词位及其位置/权重字节视图。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TsLexeme<'a> {
     word: &'a str,
     /// 原始大端 `u16` 位置/权重数组字节（高 2 位为权重 A=3/B=2/C=1/D=0，低 14 位为位置 1..=16383）。
     positions_be: &'a [u8],
 }
 
+impl fmt::Debug for TsLexeme<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsLexeme")
+            .field("word_len", &self.word.len())
+            .field("positions", &self.position_count())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> TsLexeme<'a> {
     /// 借用词位的 UTF-8 文本。
     #[must_use]
+    #[inline]
     pub const fn word(&self) -> &'a str {
         self.word
     }
@@ -576,46 +651,234 @@ impl<'a> TsLexeme<'a> {
         self.positions_be.len() / 2
     }
 
-    /// 迭代 `(position, weight_char)`（位置为 1..=16383，权重为 `'A' | 'B' | 'C' | 'D'`）。
-    pub fn positions(
-        &self,
-    ) -> impl ExactSizeIterator<Item = (u16, char)>
-    + DoubleEndedIterator
-    + std::iter::FusedIterator
-    + Clone
-    + 'a {
-        self.positions_be.as_chunks::<2>().0.iter().map(|chunk| {
-            let raw = u16::from_be_bytes(*chunk);
-            let pos = raw & 0x3fff;
-            let weight = match raw >> 14 {
-                3 => 'A',
-                2 => 'B',
-                1 => 'C',
-                _ => 'D',
-            };
-            (pos, weight)
-        })
+    /// 不可失败地迭代 `(position, weight_char)`（位置为 `1..=16383`，权重为 `'A' | 'B' | 'C' | 'D'`）。
+    #[must_use]
+    #[inline]
+    pub const fn positions(&self) -> TsPositions<'a> {
+        TsPositions {
+            positions_be: self.positions_be,
+        }
     }
 }
 
+/// [`TsLexeme`] 位置与权重条目的不可失败精确长度迭代器。
+#[derive(Clone)]
+pub struct TsPositions<'a> {
+    positions_be: &'a [u8],
+}
+
+impl fmt::Debug for TsPositions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsPositions")
+            .field("remaining", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[inline]
+const fn decode_ts_position(chunk: [u8; 2]) -> (u16, char) {
+    let raw = u16::from_be_bytes(chunk);
+    let pos = raw & 0x3fff;
+    let weight = match raw >> 14 {
+        3 => 'A',
+        2 => 'B',
+        1 => 'C',
+        _ => 'D',
+    };
+    (pos, weight)
+}
+
+impl Iterator for TsPositions<'_> {
+    type Item = (u16, char);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&chunk, rest) = self.positions_be.split_first_chunk::<2>()?;
+        self.positions_be = rest;
+        Some(decode_ts_position(chunk))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(skip_bytes) = n.checked_mul(2) else {
+            self.positions_be = &[];
+            return None;
+        };
+        let Some(rest) = self.positions_be.get(skip_bytes..) else {
+            self.positions_be = &[];
+            return None;
+        };
+        self.positions_be = rest;
+        self.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.positions_be.len() / 2;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for TsPositions<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (rest, &chunk) = self.positions_be.split_last_chunk::<2>()?;
+        self.positions_be = rest;
+        Some(decode_ts_position(chunk))
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(skip_bytes) = n.checked_mul(2) else {
+            self.positions_be = &[];
+            return None;
+        };
+        let Some(keep_len) = self.positions_be.len().checked_sub(skip_bytes) else {
+            self.positions_be = &[];
+            return None;
+        };
+        let Some(rest) = self.positions_be.get(..keep_len) else {
+            self.positions_be = &[];
+            return None;
+        };
+        self.positions_be = rest;
+        self.next_back()
+    }
+}
+
+impl ExactSizeIterator for TsPositions<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.positions_be.len() / 2
+    }
+}
+
+impl std::iter::FusedIterator for TsPositions<'_> {}
+
 /// PostgreSQL 全文检索 `tsvector` 借用视图（同时支持文本与二进制线格式）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TsVector<'a> {
     /// 文本格式 `tsvector` 字符串。
     Text(&'a str),
     /// 已整帧校验的二进制 `tsvector` 视图。
-    Binary(TsVectorIter<'a>),
+    Binary(BinaryTsVector<'a>),
 }
 
 impl<'a> TsVector<'a> {
     /// 若为二进制视图，返回不可失败的词位迭代器；文本格式返回 `None`。
     #[must_use]
     #[inline]
-    pub fn binary_lexemes(&self) -> Option<TsVectorIter<'a>> {
+    pub const fn binary_lexemes(&self) -> Option<TsVectorIter<'a>> {
         match *self {
             Self::Text(_) => None,
-            Self::Binary(iter) => Some(iter),
+            Self::Binary(vec) => Some(vec.lexemes()),
         }
+    }
+
+    /// 按当前视图格式零拷贝构造 `Oid::TSVECTOR` 绑定参数。
+    #[must_use]
+    #[inline]
+    pub const fn as_parameter(self) -> Parameter<'a> {
+        match self {
+            Self::Text(s) => Parameter::tsvector(s),
+            Self::Binary(b) => Parameter::binary(Oid::TSVECTOR, b.as_bytes()),
+        }
+    }
+}
+
+impl<'a> TypedParameter<'a> for TsVector<'a> {
+    const DEFAULT_OID: Oid = Oid::TSVECTOR;
+
+    #[inline]
+    fn into_parameter(self) -> Parameter<'a> {
+        self.as_parameter()
+    }
+}
+
+impl<'a> From<TsVector<'a>> for Parameter<'a> {
+    #[inline]
+    fn from(value: TsVector<'a>) -> Self {
+        value.as_parameter()
+    }
+}
+
+/// 已整帧校验的 PostgreSQL 二进制 `tsvector` 借用视图。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BinaryTsVector<'a> {
+    lexeme_count: usize,
+    raw: &'a [u8],
+}
+
+impl fmt::Debug for BinaryTsVector<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BinaryTsVector")
+            .field("lexeme_count", &self.lexeme_count)
+            .field("byte_len", &self.raw.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> BinaryTsVector<'a> {
+    /// 词位条数。
+    #[must_use]
+    #[inline]
+    pub const fn lexeme_count(&self) -> usize {
+        self.lexeme_count
+    }
+
+    /// 词位条数（与 [`Self::lexeme_count`] 等价）。
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.lexeme_count
+    }
+
+    /// 是否不含任何词位。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.lexeme_count == 0
+    }
+
+    /// 借用包含词位条数在内的完整二进制载荷。
+    #[must_use]
+    #[inline]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    /// 返回不可失败的精确长度词位迭代器。
+    #[must_use]
+    #[inline]
+    pub const fn lexemes(&self) -> TsVectorIter<'a> {
+        let bytes = match self.raw.split_first_chunk::<4>() {
+            Some((_, body)) => body,
+            None => &[],
+        };
+        TsVectorIter {
+            bytes,
+            remaining: self.lexeme_count,
+        }
+    }
+}
+
+impl<'a> IntoIterator for BinaryTsVector<'a> {
+    type Item = TsLexeme<'a>;
+    type IntoIter = TsVectorIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.lexemes()
+    }
+}
+
+impl<'a> IntoIterator for &BinaryTsVector<'a> {
+    type Item = TsLexeme<'a>;
+    type IntoIter = TsVectorIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.lexemes()
     }
 }
 
@@ -626,15 +889,25 @@ impl<'a> TsVector<'a> {
 /// use compio_postgres::types::TsVectorIter;
 /// let iter = TsVectorIter { bytes: &[], remaining: 1 };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct TsVectorIter<'a> {
     bytes: &'a [u8],
     remaining: usize,
 }
 
+impl fmt::Debug for TsVectorIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsVectorIter")
+            .field("remaining", &self.remaining)
+            .field("byte_len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> Iterator for TsVectorIter<'a> {
     type Item = TsLexeme<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
@@ -642,15 +915,34 @@ impl<'a> Iterator for TsVectorIter<'a> {
         let cstr = CStr::from_bytes_until_nul(self.bytes).ok()?;
         let rest = self.bytes.get(cstr.to_bytes_with_nul().len()..)?;
         let (&pos_count_bytes, rest) = rest.split_first_chunk::<2>()?;
-        let pos_count = usize::from(u16::from_be_bytes(pos_count_bytes));
-        let pos_bytes_len = pos_count.checked_mul(2)?;
+        let pos_bytes_len = usize::from(u16::from_be_bytes(pos_count_bytes)) * 2;
         let (positions_be, next) = rest.split_at_checked(pos_bytes_len)?;
         self.bytes = next;
         self.remaining = self.remaining.saturating_sub(1);
         Some(TsLexeme {
-            word: cstr.to_str().unwrap_or_default(),
+            word: std::str::from_utf8(cstr.to_bytes()).unwrap_or_default(),
             positions_be,
         })
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        if n >= self.remaining {
+            self.remaining = 0;
+            self.bytes = &[];
+            return None;
+        }
+        let mut cursor = self.bytes;
+        for _ in 0..n {
+            let cstr = CStr::from_bytes_until_nul(cursor).ok()?;
+            let rest = cursor.get(cstr.to_bytes_with_nul().len()..)?;
+            let (&pos_count_bytes, rest) = rest.split_first_chunk::<2>()?;
+            let pos_bytes_len = usize::from(u16::from_be_bytes(pos_count_bytes)) * 2;
+            cursor = rest.get(pos_bytes_len..)?;
+        }
+        self.bytes = cursor;
+        self.remaining = self.remaining.saturating_sub(n);
+        self.next()
     }
 
     #[inline]
@@ -669,7 +961,7 @@ impl ExactSizeIterator for TsVectorIter<'_> {
 impl std::iter::FusedIterator for TsVectorIter<'_> {}
 
 /// PostgreSQL 全文检索 `tsquery` 借用视图（同时支持文本与二进制线格式）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TsQuery<'a> {
     /// 文本格式 `tsquery` 表达式。
     Text(&'a str),
@@ -677,22 +969,75 @@ pub enum TsQuery<'a> {
     Binary(BinaryTsQuery<'a>),
 }
 
+impl<'a> TsQuery<'a> {
+    /// 按当前视图格式零拷贝构造 `Oid::TSQUERY` 绑定参数。
+    #[must_use]
+    #[inline]
+    pub const fn as_parameter(self) -> Parameter<'a> {
+        match self {
+            Self::Text(s) => Parameter::tsquery(s),
+            Self::Binary(b) => Parameter::binary(Oid::TSQUERY, b.as_bytes()),
+        }
+    }
+}
+
+impl<'a> TypedParameter<'a> for TsQuery<'a> {
+    const DEFAULT_OID: Oid = Oid::TSQUERY;
+
+    #[inline]
+    fn into_parameter(self) -> Parameter<'a> {
+        self.as_parameter()
+    }
+}
+
+impl<'a> From<TsQuery<'a>> for Parameter<'a> {
+    #[inline]
+    fn from(value: TsQuery<'a>) -> Self {
+        value.as_parameter()
+    }
+}
+
 /// 已校验的 PostgreSQL 二进制全文查询树。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BinaryTsQuery<'a> {
     item_count: usize,
     raw: &'a [u8],
 }
 
+impl fmt::Debug for BinaryTsQuery<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BinaryTsQuery")
+            .field("item_count", &self.item_count)
+            .field("byte_len", &self.raw.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> BinaryTsQuery<'a> {
     /// 查询树节点数。
     #[must_use]
+    #[inline]
     pub const fn item_count(&self) -> usize {
         self.item_count
     }
 
+    /// 查询树节点数（与 [`Self::item_count`] 等价）。
+    #[must_use]
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.item_count
+    }
+
+    /// 查询树是否不含任何节点。
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.item_count == 0
+    }
+
     /// 借用包含节点数在内的完整二进制载荷。
     #[must_use]
+    #[inline]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.raw
     }
@@ -701,6 +1046,28 @@ impl<'a> BinaryTsQuery<'a> {
 // ============================================================================
 // 基础标量 Decode 与 Parameter / TypedParameter 实现
 // ============================================================================
+
+#[cold]
+#[inline(never)]
+fn decode_bool_text_slow(bytes: &[u8]) -> Result<bool, CodecError> {
+    if bytes.eq_ignore_ascii_case(b"t")
+        || bytes.eq_ignore_ascii_case(b"true")
+        || bytes.eq_ignore_ascii_case(b"yes")
+        || bytes.eq_ignore_ascii_case(b"on")
+        || bytes == b"1"
+    {
+        Ok(true)
+    } else if bytes.eq_ignore_ascii_case(b"f")
+        || bytes.eq_ignore_ascii_case(b"false")
+        || bytes.eq_ignore_ascii_case(b"no")
+        || bytes.eq_ignore_ascii_case(b"off")
+        || bytes == b"0"
+    {
+        Ok(false)
+    } else {
+        Err(invalid_ascii_text_error(bytes, "invalid text bool payload"))
+    }
+}
 
 impl<'a> Decode<'a> for bool {
     #[inline]
@@ -718,9 +1085,9 @@ impl<'a> Decode<'a> for bool {
                 _ => Err(err_invalid("invalid binary bool payload")),
             },
             Format::Text => match bytes {
-                b"t" | b"true" | b"TRUE" | b"1" => Ok(true),
-                b"f" | b"false" | b"FALSE" | b"0" => Ok(false),
-                _ => Err(invalid_ascii_text_error(bytes, "invalid text bool payload")),
+                b"t" => Ok(true),
+                b"f" => Ok(false),
+                _ => decode_bool_text_slow(bytes),
             },
         }
     }
@@ -904,7 +1271,42 @@ macro_rules! impl_int_scalar {
 impl_int_scalar!(i16, INT2, 2, decode_i16_text);
 impl_int_scalar!(i32, INT4, 4, decode_i32_text);
 impl_int_scalar!(i64, INT8, 8, decode_i64_text);
-impl_int_scalar!(u32, OID, 4, decode_u32_text);
+
+impl<'a> Decode<'a> for u32 {
+    #[inline]
+    fn accepts(oid: Oid, _format: Format) -> bool {
+        matches!(oid, Oid::OID | Oid::XID | Oid::CID)
+    }
+
+    #[inline]
+    fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
+        let bytes = value.non_null(&[Oid::OID, Oid::XID, Oid::CID], false)?;
+        match value.format {
+            Format::Binary => {
+                let chunk: [u8; 4] = bytes
+                    .try_into()
+                    .map_err(|_| err_invalid("invalid integer binary length"))?;
+                Ok(u32::from_be_bytes(chunk))
+            }
+            Format::Text => decode_u32_text(bytes),
+        }
+    }
+}
+
+impl TypedParameter<'_> for u32 {
+    const DEFAULT_OID: Oid = Oid::OID;
+    #[inline]
+    fn into_parameter(self) -> Parameter<'static> {
+        Parameter::inline_binary(Oid::OID, &self.to_be_bytes())
+    }
+}
+
+impl From<u32> for Parameter<'_> {
+    #[inline]
+    fn from(value: u32) -> Self {
+        value.into_parameter()
+    }
+}
 
 impl<'a> Decode<'a> for u64 {
     #[inline]
@@ -935,6 +1337,9 @@ impl<'a> Decode<'a> for Oid {
 
     #[inline]
     fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
+        if value.oid != Oid::OID {
+            return Err(super::err_wrong_type(value.oid, value.format));
+        }
         u32::decode(value).map(Self)
     }
 }
@@ -954,6 +1359,23 @@ impl From<Oid> for Parameter<'_> {
     }
 }
 
+#[inline]
+fn decode_u64_id(
+    value: RawValue<'_>,
+    expected_oid: Oid,
+    bin_err: &'static str,
+    txt_err: &'static str,
+) -> Result<u64, CodecError> {
+    let bytes = value.non_null(&[expected_oid], false)?;
+    match value.format {
+        Format::Binary => {
+            let chunk: [u8; 8] = bytes.try_into().map_err(|_| err_invalid(bin_err))?;
+            Ok(u64::from_be_bytes(chunk))
+        }
+        Format::Text => decode_u64_text(bytes, txt_err),
+    }
+}
+
 impl<'a> Decode<'a> for Oid8 {
     #[inline]
     fn accepts(oid: Oid, _format: Format) -> bool {
@@ -962,16 +1384,13 @@ impl<'a> Decode<'a> for Oid8 {
 
     #[inline]
     fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
-        let bytes = value.non_null(&[Oid::OID8], false)?;
-        match value.format {
-            Format::Binary => {
-                let chunk: [u8; 8] = bytes
-                    .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid oid8 binary length"))?;
-                Ok(Self(u64::from_be_bytes(chunk)))
-            }
-            Format::Text => decode_u64_text(bytes, "invalid oid8 text format").map(Self),
-        }
+        decode_u64_id(
+            value,
+            Oid::OID8,
+            "invalid oid8 binary length",
+            "invalid oid8 text format",
+        )
+        .map(Self)
     }
 }
 
@@ -998,16 +1417,13 @@ impl<'a> Decode<'a> for Xid8 {
 
     #[inline]
     fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
-        let bytes = value.non_null(&[Oid::XID8], false)?;
-        match value.format {
-            Format::Binary => {
-                let chunk: [u8; 8] = bytes
-                    .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid xid8 binary length"))?;
-                Ok(Self(u64::from_be_bytes(chunk)))
-            }
-            Format::Text => decode_u64_text(bytes, "invalid xid8 text format").map(Self),
-        }
+        decode_u64_id(
+            value,
+            Oid::XID8,
+            "invalid xid8 binary length",
+            "invalid xid8 text format",
+        )
+        .map(Self)
     }
 }
 
@@ -1185,12 +1601,12 @@ impl<'a> Decode<'a> for &'a [u8] {
     }
 }
 
-/// 解析文本格式 `bytea`（`\x...` 十六进制单遍查表直解；传统八进制转义先精确核验长度再单次分配）。
+/// 解析文本格式 `bytea`（`\x...` 十六进制单遍查表直解；传统八进制转义单遍同时完成 UTF-8 核验与解码长度统计）。
 #[inline(never)]
 fn decode_bytea_text(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
     if let Some(hex) = bytes.strip_prefix(b"\\x") {
         if !hex.len().is_multiple_of(2) {
-            return Err(CodecError::Invalid("odd hex length in bytea"));
+            return Err(invalid_ascii_text_error(hex, "odd hex length in bytea"));
         }
         let mut out = Vec::new();
         out.try_reserve_exact(hex.len() / 2)
@@ -1203,41 +1619,66 @@ fn decode_bytea_text(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
             (hi << 4) | lo
         }));
         if (invalid_mask & 0xF0) != 0 {
-            return Err(CodecError::Invalid("invalid hex digit in bytea"));
+            return Err(invalid_ascii_text_error(hex, "invalid hex digit in bytea"));
         }
         return Ok(out);
     }
 
-    // 传统 escape 格式：第一遍校验合法性并计算精确解码长度，随后单次精确预留填充。
+    // 传统 escape 格式：单遍同时完成协议文本 UTF-8 校验、八进制转义核验与精确输出字节数统计。
     let mut decoded_len = 0_usize;
     let mut idx = 0_usize;
     while let Some(&b) = bytes.get(idx) {
-        if b == b'\\' {
-            let next = *bytes
-                .get(idx + 1)
-                .ok_or_else(|| CodecError::Invalid("truncated escape in bytea"))?;
-            if next == b'\\' {
-                idx += 2;
-            } else {
-                let d0 = next;
-                let d1 = *bytes
-                    .get(idx + 2)
-                    .ok_or_else(|| CodecError::Invalid("truncated octal escape in bytea"))?;
-                let d2 = *bytes
-                    .get(idx + 3)
-                    .ok_or_else(|| CodecError::Invalid("truncated octal escape in bytea"))?;
-                if !matches!(d0, b'0'..=b'3')
-                    || !matches!(d1, b'0'..=b'7')
-                    || !matches!(d2, b'0'..=b'7')
-                {
-                    return Err(CodecError::Invalid("invalid octal escape in bytea"));
+        if b < 0x80 {
+            if b == b'\\' {
+                let Some(&next) = bytes.get(idx + 1) else {
+                    return Err(CodecError::Invalid("truncated escape in bytea"));
+                };
+                if next == b'\\' {
+                    idx += 2;
+                } else {
+                    let Some(&d1) = bytes.get(idx + 2) else {
+                        return Err(invalid_ascii_text_error(
+                            bytes.get(idx..).unwrap_or_default(),
+                            "truncated octal escape in bytea",
+                        ));
+                    };
+                    let Some(&d2) = bytes.get(idx + 3) else {
+                        return Err(invalid_ascii_text_error(
+                            bytes.get(idx..).unwrap_or_default(),
+                            "truncated octal escape in bytea",
+                        ));
+                    };
+                    if !matches!(next, b'0'..=b'3')
+                        || !matches!(d1, b'0'..=b'7')
+                        || !matches!(d2, b'0'..=b'7')
+                    {
+                        return Err(invalid_ascii_text_error(
+                            bytes.get(idx..).unwrap_or_default(),
+                            "invalid octal escape in bytea",
+                        ));
+                    }
+                    idx += 4;
                 }
-                idx += 4;
+            } else {
+                idx += 1;
             }
+            decoded_len += 1;
         } else {
-            idx += 1;
+            let seq_len = match b {
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => return Err(CodecError::InvalidUtf8),
+            };
+            let seq = bytes
+                .get(idx..idx + seq_len)
+                .ok_or(CodecError::InvalidUtf8)?;
+            if std::str::from_utf8(seq).is_err() {
+                return Err(CodecError::InvalidUtf8);
+            }
+            idx += seq_len;
+            decoded_len += seq_len;
         }
-        decoded_len += 1;
     }
 
     let mut out = Vec::new();
@@ -1328,7 +1769,7 @@ impl<'a> Decode<'a> for PgMoney {
         let bytes = value.non_null(&[Oid::MONEY], true)?;
         let chunk: [u8; 8] = bytes
             .try_into()
-            .map_err(|_| CodecError::Invalid("invalid money binary length"))?;
+            .map_err(|_| err_invalid("invalid money binary length"))?;
         Ok(Self(i64::from_be_bytes(chunk)))
     }
 }
@@ -1372,7 +1813,7 @@ impl<'a> Decode<'a> for PgLsn {
             Format::Binary => {
                 let chunk: [u8; 8] = bytes
                     .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid pg_lsn binary length"))?;
+                    .map_err(|_| err_invalid("invalid pg_lsn binary length"))?;
                 Ok(Self(u64::from_be_bytes(chunk)))
             }
             Format::Text => decode_pg_lsn_text(bytes),
@@ -1406,9 +1847,9 @@ impl<'a> Decode<'a> for Tid {
         let bytes = value.non_null(&[Oid::TID], true)?;
         let (&[b0, b1, b2, b3, o0, o1], tail) = bytes
             .split_first_chunk::<6>()
-            .ok_or_else(|| CodecError::Invalid("invalid tid binary length"))?;
+            .ok_or_else(|| err_invalid("invalid tid binary length"))?;
         if !tail.is_empty() {
-            return Err(CodecError::Invalid("invalid tid binary length"));
+            return Err(err_invalid("invalid tid binary length"));
         }
         Ok(Self {
             block: u32::from_be_bytes([b0, b1, b2, b3]),
@@ -1458,7 +1899,7 @@ impl<'a> Decode<'a> for Uuid {
             Format::Binary => {
                 let chunk: [u8; 16] = bytes
                     .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid uuid binary length"))?;
+                    .map_err(|_| err_invalid("invalid uuid binary length"))?;
                 Ok(Self(chunk))
             }
             Format::Text => decode_uuid_text(bytes),
@@ -1478,6 +1919,51 @@ impl From<Uuid> for Parameter<'_> {
     #[inline]
     fn from(value: Uuid) -> Self {
         value.into_parameter()
+    }
+}
+
+macro_rules! impl_1d_slice_parameter {
+    ($slice_ty:ty, $oid:ident, $ctor:ident) => {
+        impl<'a> TypedParameter<'a> for &'a [$slice_ty] {
+            const DEFAULT_OID: Oid = Oid::$oid;
+
+            #[inline]
+            fn into_parameter(self) -> Parameter<'a> {
+                Parameter::$ctor(self)
+            }
+        }
+
+        impl<'a> From<&'a [$slice_ty]> for Parameter<'a> {
+            #[inline]
+            fn from(values: &'a [$slice_ty]) -> Self {
+                Parameter::$ctor(values)
+            }
+        }
+    };
+}
+
+impl_1d_slice_parameter!(Uuid, UUID_ARRAY, from_uuid_slice);
+impl_1d_slice_parameter!([u8; 16], UUID_ARRAY, uuid_array);
+impl_1d_slice_parameter!(bool, BOOL_ARRAY, bool_array);
+impl_1d_slice_parameter!(i16, INT2_ARRAY, int2_array);
+impl_1d_slice_parameter!(i32, INT4_ARRAY, int4_array);
+impl_1d_slice_parameter!(i64, INT8_ARRAY, int8_array);
+impl_1d_slice_parameter!(f32, FLOAT4_ARRAY, float4_array);
+impl_1d_slice_parameter!(f64, FLOAT8_ARRAY, float8_array);
+
+impl<'a> TypedParameter<'a> for &'a [&'a str] {
+    const DEFAULT_OID: Oid = Oid::TEXT_ARRAY;
+
+    #[inline]
+    fn into_parameter(self) -> Parameter<'a> {
+        Parameter::text_array(self)
+    }
+}
+
+impl<'a> From<&'a [&'a str]> for Parameter<'a> {
+    #[inline]
+    fn from(values: &'a [&'a str]) -> Self {
+        Parameter::text_array(values)
     }
 }
 
@@ -1511,6 +1997,81 @@ impl From<::uuid::Uuid> for Parameter<'_> {
     }
 }
 
+#[cfg(feature = "uuid")]
+impl<'a> TypedParameter<'a> for &'a [::uuid::Uuid] {
+    const DEFAULT_OID: Oid = Oid::UUID_ARRAY;
+
+    #[inline]
+    fn into_parameter(self) -> Parameter<'a> {
+        Parameter::external_uuid_array(self)
+    }
+}
+
+#[cfg(feature = "uuid")]
+impl<'a> From<&'a [::uuid::Uuid]> for Parameter<'a> {
+    #[inline]
+    fn from(values: &'a [::uuid::Uuid]) -> Self {
+        Parameter::external_uuid_array(values)
+    }
+}
+
+/// 将一维 `uuid::Uuid` 切片编码为有界二进制 `uuid[]`（`Oid::UUID_ARRAY`）。
+#[cfg(feature = "uuid")]
+pub fn encode_uuid_array(
+    values: &[::uuid::Uuid],
+    max_bytes: usize,
+) -> Result<EncodedValue, CodecError> {
+    let [o0, o1, o2, o3] = Oid::UUID.0.to_be_bytes();
+    if values.is_empty() {
+        let mut out = super::EncodedBuf::with_capacity(12, max_bytes)?;
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, o0, o1, o2, o3]);
+        return out.into_encoded(Oid::UUID_ARRAY, Format::Binary, max_bytes);
+    }
+    let dim = i32::try_from(values.len())
+        .map_err(|_| CodecError::Limit("array element count exceeds i32::MAX"))?;
+    let body = values
+        .len()
+        .checked_mul(20)
+        .and_then(|n| n.checked_add(20))
+        .ok_or_else(|| CodecError::Limit("encoded value length overflow"))?;
+    let mut out = value_storage(body, max_bytes)?;
+    let [d0, d1, d2, d3] = dim.to_be_bytes();
+    out.extend_from_slice(&[
+        0, 0, 0, 1, 0, 0, 0, 0, o0, o1, o2, o3, d0, d1, d2, d3, 0, 0, 0, 1,
+    ]);
+    let mut buf = [0_u8; 240];
+    for chunk in values.chunks(12) {
+        if let Some(dst) = buf.get_mut(..chunk.len().saturating_mul(20)) {
+            for (slot, v) in dst.as_chunks_mut::<20>().0.iter_mut().zip(chunk) {
+                let [
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    v4,
+                    v5,
+                    v6,
+                    v7,
+                    v8,
+                    v9,
+                    v10,
+                    v11,
+                    v12,
+                    v13,
+                    v14,
+                    v15,
+                ] = *v.as_bytes();
+                *slot = [
+                    0, 0, 0, 16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14,
+                    v15,
+                ];
+            }
+            out.extend_from_slice(dst);
+        }
+    }
+    EncodedValue::from_raw(Oid::UUID_ARRAY, Format::Binary, Some(out), max_bytes)
+}
+
 impl<'a> Decode<'a> for Network {
     #[inline]
     fn accepts(oid: Oid, format: Format) -> bool {
@@ -1522,29 +2083,29 @@ impl<'a> Decode<'a> for Network {
         let bytes = value.non_null(&[Oid::INET, Oid::CIDR], true)?;
         let (&[family, bits, is_cidr_byte, addr_len], addr_bytes) = bytes
             .split_first_chunk::<4>()
-            .ok_or_else(|| CodecError::Invalid("truncated inet/cidr header"))?;
+            .ok_or_else(|| err_invalid("truncated inet/cidr header"))?;
         let is_cidr = match is_cidr_byte {
             0 => false,
             1 => true,
-            _ => return Err(CodecError::Invalid("invalid inet/cidr flag")),
+            _ => return Err(err_invalid("invalid inet/cidr flag")),
         };
         if (value.oid == Oid::CIDR) != is_cidr {
-            return Err(CodecError::Invalid("inet/cidr flag mismatches OID"));
+            return Err(err_invalid("inet/cidr flag mismatches OID"));
         }
         let address = match (family, addr_len) {
             (2, 4) => {
                 let octets: [u8; 4] = addr_bytes
                     .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid IPv4 byte length"))?;
+                    .map_err(|_| err_invalid("invalid IPv4 byte length"))?;
                 IpAddr::V4(Ipv4Addr::from(octets))
             }
             (3, 16) => {
                 let octets: [u8; 16] = addr_bytes
                     .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid IPv6 byte length"))?;
+                    .map_err(|_| err_invalid("invalid IPv6 byte length"))?;
                 IpAddr::V6(Ipv6Addr::from(octets))
             }
-            _ => return Err(CodecError::Invalid("invalid inet/cidr address family")),
+            _ => return Err(err_invalid("invalid inet/cidr address family")),
         };
         Self::new(address, bits, is_cidr)
     }
@@ -1613,34 +2174,34 @@ impl<'a> Decode<'a> for IpAddr {
         let bytes = value.non_null(&[Oid::INET], true)?;
         let (&[family, bits, is_cidr_byte, addr_len], addr_bytes) = bytes
             .split_first_chunk::<4>()
-            .ok_or_else(|| CodecError::Invalid("truncated inet/cidr header"))?;
+            .ok_or_else(|| err_invalid("truncated inet/cidr header"))?;
         if is_cidr_byte != 0 {
-            return Err(CodecError::Invalid("inet/cidr flag mismatches OID"));
+            return Err(err_invalid("inet/cidr flag mismatches OID"));
         }
         match (family, addr_len) {
             (2, 4) => {
                 if bits != 32 {
-                    return Err(CodecError::Invalid(
+                    return Err(err_invalid(
                         "IpAddr requires a host-only inet mask (/32 or /128)",
                     ));
                 }
                 let octets: [u8; 4] = addr_bytes
                     .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid IPv4 byte length"))?;
+                    .map_err(|_| err_invalid("invalid IPv4 byte length"))?;
                 Ok(Self::V4(Ipv4Addr::from(octets)))
             }
             (3, 16) => {
                 if bits != 128 {
-                    return Err(CodecError::Invalid(
+                    return Err(err_invalid(
                         "IpAddr requires a host-only inet mask (/32 or /128)",
                     ));
                 }
                 let octets: [u8; 16] = addr_bytes
                     .try_into()
-                    .map_err(|_| CodecError::Invalid("invalid IPv6 byte length"))?;
+                    .map_err(|_| err_invalid("invalid IPv6 byte length"))?;
                 Ok(Self::V6(Ipv6Addr::from(octets)))
             }
-            _ => Err(CodecError::Invalid("invalid inet/cidr address family")),
+            _ => Err(err_invalid("invalid inet/cidr address family")),
         }
     }
 }
@@ -1678,7 +2239,7 @@ impl<'a> Decode<'a> for Ipv4Addr {
     fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
         match IpAddr::decode(value)? {
             IpAddr::V4(v4) => Ok(v4),
-            IpAddr::V6(_) => Err(CodecError::Invalid("expected IPv4 inet value")),
+            IpAddr::V6(_) => Err(err_invalid("expected IPv4 inet value")),
         }
     }
 }
@@ -1708,7 +2269,7 @@ impl<'a> Decode<'a> for Ipv6Addr {
     fn decode(value: RawValue<'a>) -> Result<Self, CodecError> {
         match IpAddr::decode(value)? {
             IpAddr::V6(v6) => Ok(v6),
-            IpAddr::V4(_) => Err(CodecError::Invalid("expected IPv6 inet value")),
+            IpAddr::V4(_) => Err(err_invalid("expected IPv6 inet value")),
         }
     }
 }
@@ -1739,7 +2300,7 @@ impl<'a> Decode<'a> for MacAddress {
         let bytes = value.non_null(&[Oid::MACADDR], true)?;
         let chunk: [u8; 6] = bytes
             .try_into()
-            .map_err(|_| CodecError::Invalid("invalid macaddr binary length"))?;
+            .map_err(|_| err_invalid("invalid macaddr binary length"))?;
         Ok(Self(chunk))
     }
 }
@@ -1770,7 +2331,7 @@ impl<'a> Decode<'a> for MacAddress8 {
         let bytes = value.non_null(&[Oid::MACADDR8], true)?;
         let chunk: [u8; 8] = bytes
             .try_into()
-            .map_err(|_| CodecError::Invalid("invalid macaddr8 binary length"))?;
+            .map_err(|_| err_invalid("invalid macaddr8 binary length"))?;
         Ok(Self(chunk))
     }
 }
@@ -1801,13 +2362,18 @@ impl<'a> Decode<'a> for BitString<'a> {
         let bytes = value.non_null(&[Oid::BIT, Oid::VARBIT], true)?;
         let (&len_bytes, payload) = bytes
             .split_first_chunk::<4>()
-            .ok_or_else(|| CodecError::Invalid("truncated bit string header"))?;
+            .ok_or_else(|| err_invalid("truncated bit string header"))?;
         let raw_len = i32::from_be_bytes(len_bytes);
-        let bit_len = u32::try_from(raw_len)
-            .map_err(|_| CodecError::Invalid("negative bit string length"))?;
+        let bit_len =
+            u32::try_from(raw_len).map_err(|_| err_invalid("negative bit string length"))?;
         Self::new(bit_len, payload)
     }
 }
+
+/// PostgreSQL 全文检索单条词位或查询操作数的最大字节长度（`MAXSTRLEN = (1 << 11) - 1`）。
+const TS_MAX_STRLEN: usize = 2047;
+/// PostgreSQL 全文检索词位数据区或操作数字符池的最大累计字节偏移上限（`MAXSTRPOS = (1 << 20) - 1`）。
+const TS_MAX_STRPOS: usize = 1_048_575;
 
 impl<'a> Decode<'a> for TsVector<'a> {
     #[inline]
@@ -1819,41 +2385,62 @@ impl<'a> Decode<'a> for TsVector<'a> {
         let bytes = value.non_null(&[Oid::TSVECTOR], false)?;
         match value.format {
             Format::Text => {
-                let s = std::str::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8)?;
+                let s = std::str::from_utf8(bytes).map_err(|_| super::err_invalid_utf8())?;
                 Ok(Self::Text(s))
             }
             Format::Binary => {
                 let (&count_bytes, body) = bytes
                     .split_first_chunk::<4>()
-                    .ok_or_else(|| CodecError::Invalid("truncated tsvector header"))?;
-                let count = usize::try_from(u32::from_be_bytes(count_bytes))
-                    .map_err(|_| CodecError::Invalid("tsvector lexeme count overflow"))?;
+                    .ok_or_else(|| err_invalid("truncated tsvector header"))?;
+                let count = usize::try_from(i32::from_be_bytes(count_bytes))
+                    .map_err(|_| err_invalid("invalid tsvector lexeme count"))?;
+                let mut data_len = 0_usize;
                 let mut rest = body;
                 for _ in 0..count {
                     let cstr = CStr::from_bytes_until_nul(rest)
-                        .map_err(|_| CodecError::Invalid("missing NUL in tsvector lexeme"))?;
-                    if cstr.to_bytes().is_empty() {
-                        return Err(CodecError::Invalid("empty tsvector lexeme"));
+                        .map_err(|_| err_invalid("missing NUL in tsvector lexeme"))?;
+                    let word_bytes = cstr.to_bytes();
+                    if word_bytes.is_empty() {
+                        return Err(err_invalid("empty tsvector lexeme"));
                     }
-                    let _ = cstr.to_str().map_err(|_| CodecError::InvalidUtf8)?;
+                    if word_bytes.len() > TS_MAX_STRLEN {
+                        return Err(err_invalid("tsvector lexeme exceeds MAXSTRLEN"));
+                    }
+                    let _ = cstr.to_str().map_err(|_| super::err_invalid_utf8())?;
                     let after_nul = rest
                         .get(cstr.to_bytes_with_nul().len()..)
-                        .ok_or_else(|| CodecError::Invalid("truncated tsvector lexeme"))?;
+                        .ok_or_else(|| err_invalid("truncated tsvector lexeme"))?;
                     let (&pos_count_bytes, after_count) = after_nul
                         .split_first_chunk::<2>()
-                        .ok_or_else(|| CodecError::Invalid("truncated tsvector position count"))?;
+                        .ok_or_else(|| err_invalid("truncated tsvector position count"))?;
                     let pos_count = usize::from(u16::from_be_bytes(pos_count_bytes));
                     if pos_count > 256 {
-                        return Err(CodecError::Invalid("too many tsvector positions"));
+                        return Err(err_invalid("too many tsvector positions"));
+                    }
+                    data_len = data_len
+                        .checked_add(word_bytes.len())
+                        .ok_or_else(|| err_invalid("tsvector data exceeds MAXSTRPOS"))?;
+                    if pos_count > 0 {
+                        // PostgreSQL tsvectorrecv 在附带位置列表时先做 2 字节对齐，再存储 uint16 长度与位置数组。
+                        let aligned = data_len
+                            .checked_add(1)
+                            .ok_or_else(|| err_invalid("tsvector data exceeds MAXSTRPOS"))?
+                            & !1_usize;
+                        data_len = aligned
+                            .checked_add((pos_count + 1) * 2)
+                            .ok_or_else(|| err_invalid("tsvector data exceeds MAXSTRPOS"))?;
+                    }
+                    if data_len > TS_MAX_STRPOS {
+                        return Err(err_invalid("tsvector data exceeds MAXSTRPOS"));
                     }
                     let (positions, next) = after_count
                         .split_at_checked(pos_count * 2)
-                        .ok_or_else(|| CodecError::Invalid("truncated tsvector positions"))?;
+                        .ok_or_else(|| err_invalid("truncated tsvector positions"))?;
                     let mut previous = 0;
                     for pair in positions.as_chunks::<2>().0 {
                         let position = u16::from_be_bytes(*pair) & 0x3fff;
                         if position <= previous {
-                            return Err(CodecError::Invalid(
+                            return Err(err_invalid(
                                 "tsvector positions must be positive and strictly increasing",
                             ));
                         }
@@ -1862,11 +2449,11 @@ impl<'a> Decode<'a> for TsVector<'a> {
                     rest = next;
                 }
                 if !rest.is_empty() {
-                    return Err(CodecError::Invalid("trailing bytes in tsvector"));
+                    return Err(err_invalid("trailing bytes in tsvector"));
                 }
-                Ok(Self::Binary(TsVectorIter {
-                    bytes: body,
-                    remaining: count,
+                Ok(Self::Binary(BinaryTsVector {
+                    lexeme_count: count,
+                    raw: bytes,
                 }))
             }
         }
@@ -1883,79 +2470,90 @@ impl<'a> Decode<'a> for TsQuery<'a> {
         let bytes = value.non_null(&[Oid::TSQUERY], false)?;
         match value.format {
             Format::Text => {
-                let s = std::str::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8)?;
+                let s = std::str::from_utf8(bytes).map_err(|_| super::err_invalid_utf8())?;
                 Ok(Self::Text(s))
             }
             Format::Binary => {
                 let (&count_bytes, mut rest) = bytes
                     .split_first_chunk::<4>()
-                    .ok_or_else(|| CodecError::Invalid("truncated tsquery header"))?;
-                let item_count = usize::try_from(u32::from_be_bytes(count_bytes))
-                    .map_err(|_| CodecError::Invalid("tsquery item count overflow"))?;
+                    .ok_or_else(|| err_invalid("truncated tsquery header"))?;
+                let item_count = usize::try_from(i32::from_be_bytes(count_bytes))
+                    .map_err(|_| err_invalid("invalid tsquery item count"))?;
                 // 线格式以根开头。叶子填满一个子节点，一元操作符保持缺额，二元操作符净增一个缺额。
                 let mut missing = usize::from(item_count != 0);
+                let mut operand_bytes = 0_usize;
                 for _ in 0..item_count {
                     if missing == 0 {
-                        return Err(CodecError::Invalid("multiple roots in tsquery"));
+                        return Err(err_invalid("multiple roots in tsquery"));
                     }
                     let (&kind, after_kind) = rest
                         .split_first()
-                        .ok_or_else(|| CodecError::Invalid("truncated tsquery item"))?;
+                        .ok_or_else(|| err_invalid("truncated tsquery item"))?;
                     match kind {
                         // QI_VAL（1）：权重（1 字节）+ 前缀标记（1 字节）+ NUL 结尾词条。
                         1 => {
-                            let (&[weight, prefix], after_hdr) =
-                                after_kind.split_first_chunk::<2>().ok_or_else(|| {
-                                    CodecError::Invalid("truncated tsquery val header")
-                                })?;
+                            let (&[weight, prefix], after_hdr) = after_kind
+                                .split_first_chunk::<2>()
+                                .ok_or_else(|| err_invalid("truncated tsquery val header"))?;
                             if weight > 0x0f || prefix > 1 {
-                                return Err(CodecError::Invalid("invalid tsquery operand flags"));
+                                return Err(err_invalid("invalid tsquery operand flags"));
                             }
                             let cstr = CStr::from_bytes_until_nul(after_hdr)
-                                .map_err(|_| CodecError::Invalid("missing NUL in tsquery value"))?;
-                            if cstr.to_bytes().is_empty() {
-                                return Err(CodecError::Invalid("empty tsquery operand"));
+                                .map_err(|_| err_invalid("missing NUL in tsquery value"))?;
+                            let word_bytes = cstr.to_bytes();
+                            if word_bytes.is_empty() {
+                                return Err(err_invalid("empty tsquery operand"));
                             }
-                            let _ = cstr.to_str().map_err(|_| CodecError::InvalidUtf8)?;
+                            if word_bytes.len() > TS_MAX_STRLEN {
+                                return Err(err_invalid("tsquery operand exceeds MAXSTRLEN"));
+                            }
+                            let with_nul_len = cstr.to_bytes_with_nul().len();
+                            operand_bytes =
+                                operand_bytes.checked_add(with_nul_len).ok_or_else(|| {
+                                    err_invalid("tsquery operand storage exceeds MAXSTRPOS")
+                                })?;
+                            if operand_bytes > TS_MAX_STRPOS {
+                                return Err(err_invalid(
+                                    "tsquery operand storage exceeds MAXSTRPOS",
+                                ));
+                            }
+                            let _ = cstr.to_str().map_err(|_| super::err_invalid_utf8())?;
                             rest = after_hdr
-                                .get(cstr.to_bytes_with_nul().len()..)
-                                .ok_or_else(|| CodecError::Invalid("truncated tsquery value"))?;
+                                .get(with_nul_len..)
+                                .ok_or_else(|| err_invalid("truncated tsquery value"))?;
                             missing -= 1;
                         }
                         // QI_OPR（2）：操作符（1 字节），当 OP_PHRASE = 4 时额外附带距离（2 字节）。
                         2 => {
                             let (&oper, after_oper) = after_kind
                                 .split_first()
-                                .ok_or_else(|| CodecError::Invalid("truncated tsquery operator"))?;
+                                .ok_or_else(|| err_invalid("truncated tsquery operator"))?;
                             if oper == 4 {
-                                let (&distance, next) =
-                                    after_oper.split_first_chunk::<2>().ok_or_else(|| {
-                                        CodecError::Invalid("truncated tsquery phrase dist")
-                                    })?;
+                                let (&distance, next) = after_oper
+                                    .split_first_chunk::<2>()
+                                    .ok_or_else(|| err_invalid("truncated tsquery phrase dist"))?;
                                 if u16::from_be_bytes(distance) > (1 << 14) {
-                                    return Err(CodecError::Invalid(
-                                        "invalid tsquery phrase distance",
-                                    ));
+                                    return Err(err_invalid("invalid tsquery phrase distance"));
                                 }
                                 rest = next;
                             } else if matches!(oper, 1..=3) {
                                 rest = after_oper;
                             } else {
-                                return Err(CodecError::Invalid("invalid tsquery operator code"));
+                                return Err(err_invalid("invalid tsquery operator code"));
                             }
                             if oper != 1 {
                                 // 每个操作符至少消耗两个载荷字节，缺额总数受切片长度约束。
                                 missing += 1;
                             }
                         }
-                        _ => return Err(CodecError::Invalid("invalid tsquery node kind")),
+                        _ => return Err(err_invalid("invalid tsquery node kind")),
                     }
                 }
                 if !rest.is_empty() {
-                    return Err(CodecError::Invalid("trailing bytes in tsquery"));
+                    return Err(err_invalid("trailing bytes in tsquery"));
                 }
                 if missing != 0 {
-                    return Err(CodecError::Invalid("missing tsquery operand"));
+                    return Err(err_invalid("missing tsquery operand"));
                 }
                 Ok(Self::Binary(BinaryTsQuery {
                     item_count,
@@ -1963,5 +2561,262 @@ impl<'a> Decode<'a> for TsQuery<'a> {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "单元测试允许使用 unwrap 校验断言")]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn network_ord_matches_postgresql_network_cmp_and_eq() {
+        let ordered = [
+            Network::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0, false).unwrap(),
+            Network::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0, true).unwrap(),
+            Network::new(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), 0, false).unwrap(),
+            Network::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 16, false).unwrap(),
+            Network::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24, false).unwrap(),
+            Network::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24, true).unwrap(),
+            Network::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 24, false).unwrap(),
+            Network::new(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 0)), 24, true).unwrap(),
+            Network::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0, false).unwrap(),
+            Network::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 9, 0, 0, 0, 1)),
+                32,
+                false,
+            )
+            .unwrap(),
+            Network::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0)),
+                64,
+                true,
+            )
+            .unwrap(),
+            Network::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                128,
+                false,
+            )
+            .unwrap(),
+        ];
+
+        for (i, a) in ordered.iter().enumerate() {
+            assert_eq!(a.cmp(a), Ordering::Equal);
+            for (j, b) in ordered.iter().enumerate() {
+                let expected = i.cmp(&j);
+                assert_eq!(a.cmp(b), expected, "{a:?} vs {b:?}");
+                assert_eq!(a.partial_cmp(b), Some(expected));
+                assert_eq!((a == b), (expected == Ordering::Equal));
+            }
+        }
+    }
+
+    #[test]
+    fn tsvector_and_tsquery_enforce_maxstrlen_and_maxstrpos() {
+        let build_tsvector = |words: &[(&[u8], u16)]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&i32::try_from(words.len()).unwrap().to_be_bytes());
+            for &(w, pos_count) in words {
+                buf.extend_from_slice(w);
+                buf.push(0);
+                buf.extend_from_slice(&pos_count.to_be_bytes());
+                for p in 1..=pos_count {
+                    buf.extend_from_slice(&p.to_be_bytes());
+                }
+            }
+            buf
+        };
+
+        let ok_word = vec![b'a'; TS_MAX_STRLEN];
+        let ok_vec = build_tsvector(&[(&ok_word, 0)]);
+        assert!(
+            TsVector::decode(RawValue {
+                oid: Oid::TSVECTOR,
+                format: Format::Binary,
+                bytes: Some(&ok_vec),
+            })
+            .is_ok()
+        );
+
+        let long_word = vec![b'a'; TS_MAX_STRLEN + 1];
+        let long_vec = build_tsvector(&[(&long_word, 0)]);
+        assert!(matches!(
+            TsVector::decode(RawValue {
+                oid: Oid::TSVECTOR,
+                format: Format::Binary,
+                bytes: Some(&long_vec),
+            }),
+            Err(CodecError::Invalid("tsvector lexeme exceeds MAXSTRLEN"))
+        ));
+
+        // 构造恰好填满 MAXSTRPOS（1_048_575 = 512 * 2047 + 511）的二进制 tsvector，再追加 1 字节验证超限拒绝。
+        let chunk_word = vec![b'x'; TS_MAX_STRLEN];
+        let rem_word = vec![b'y'; TS_MAX_STRPOS % TS_MAX_STRLEN];
+        let mut exact_entries: Vec<(&[u8], u16)> =
+            vec![(chunk_word.as_slice(), 0); TS_MAX_STRPOS / TS_MAX_STRLEN];
+        exact_entries.push((rem_word.as_slice(), 0));
+        let exact_vec = build_tsvector(&exact_entries);
+        assert!(
+            TsVector::decode(RawValue {
+                oid: Oid::TSVECTOR,
+                format: Format::Binary,
+                bytes: Some(&exact_vec),
+            })
+            .is_ok()
+        );
+
+        let mut over_entries = exact_entries;
+        over_entries.push((b"z", 0));
+        let over_vec = build_tsvector(&over_entries);
+        assert!(matches!(
+            TsVector::decode(RawValue {
+                oid: Oid::TSVECTOR,
+                format: Format::Binary,
+                bytes: Some(&over_vec),
+            }),
+            Err(CodecError::Invalid("tsvector data exceeds MAXSTRPOS"))
+        ));
+
+        let build_and_tsquery = |operands: &[&[u8]]| -> Vec<u8> {
+            let item_count = operands.len() * 2 - 1;
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&i32::try_from(item_count).unwrap().to_be_bytes());
+            for _ in 0..operands.len().saturating_sub(1) {
+                buf.extend_from_slice(&[2, 2]);
+            }
+            for &op in operands {
+                buf.extend_from_slice(&[1, 0, 0]);
+                buf.extend_from_slice(op);
+                buf.push(0);
+            }
+            buf
+        };
+
+        let ok_q = build_and_tsquery(&[&ok_word]);
+        assert!(
+            TsQuery::decode(RawValue {
+                oid: Oid::TSQUERY,
+                format: Format::Binary,
+                bytes: Some(&ok_q),
+            })
+            .is_ok()
+        );
+
+        let long_q = build_and_tsquery(&[&long_word]);
+        assert!(matches!(
+            TsQuery::decode(RawValue {
+                oid: Oid::TSQUERY,
+                format: Format::Binary,
+                bytes: Some(&long_q),
+            }),
+            Err(CodecError::Invalid("tsquery operand exceeds MAXSTRLEN"))
+        ));
+
+        // 每个 2047 字节操作数含 NUL 占 2048 字节；511 * 2048 = 1_046_528，剩余 2047 字节（2046 字符 + 1 NUL）恰好达到 1_048_575。
+        let tail_ok = vec![b'q'; 2046];
+        let mut q_ops: Vec<&[u8]> = vec![ok_word.as_slice(); 511];
+        q_ops.push(tail_ok.as_slice());
+        let exact_q = build_and_tsquery(&q_ops);
+        assert!(
+            TsQuery::decode(RawValue {
+                oid: Oid::TSQUERY,
+                format: Format::Binary,
+                bytes: Some(&exact_q),
+            })
+            .is_ok()
+        );
+
+        q_ops.pop();
+        q_ops.push(ok_word.as_slice());
+        let over_q = build_and_tsquery(&q_ops);
+        assert!(matches!(
+            TsQuery::decode(RawValue {
+                oid: Oid::TSQUERY,
+                format: Format::Binary,
+                bytes: Some(&over_q),
+            }),
+            Err(CodecError::Invalid(
+                "tsquery operand storage exceeds MAXSTRPOS"
+            ))
+        ));
+    }
+
+    #[test]
+    fn bool_and_u64_id_decoders_accept_standard_literals_and_reject_invalid() {
+        for truthy in [
+            "t", "T", "true", "True", "TRUE", "yes", "YES", "on", "On", "1",
+        ] {
+            let v = bool::decode(RawValue {
+                oid: Oid::BOOL,
+                format: Format::Text,
+                bytes: Some(truthy.as_bytes()),
+            })
+            .unwrap();
+            assert!(v, "{truthy}");
+        }
+        for falsy in [
+            "f", "F", "false", "False", "FALSE", "no", "NO", "off", "Off", "0",
+        ] {
+            let v = bool::decode(RawValue {
+                oid: Oid::BOOL,
+                format: Format::Text,
+                bytes: Some(falsy.as_bytes()),
+            })
+            .unwrap();
+            assert!(!v, "{falsy}");
+        }
+        assert!(matches!(
+            bool::decode(RawValue {
+                oid: Oid::BOOL,
+                format: Format::Text,
+                bytes: Some(b"maybe"),
+            }),
+            Err(CodecError::Invalid("invalid text bool payload"))
+        ));
+        assert!(matches!(
+            bool::decode(RawValue {
+                oid: Oid::BOOL,
+                format: Format::Text,
+                bytes: Some(&[0xff]),
+            }),
+            Err(CodecError::InvalidUtf8)
+        ));
+
+        assert_eq!(
+            Oid8::decode(RawValue {
+                oid: Oid::OID8,
+                format: Format::Text,
+                bytes: Some(b"18446744073709551615"),
+            })
+            .unwrap(),
+            Oid8(u64::MAX)
+        );
+        assert_eq!(
+            Xid8::decode(RawValue {
+                oid: Oid::XID8,
+                format: Format::Binary,
+                bytes: Some(&42_u64.to_be_bytes()),
+            })
+            .unwrap(),
+            Xid8(42)
+        );
+        assert!(matches!(
+            Oid8::decode(RawValue {
+                oid: Oid::OID8,
+                format: Format::Binary,
+                bytes: Some(&[1, 2, 3]),
+            }),
+            Err(CodecError::Invalid("invalid oid8 binary length"))
+        ));
+        assert!(matches!(
+            Xid8::decode(RawValue {
+                oid: Oid::XID8,
+                format: Format::Binary,
+                bytes: Some(&[1, 2, 3]),
+            }),
+            Err(CodecError::Invalid("invalid xid8 binary length"))
+        ));
     }
 }

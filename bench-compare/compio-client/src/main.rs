@@ -1,39 +1,43 @@
 //! compio-postgres 对照基准客户端。
 //!
 //! 支持以下显式对照模式（均通过 `CPG_CLIENT_MODE` 指定）：
-//! - `compio`：完成式 TCP/TLS 直连，单条独立 `Sync`（`SyncMode::PerStatement`）；
+//! - `compio`：完成式 TCP/Unix/TLS 直连，单条独立 `Sync`（`SyncMode::PerStatement`）；
 //! - `compio-multishot`：请求 Linux `io_uring` 多发射接收（明文与 TLS 均支持），允许驱动回退，单条独立 `Sync`；
-//! - `compio-readiness` / `compio-tls-readiness`：Unix 乐观就绪式 TCP/TLS 直连，单条独立 `Sync`；
 //! - `compio-ring`：经提交环与完成环流式驱动各成员（`BatchRing::drive_streaming`）；
-//! - `compio-group`：显式组级共享单 `Sync` 持续流式批流水线（`SyncMode::GroupStream`，与 `pgx-group` / `pgx-batch` 同口径）；
-//! - `compio-pool`：`LocalPool` 独占借还连接池（`inflight=1`，与 `deadpool`/`sqlx-pool`/`pgxpool` 同口径）；
+//! - `compio-group`：显式组级共享单 `Sync` 持续流式批流水线（`SyncMode::GroupStream`，与 `pgx-group` / `pgx-batch` / `zero-compio-group` 同口径）；
+//! - `compio-tx-pipeline`：显式单往返流水线事务（`PreparedTransaction`，仅用于独立 `tx_pipeline` 阶段，与 `zero-compio-tx-pipeline` 同口径）；
+//! - `compio-pool`：`LocalPool` 独占借还连接池（`inflight=1`，与 `compio-pool-crate`/`zero-compio-pool`/`deadpool`/`sqlx-pool`/`pgxpool` 同口径）；
+//! - `compio-pool-crate`：第三方 `compio-pool` crate 包装 `compio_postgres::Connection` 的独占借还连接池（Unix）；
 //! - `compio-service`：`LocalPool` + `BatchDispatcher` 批派发器，按提交到结果交付计时。
-#![cfg_attr(not(any(test, feature = "alloc-stats")), forbid(unsafe_code))]
+#![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     forbid(
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason,
         clippy::unwrap_used,
+        clippy::unwrap_in_result,
         clippy::expect_used,
         clippy::panic,
+        clippy::panic_in_result_fn,
+        clippy::unreachable,
         clippy::indexing_slicing,
+        clippy::missing_asserts_for_indexing,
         clippy::todo,
         clippy::unimplemented,
-        clippy::unreachable,
-        clippy::unwrap_in_result,
         clippy::dbg_macro,
         clippy::exit,
-        clippy::mem_forget
+        clippy::mem_forget,
+        clippy::empty_drop,
+        clippy::infinite_loop,
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::undocumented_unsafe_blocks,
+        clippy::multiple_unsafe_ops_per_block
     )
 )]
 
-#[path = "../../common/latency.rs"]
-mod latency;
-#[expect(
-    dead_code,
-    reason = "compio-client 使用自身 LocalPool，无需共用模块中的 LocalPermitPool"
-)]
-#[path = "../../common/local_sync.rs"]
-mod local_sync;
+use bench_common::{latency, local_sync};
 
 #[cfg(feature = "alloc-stats")]
 #[global_allocator]
@@ -58,9 +62,9 @@ use local_sync::{CountdownGuard, LocalCountdown, LocalGate};
 use compio_postgres::{
     AuthenticationPolicy, Connection, ConnectionOptions, CopyInLimits, CopyOutLimits, Error,
     ExecutionScheduling, Executor, PipelineControl, PipelineMemberEvent, PipelineOptions,
-    PipelineSupply, PreparedStatement, PreparedStatementStorage, ResultFormats, ReuseState,
-    SyncMode, TcpConfig, TcpConnection, TcpOptions, TlsConfig, TlsConnectConfig, TlsConnection,
-    TlsOptions, WireLimits, WireTransport,
+    PipelineSupply, PreparedStatement, PreparedStatementStorage, PreparedTransaction,
+    ResultFormats, ReuseState, SyncMode, TcpConfig, TcpConnection, TcpOptions, TlsConfig,
+    TlsConnectConfig, TlsConnection, TlsOptions, WireLimits, WireTransport,
     service::{
         BatchDeliverer, BatchDispatcher, BatchOperation, BatchRing, BatchRingLimits,
         DispatchLimits, LocalPool, PoolEntry, PoolReuse, PrewarmFailure, SessionHygiene,
@@ -69,13 +73,12 @@ use compio_postgres::{
 };
 #[cfg(unix)]
 use compio_postgres::{
-    TcpReadinessConnection, TlsReadinessConnection, UnixConfig, UnixConnection,
-    UnixReadinessConnection,
+    TcpTransport, TlsTransport, UnixConfig, UnixConnection, UnixOptions, UnixTransport,
 };
 use latency::{
     CSV_HEADER, LaneQuota, Latency, MeasurementClock, RunConfig, RunResult, SharedQuota, Workload,
-    build_copy_in_payload, copy_in_rows, copy_out_rows, diff_process, distribute, elapsed_nanos,
-    env_string, sample_process, tls_settings, write_key, write_rows,
+    build_copy_in_payload, copy_in_rows, copy_out_rows, diff_process, distribute, duration_nanos,
+    elapsed_nanos, env_string, sample_process, tls_settings, write_key, write_rows,
 };
 
 use latency::SQL_READ;
@@ -88,8 +91,9 @@ enum ClientMode {
     DirectPerStatement,
     DirectGroup,
     DirectRing,
-    Readiness,
+    TxPipeline,
     Pool,
+    CompioPoolCrate,
     Service,
 }
 
@@ -104,6 +108,7 @@ struct BenchEnv {
     scheduling: ExecutionScheduling,
     mode: ClientMode,
     inflight: usize,
+    max_conns_per_worker: usize,
     receive_multi: bool,
     tls_server_name: Option<String>,
     tls_ca_pem: Option<Vec<u8>>,
@@ -112,8 +117,9 @@ struct BenchEnv {
 enum DirectPlan {
     Read(PreparedStatement),
     Write(PreparedStatement),
-    CopyIn,
-    CopyOut,
+    TxPipeline(Box<PreparedTransaction>, PreparedStatement),
+    CopyIn(PreparedStatement),
+    CopyOut(PreparedStatement),
 }
 
 #[derive(Clone, Copy)]
@@ -183,16 +189,36 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn build_worker_runtime(receive_multi: bool) -> Result<compio::runtime::Runtime, String> {
+#[cfg(target_os = "linux")]
+fn multishot_pool_spec(workload: Workload) -> (u16, usize) {
+    // COPY OUT 流式大块导出选用 128 × 32 KiB（4 MiB/worker）兼顾低 CQE 频次与紧凑常驻内存；
+    // 其余负载采用 512 × 8 KiB（4 MiB/worker）：512 槽消除高并发微突发小包下的 ENOBUFS 重武装，
+    // 8 KiB 页对齐块完整容纳 D=64 明文与 TLS 合并批原地处理。
+    if workload == Workload::CopyOut {
+        (128, 32 * 1024)
+    } else {
+        (512, 8 * 1024)
+    }
+}
+
+fn build_worker_runtime(
+    workload: Workload,
+    worker_conns: usize,
+    receive_multi: bool,
+) -> Result<compio::runtime::Runtime, String> {
     #[cfg(target_os = "linux")]
     {
+        let _ = worker_conns;
+        let (pool_entries, pool_buf_len) = multishot_pool_spec(workload);
         let mut proactor = compio::driver::ProactorBuilder::new();
         proactor.single_issuer(true);
         proactor.coop_taskrun(true);
         proactor.taskrun_flag(true);
         proactor.defer_taskrun(true);
-        if receive_multi && let Some(size) = std::num::NonZeroU16::new(512) {
+        proactor.thread_pool_limit(4);
+        if receive_multi && let Some(size) = std::num::NonZeroU16::new(pool_entries) {
             proactor.buffer_pool_size(size);
+            proactor.buffer_pool_buffer_len(pool_buf_len);
         }
         if let Ok(rt) = compio::runtime::Runtime::builder()
             .with_proactor(proactor)
@@ -200,20 +226,45 @@ fn build_worker_runtime(receive_multi: bool) -> Result<compio::runtime::Runtime,
         {
             return Ok(rt);
         }
-        if receive_multi && let Some(size) = std::num::NonZeroU16::new(512) {
-            let mut fallback = compio::driver::ProactorBuilder::new();
-            fallback.buffer_pool_size(size);
-            if let Ok(rt) = compio::runtime::Runtime::builder()
-                .with_proactor(fallback)
-                .build()
-            {
-                return Ok(rt);
-            }
+        let mut linux_fallback = compio::driver::ProactorBuilder::new();
+        linux_fallback.thread_pool_limit(4);
+        if receive_multi && let Some(size) = std::num::NonZeroU16::new(pool_entries) {
+            linux_fallback.buffer_pool_size(size);
+            linux_fallback.buffer_pool_buffer_len(pool_buf_len);
+        }
+        if let Ok(rt) = compio::runtime::Runtime::builder()
+            .with_proactor(linux_fallback)
+            .build()
+        {
+            return Ok(rt);
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = receive_multi;
-    compio::runtime::Runtime::new().map_err(|_| "创建 compio runtime 失败".to_owned())
+    let _ = (workload, worker_conns, receive_multi);
+    let mut fallback = compio::driver::ProactorBuilder::new();
+    fallback.thread_pool_limit(4);
+    compio::runtime::Runtime::builder()
+        .with_proactor(fallback)
+        .build()
+        .map_err(|_| "创建 compio runtime 失败".to_owned())
+}
+
+fn wire_limits_for(workload: Workload) -> WireLimits {
+    match workload {
+        Workload::CopyOut => WireLimits {
+            receive_capacity: 256 * 1024,
+            max_frame_len: 1024 * 1024,
+            max_request_len: 256 * 1024,
+            ..WireLimits::standard()
+        },
+        Workload::CopyIn => WireLimits {
+            receive_capacity: 128 * 1024,
+            max_frame_len: 1024 * 1024,
+            max_request_len: 256 * 1024,
+            ..WireLimits::standard()
+        },
+        _ => WireLimits::standard(),
+    }
 }
 
 fn load_env(config: &RunConfig) -> Result<BenchEnv, String> {
@@ -225,7 +276,9 @@ fn load_env(config: &RunConfig) -> Result<BenchEnv, String> {
         let host = env_string("CPG_HOST", "127.0.0.1");
         let port = env_string("CPG_PORT", "5432")
             .parse::<u16>()
-            .map_err(|_| "CPG_PORT 无效".to_owned())?;
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| "CPG_PORT 无效".to_owned())?;
         let resolved = (host.as_str(), port)
             .to_socket_addrs()
             .map_err(|_| "解析数据库端点失败".to_owned())?
@@ -236,21 +289,14 @@ fn load_env(config: &RunConfig) -> Result<BenchEnv, String> {
     let user = env_string("CPG_USER", "postgres");
     let database = env_string("CPG_DATABASE", "postgres");
     let password = std::env::var("CPG_PASSWORD").unwrap_or_default();
-    let limits = match config.workload {
-        Workload::CopyIn | Workload::CopyOut => WireLimits {
-            receive_capacity: 128 * 1024,
-            max_frame_len: 1024 * 1024,
-            max_request_len: 256 * 1024,
-            ..WireLimits::standard()
-        },
-        _ => WireLimits::standard(),
-    };
+    let limits = wire_limits_for(config.workload);
     let mode = match config.client.as_str() {
         "compio" | "compio-multishot" => ClientMode::DirectPerStatement,
         "compio-group" => ClientMode::DirectGroup,
         "compio-ring" => ClientMode::DirectRing,
-        "compio-readiness" | "compio-tls-readiness" => ClientMode::Readiness,
+        "compio-tx-pipeline" => ClientMode::TxPipeline,
         "compio-pool" => ClientMode::Pool,
+        "compio-pool-crate" => ClientMode::CompioPoolCrate,
         "compio-service" => ClientMode::Service,
         other => return Err(format!("未知 compio 客户端模式：{other}")),
     };
@@ -270,22 +316,7 @@ fn load_env(config: &RunConfig) -> Result<BenchEnv, String> {
             (None, None)
         };
     let max_conns_per_worker = distribute(config.connections, config.workers, 0);
-    // 单连接独占 worker，或单在途点查/写事务/连接池（每次请求天然经网络 RTT 挂起让出）禁用冗余协作自让出；
-    // 多连接共享单 worker 的高深度流水线、多连接 COPY OUT 与 Service 保留协作调度以保证同核多连接公平推进。
-    let scheduling = if matches!(
-        mode,
-        ClientMode::DirectPerStatement
-            | ClientMode::DirectGroup
-            | ClientMode::DirectRing
-            | ClientMode::Readiness
-            | ClientMode::Pool
-    ) && (max_conns_per_worker <= 1
-        || (config.inflight == 1 && config.workload != Workload::CopyOut))
-    {
-        ExecutionScheduling::Uninterrupted
-    } else {
-        ConnectionOptions::internet_service().scheduling
-    };
+    let scheduling = scheduling_for(config.workload, config.inflight, max_conns_per_worker);
     Ok(BenchEnv {
         address,
         unix,
@@ -296,10 +327,23 @@ fn load_env(config: &RunConfig) -> Result<BenchEnv, String> {
         scheduling,
         mode,
         inflight: config.inflight,
+        max_conns_per_worker,
         receive_multi,
         tls_server_name,
         tls_ca_pem,
     })
+}
+
+/// 按当前 worker 实际承载的连接数选择执行调度策略。
+fn scheduling_for(workload: Workload, inflight: usize, worker_conns: usize) -> ExecutionScheduling {
+    // 单连接独占 worker 或非流式导出单在途请求（D=1，每次往返自然让出事件循环）采用无中断执行；
+    // 多连接共享同一 worker 的高深度流水线与连续流式 COPY OUT 统一采用 64 单位（64 KiB）时间片，
+    // 确保单批已就绪帧完整排空并借真实网络挂起补满额度，消除高频 NOP 自让出开销并防止同核饥饿。
+    if (inflight == 1 && workload != Workload::CopyOut) || worker_conns <= 1 {
+        ExecutionScheduling::Uninterrupted
+    } else {
+        ConnectionOptions::internet_service().scheduling
+    }
 }
 
 fn make_conn_options(limits: WireLimits, scheduling: ExecutionScheduling) -> ConnectionOptions {
@@ -309,9 +353,10 @@ fn make_conn_options(limits: WireLimits, scheduling: ExecutionScheduling) -> Con
     opts
 }
 
-fn make_tcp_options(inflight: usize) -> TcpOptions {
-    // 高深度流水线选用高吞吐预设以启用跨帧合批发送；单在途、写事务、登录与 COPY 保持低延迟预设。
-    if inflight > 1 {
+fn make_network_tcp_options(inflight: usize, max_conns_per_worker: usize) -> TcpOptions {
+    // 多连接共享 worker 的高深度流水线选用高吞吐预设以启用跨收包合批；
+    // 单连接独占 worker 的跨网流水线及单在途、写事务、登录与 COPY 采用低延迟预设，消除收包边界暂存滞留。
+    if inflight > 1 && max_conns_per_worker > 1 {
         TcpOptions::high_throughput()
     } else {
         TcpOptions::low_latency()
@@ -320,13 +365,13 @@ fn make_tcp_options(inflight: usize) -> TcpOptions {
 
 fn make_plain_config(env: &BenchEnv) -> Result<TcpConfig, String> {
     let address = env.address.ok_or("缺少 TCP 数据库地址")?;
-    let tcp = make_tcp_options(env.inflight);
-    let tcp = if env.receive_multi && env.mode != ClientMode::Readiness {
+    let tcp = make_network_tcp_options(env.inflight, env.max_conns_per_worker);
+    let tcp = if env.receive_multi {
         tcp.with_receive_mode(compio_postgres::ReceiveMode::PreferMultishot)
     } else {
         tcp
     };
-    Ok(TcpConfig::plaintext(
+    Ok(TcpConfig::new(
         address,
         env.user.clone(),
         env.database.clone(),
@@ -343,28 +388,28 @@ async fn connect_plain(env: &BenchEnv) -> Result<TcpConnection, String> {
 }
 
 #[cfg(unix)]
-async fn connect_readiness(env: &BenchEnv) -> Result<TcpReadinessConnection, String> {
-    Connection::connect_tcp_readiness(make_plain_config(env)?)
-        .await
-        .map_err(|_| "readiness 建连失败".to_owned())
-}
-
-#[cfg(unix)]
 fn make_unix_config(env: &BenchEnv) -> Result<UnixConfig, String> {
-    let unix = env.unix.as_ref().ok_or("缺少 Unix 套接字路径")?;
-    let cfg = UnixConfig::new(
-        unix.socket_path.clone(),
+    let unix_ep = env.unix.as_ref().ok_or("缺少 Unix 套接字路径")?;
+    // 同机 AF_UNIX IPC 往返低于单条查询服务端执行耗时，高深度流水线统一采用高吞吐预设（CoalesceBuffered），
+    // 防止单连接排空瞬态把合并窗口退化为逐条 SKB 乒乓唤醒。
+    let unix_opts = if env.inflight > 1 {
+        UnixOptions::high_throughput()
+    } else {
+        UnixOptions::low_latency()
+    };
+    let unix_opts = if env.receive_multi {
+        unix_opts.with_receive_mode(compio_postgres::ReceiveMode::PreferMultishot)
+    } else {
+        unix_opts
+    };
+    Ok(UnixConfig::new(
+        unix_ep.socket_path.clone(),
         env.user.clone(),
         env.database.clone(),
         AuthenticationPolicy::scram_sha256(env.password.clone()),
-        make_tcp_options(env.inflight).send_policy,
+        unix_opts,
         make_conn_options(env.limits, env.scheduling),
-    );
-    Ok(if env.receive_multi && env.mode != ClientMode::Readiness {
-        cfg.with_receive_mode(compio_postgres::ReceiveMode::PreferMultishot)
-    } else {
-        cfg
-    })
+    ))
 }
 
 #[cfg(unix)]
@@ -374,13 +419,6 @@ async fn connect_unix(env: &BenchEnv) -> Result<UnixConnection, String> {
         .map_err(|_| "Unix 套接字建连失败".to_owned())
 }
 
-#[cfg(unix)]
-async fn connect_unix_readiness(env: &BenchEnv) -> Result<UnixReadinessConnection, String> {
-    Connection::connect_unix_readiness(make_unix_config(env)?)
-        .await
-        .map_err(|_| "Unix readiness 建连失败".to_owned())
-}
-
 fn make_tls_config(env: &BenchEnv) -> Result<TlsConnectConfig, String> {
     let options = TlsOptions::standard();
     let address = env.address.ok_or("缺少 TCP 数据库地址")?;
@@ -388,8 +426,8 @@ fn make_tls_config(env: &BenchEnv) -> Result<TlsConnectConfig, String> {
     let ca_pem = env.tls_ca_pem.as_deref().ok_or("缺少 TLS CA 证书")?;
     let tls = TlsConfig::from_ca_pem(server_name, ca_pem, options)
         .map_err(|_| "构造 TLS 配置失败".to_owned())?;
-    let tcp = make_tcp_options(env.inflight);
-    let tcp = if env.receive_multi && env.mode != ClientMode::Readiness {
+    let tcp = make_network_tcp_options(env.inflight, env.max_conns_per_worker);
+    let tcp = if env.receive_multi {
         tcp.with_receive_mode(compio_postgres::ReceiveMode::PreferMultishot)
     } else {
         tcp
@@ -406,16 +444,17 @@ fn make_tls_config(env: &BenchEnv) -> Result<TlsConnectConfig, String> {
 }
 
 async fn connect_tls(env: &BenchEnv) -> Result<TlsConnection, String> {
-    Connection::connect_tls(make_tls_config(env)?)
+    let conn = Connection::connect_tls(make_tls_config(env)?)
         .await
-        .map_err(|_| "TLS 建连失败".to_owned())
-}
-
-#[cfg(unix)]
-async fn connect_tls_readiness(env: &BenchEnv) -> Result<TlsReadinessConnection, String> {
-    Connection::connect_tls_readiness(make_tls_config(env)?)
-        .await
-        .map_err(|_| "TLS readiness 建连失败".to_owned())
+        .map_err(|_| "TLS 建连失败".to_owned())?;
+    let pure_pqc = conn
+        .tls_info()
+        .is_some_and(|info| info.key_exchange_group == compio_postgres::NamedGroup::MLKEM1024);
+    if !pure_pqc {
+        drop(conn.close().await);
+        return Err("未协商纯后量子 TLS 1.3 (MLKEM1024)".into());
+    }
+    Ok(conn)
 }
 
 async fn prepare_for<T: WireTransport>(
@@ -440,10 +479,40 @@ async fn prepare_for<T: WireTransport>(
 async fn prepare_direct<T: WireTransport>(
     conn: &mut Connection<T>,
     workload: Workload,
+    mode: ClientMode,
 ) -> Result<DirectPlan, String> {
+    if mode == ClientMode::TxPipeline {
+        if workload != Workload::Write {
+            return Err("compio-tx-pipeline 仅支持写事务负载".into());
+        }
+        let stmt = prepare_for(conn, Workload::Write).await?;
+        let tx = conn
+            .prepare_transaction()
+            .await
+            .map_err(|_| "准备单往返流水线事务模板失败".to_owned())?;
+        return Ok(DirectPlan::TxPipeline(Box::new(tx), stmt));
+    }
     match workload {
-        Workload::CopyIn => Ok(DirectPlan::CopyIn),
-        Workload::CopyOut => Ok(DirectPlan::CopyOut),
+        Workload::CopyIn => conn
+            .prepare_with(
+                SQL_COPY_IN,
+                &[],
+                PreparedStatementStorage::Named,
+                ResultFormats::TEXT,
+            )
+            .await
+            .map(DirectPlan::CopyIn)
+            .map_err(|_| "准备 COPY IN 语句失败".to_owned()),
+        Workload::CopyOut => conn
+            .prepare_with(
+                SQL_COPY_OUT,
+                &[],
+                PreparedStatementStorage::Named,
+                ResultFormats::TEXT,
+            )
+            .await
+            .map(DirectPlan::CopyOut)
+            .map_err(|_| "准备 COPY OUT 语句失败".to_owned()),
         Workload::Write => prepare_for(conn, workload).await.map(DirectPlan::Write),
         Workload::Read | Workload::Tls | Workload::Concurrency => {
             prepare_for(conn, workload).await.map(DirectPlan::Read)
@@ -470,20 +539,8 @@ async fn finish_login<T: WireTransport>(
     Ok(nanos)
 }
 
-async fn login_cycle(cfg: &TlsConnectConfig, readiness: bool) -> Result<u64, String> {
+async fn login_cycle(cfg: &TlsConnectConfig) -> Result<u64, String> {
     let start = Instant::now();
-    let cfg = cfg.clone();
-    if readiness {
-        #[cfg(unix)]
-        {
-            let connection = Connection::connect_tls_readiness(cfg)
-                .await
-                .map_err(|_| "TLS 登录失败".to_owned())?;
-            return finish_login(connection, start).await;
-        }
-        #[cfg(not(unix))]
-        return Err("当前平台未提供就绪式 TLS 传输".into());
-    }
     let connection = Connection::connect_tls(cfg)
         .await
         .map_err(|_| "TLS 登录失败".to_owned())?;
@@ -491,43 +548,35 @@ async fn login_cycle(cfg: &TlsConnectConfig, readiness: bool) -> Result<u64, Str
 }
 
 fn run_tls_logins(config: &RunConfig) -> Result<RunResult, String> {
-    let readiness = match config.client.as_str() {
-        "compio" => false,
-        "compio-tls-readiness" => true,
-        _ => return Err("TLS 登录需要直连传输".into()),
-    };
+    if config.client != "compio" {
+        return Err("TLS 登录需要直连传输".into());
+    }
     let env = load_env(config)?;
     let cfg = make_tls_config(&env)?;
     latency::measure_tls_connect_workers(config, |lanes| {
-        let runtime = build_worker_runtime(false)?;
+        let runtime = build_worker_runtime(Workload::TlsConnect, lanes, false)?;
         let template = Rc::new(cfg.clone());
+        let mut tasks = Vec::with_capacity(lanes);
         Ok(move |phase: latency::LoginPhase| {
             runtime.block_on(async {
-                let mut tasks = Vec::with_capacity(lanes);
                 for _ in 0..lanes {
                     let template = Rc::clone(&template);
                     let phase = phase.clone();
                     tasks.push(compio::runtime::spawn(async move {
-                        phase
-                            .run(async || login_cycle(&template, readiness).await)
-                            .await
+                        phase.run(async || login_cycle(&template).await).await
                     }));
                 }
-                let mut result = Vec::with_capacity(lanes);
                 let mut failure = None;
-                for task in tasks {
-                    match task
+                while let Some(task) = tasks.pop() {
+                    if let Err(error) = task
                         .await
                         .map_err(|_| "登录任务异常退出".to_owned())
                         .and_then(|out| out)
                     {
-                        Ok(latency) => result.push(latency),
-                        Err(error) => {
-                            failure.get_or_insert(error);
-                        }
+                        failure.get_or_insert(error);
                     }
                 }
-                failure.map_or(Ok(result), Err)
+                failure.map_or(Ok(()), Err)
             })
         })
     })
@@ -535,11 +584,16 @@ fn run_tls_logins(config: &RunConfig) -> Result<RunResult, String> {
 
 fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
     let env = load_env(config)?;
-    if env.mode == ClientMode::Pool && config.inflight != 1 {
+    if matches!(env.mode, ClientMode::Pool | ClientMode::CompioPoolCrate) && config.inflight != 1 {
         return Err(format!(
-            "compio-pool 仅支持独占借还模式 inflight=1，当前：{}",
+            "独占连接池模式仅支持 inflight=1，当前：{}",
             config.inflight
         ));
+    }
+    if env.mode == ClientMode::TxPipeline
+        && (config.workload != Workload::Write || config.inflight != 1)
+    {
+        return Err("compio-tx-pipeline 仅支持 write 负载且 inflight=1".to_owned());
     }
     if env.mode == ClientMode::DirectRing && config.inflight <= 1 {
         return Err(format!(
@@ -567,7 +621,9 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
         let task_offset: usize = (0..worker_index)
             .map(|idx| distribute(total_tasks, config.workers, idx))
             .sum();
-        let env = env.clone();
+        let mut env = env.clone();
+        env.max_conns_per_worker = conns;
+        env.scheduling = scheduling_for(config.workload, config.inflight, conns);
         let start_gate = Arc::clone(&start_gate);
         let end_gate = Arc::clone(&end_gate);
         let init_failed = Arc::clone(&init_failed);
@@ -579,7 +635,7 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
         let max_seconds = config.max_seconds;
 
         let handle = std::thread::spawn(move || {
-            let runtime = match build_worker_runtime(env.receive_multi) {
+            let runtime = match build_worker_runtime(workload, conns, env.receive_multi) {
                 Ok(rt) => rt,
                 Err(err) => {
                     abort_before_start(&init_failed, &start_gate, &end_gate);
@@ -625,6 +681,17 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                             )
                             .await
                         }
+                        ClientMode::CompioPoolCrate => {
+                            #[cfg(unix)]
+                            {
+                                worker_external_pool::<TlsTransport>(env, task_spec, sync).await
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                abort_before_start(&init_failed, &start_gate, &end_gate);
+                                Err("compio-pool-crate 模式仅支持 Unix 平台".to_owned())
+                            }
+                        }
                         ClientMode::Service => {
                             worker_service(
                                 move || {
@@ -640,60 +707,10 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                             )
                             .await
                         }
-                        ClientMode::Readiness => {
-                            #[cfg(unix)]
-                            {
-                                let mut clients = Vec::with_capacity(conns);
-                                for _ in 0..conns {
-                                    let mut c = match connect_tls_readiness(&env).await {
-                                        Ok(c) => c,
-                                        Err(err) => {
-                                            abort_before_start(
-                                                &init_failed,
-                                                &start_gate,
-                                                &end_gate,
-                                            );
-                                            return Err(err);
-                                        }
-                                    };
-                                    let s = match prepare_direct(&mut c, workload).await {
-                                        Ok(s) => s,
-                                        Err(err) => {
-                                            drop(c.close().await);
-                                            abort_before_start(
-                                                &init_failed,
-                                                &start_gate,
-                                                &end_gate,
-                                            );
-                                            return Err(err);
-                                        }
-                                    };
-                                    clients.push((c, s));
-                                }
-                                worker_direct(
-                                    clients,
-                                    DirectWorkerSpec {
-                                        conn_offset,
-                                        total_conns,
-                                        workload,
-                                        sync_mode: SyncMode::PerStatement,
-                                        use_ring: false,
-                                        inflight,
-                                        write_total,
-                                        copy_in_n,
-                                        timing,
-                                    },
-                                    sync,
-                                )
-                                .await
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                abort_before_start(&init_failed, &start_gate, &end_gate);
-                                Err("TLS readiness 模式仅支持 Unix 平台".to_owned())
-                            }
-                        }
-                        _ => {
+                        ClientMode::DirectPerStatement
+                        | ClientMode::DirectGroup
+                        | ClientMode::DirectRing
+                        | ClientMode::TxPipeline => {
                             let sync_mode = if env.mode == ClientMode::DirectGroup {
                                 SyncMode::GroupStream
                             } else {
@@ -709,7 +726,7 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                                         return Err(err);
                                     }
                                 };
-                                let s = match prepare_direct(&mut c, workload).await {
+                                let s = match prepare_direct(&mut c, workload, env.mode).await {
                                     Ok(s) => s,
                                     Err(err) => {
                                         drop(c.close().await);
@@ -741,51 +758,6 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                     #[cfg(unix)]
                     {
                         match env.mode {
-                            ClientMode::Readiness => {
-                                let mut clients = Vec::with_capacity(conns);
-                                for _ in 0..conns {
-                                    let mut c = match connect_unix_readiness(&env).await {
-                                        Ok(c) => c,
-                                        Err(err) => {
-                                            abort_before_start(
-                                                &init_failed,
-                                                &start_gate,
-                                                &end_gate,
-                                            );
-                                            return Err(err);
-                                        }
-                                    };
-                                    let s = match prepare_direct(&mut c, workload).await {
-                                        Ok(s) => s,
-                                        Err(err) => {
-                                            drop(c.close().await);
-                                            abort_before_start(
-                                                &init_failed,
-                                                &start_gate,
-                                                &end_gate,
-                                            );
-                                            return Err(err);
-                                        }
-                                    };
-                                    clients.push((c, s));
-                                }
-                                worker_direct(
-                                    clients,
-                                    DirectWorkerSpec {
-                                        conn_offset,
-                                        total_conns,
-                                        workload,
-                                        sync_mode: SyncMode::PerStatement,
-                                        use_ring: false,
-                                        inflight,
-                                        write_total,
-                                        copy_in_n,
-                                        timing,
-                                    },
-                                    sync,
-                                )
-                                .await
-                            }
                             ClientMode::Pool => {
                                 worker_pool(
                                     move || {
@@ -800,6 +772,9 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                                     sync,
                                 )
                                 .await
+                            }
+                            ClientMode::CompioPoolCrate => {
+                                worker_external_pool::<UnixTransport>(env, task_spec, sync).await
                             }
                             ClientMode::Service => {
                                 worker_service(
@@ -818,7 +793,8 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                             }
                             ClientMode::DirectPerStatement
                             | ClientMode::DirectGroup
-                            | ClientMode::DirectRing => {
+                            | ClientMode::DirectRing
+                            | ClientMode::TxPipeline => {
                                 let sync_mode = if env.mode == ClientMode::DirectGroup {
                                     SyncMode::GroupStream
                                 } else {
@@ -838,7 +814,7 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                                             return Err(err);
                                         }
                                     };
-                                    let s = match prepare_direct(&mut c, workload).await {
+                                    let s = match prepare_direct(&mut c, workload, env.mode).await {
                                         Ok(s) => s,
                                         Err(err) => {
                                             drop(c.close().await);
@@ -878,59 +854,6 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                     }
                 } else {
                     match env.mode {
-                        ClientMode::Readiness => {
-                            #[cfg(unix)]
-                            {
-                                let mut clients = Vec::with_capacity(conns);
-                                for _ in 0..conns {
-                                    let mut c = match connect_readiness(&env).await {
-                                        Ok(c) => c,
-                                        Err(err) => {
-                                            abort_before_start(
-                                                &init_failed,
-                                                &start_gate,
-                                                &end_gate,
-                                            );
-                                            return Err(err);
-                                        }
-                                    };
-                                    let s = match prepare_direct(&mut c, workload).await {
-                                        Ok(s) => s,
-                                        Err(err) => {
-                                            drop(c.close().await);
-                                            abort_before_start(
-                                                &init_failed,
-                                                &start_gate,
-                                                &end_gate,
-                                            );
-                                            return Err(err);
-                                        }
-                                    };
-                                    clients.push((c, s));
-                                }
-                                worker_direct(
-                                    clients,
-                                    DirectWorkerSpec {
-                                        conn_offset,
-                                        total_conns,
-                                        workload,
-                                        sync_mode: SyncMode::PerStatement,
-                                        use_ring: false,
-                                        inflight,
-                                        write_total,
-                                        copy_in_n,
-                                        timing,
-                                    },
-                                    sync,
-                                )
-                                .await
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                abort_before_start(&init_failed, &start_gate, &end_gate);
-                                Err("compio-readiness 模式仅支持 Unix 平台".to_owned())
-                            }
-                        }
                         ClientMode::Pool => {
                             worker_pool(
                                 move || {
@@ -945,6 +868,17 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                                 sync,
                             )
                             .await
+                        }
+                        ClientMode::CompioPoolCrate => {
+                            #[cfg(unix)]
+                            {
+                                worker_external_pool::<TcpTransport>(env, task_spec, sync).await
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                abort_before_start(&init_failed, &start_gate, &end_gate);
+                                Err("compio-pool-crate 模式仅支持 Unix 平台".to_owned())
+                            }
                         }
                         ClientMode::Service => {
                             worker_service(
@@ -963,7 +897,8 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                         }
                         ClientMode::DirectPerStatement
                         | ClientMode::DirectGroup
-                        | ClientMode::DirectRing => {
+                        | ClientMode::DirectRing
+                        | ClientMode::TxPipeline => {
                             let sync_mode = if env.mode == ClientMode::DirectGroup {
                                 SyncMode::GroupStream
                             } else {
@@ -979,7 +914,7 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                                         return Err(err);
                                     }
                                 };
-                                let s = match prepare_direct(&mut c, workload).await {
+                                let s = match prepare_direct(&mut c, workload, env.mode).await {
                                     Ok(s) => s,
                                     Err(err) => {
                                         drop(c.close().await);
@@ -1081,7 +1016,7 @@ async fn worker_direct<T: WireTransport + 'static>(
     });
     let lane_count = clients.len();
 
-    // 在 start_gate 之前预分配直方图与每连接预派生协程（预热与测量共享同一协程与复用环/时间戳数组）。
+    // 在 start_gate 之前为本 worker 预分配共享直方图（与 tokio-tpc 线程局部直方图对齐，保持 L1/L2 缓存常驻）与每连接预派生协程。
     let worker_latency = Rc::new(RefCell::new(Latency::new()));
     let warmup_err_cell = Rc::new(RefCell::new(None::<String>));
     let go_gate = LocalGate::new(lane_count);
@@ -1287,26 +1222,31 @@ async fn run_direct_lane<T: WireTransport>(
 ) -> Result<(u64, u64), String> {
     let mut completed = 0_u64;
     let mut payload_bytes = 0_u64;
+    let latency = ctx.latency;
 
     match plan {
-        DirectPlan::Read(statement) if ctx.inflight == 1 => loop {
-            let now = Instant::now();
-            if !quota.should_continue_at(now, ctx.deadline, ctx.hard_deadline, completed) {
-                break;
+        DirectPlan::Read(statement) if ctx.inflight == 1 => {
+            let mut now = Instant::now();
+            loop {
+                if !quota.should_continue_at(now, ctx.deadline, ctx.hard_deadline, completed) {
+                    break;
+                }
+                let value: i32 = conn
+                    .query_one(statement, &[Parameter::from(VALUE)])
+                    .await
+                    .map_err(|_| "单值点查失败".to_owned())?;
+                if value != VALUE {
+                    return Err("查询返回值与输入不符".to_owned());
+                }
+                completed += 1;
+                payload_bytes += 4;
+                let finished = Instant::now();
+                if let Some(lat) = latency {
+                    lat.borrow_mut().record(duration_nanos(now, finished));
+                }
+                now = finished;
             }
-            let value: i32 = conn
-                .query_one(statement, &[Parameter::from(VALUE)])
-                .await
-                .map_err(|_| "单值点查失败".to_owned())?;
-            if value != VALUE {
-                return Err("查询返回值与输入不符".to_owned());
-            }
-            completed += 1;
-            payload_bytes += 4;
-            if let Some(lat) = ctx.latency {
-                lat.borrow_mut().record(elapsed_nanos(now));
-            }
-        },
+        }
         DirectPlan::Read(statement) if ctx.use_ring => {
             let depth = NonZeroUsize::new(ctx.inflight).ok_or("inflight 必须大于零")?;
             let ring = prealloc_ring.ok_or("缺少预分配 BatchRing")?;
@@ -1314,22 +1254,33 @@ async fn run_direct_lane<T: WireTransport>(
             let ring_mask_u64 = latency::usize_to_u64(ring_mask);
             let inflight_u64 = latency::usize_to_u64(ctx.inflight);
             let options = PipelineOptions::per_statement(depth, conn.options().scheduling);
+            let measure = latency.is_some();
             let mut admitted = 0_u64;
             let mut allowed = true;
-            while admitted < inflight_u64
-                && quota.should_continue_pipelined(
-                    ctx.deadline,
-                    ctx.hard_deadline,
-                    admitted,
-                    &mut allowed,
-                )
-            {
-                if ctx.latency.is_some()
-                    && let Some(slot) = ctx
-                        .starts
-                        .get(usize::try_from(admitted & ring_mask_u64).unwrap_or(0))
+            while admitted < inflight_u64 {
+                let now = if measure || (admitted & latency::PIPELINE_DEADLINE_MASK) == 0 {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                if allowed
+                    && (admitted & latency::PIPELINE_DEADLINE_MASK) == 0
+                    && let Some(ts) = now
                 {
-                    slot.set(Instant::now());
+                    allowed =
+                        quota.should_continue_at(ts, ctx.deadline, ctx.hard_deadline, admitted);
+                }
+                if !allowed {
+                    break;
+                }
+                if measure
+                    && let (Some(ts), Some(slot)) = (
+                        now,
+                        ctx.starts
+                            .get(usize::try_from(admitted & ring_mask_u64).unwrap_or(0)),
+                    )
+                {
+                    slot.set(ts);
                 }
                 ring.try_push(admitted, VALUE)
                     .map_err(|_| "BatchRing 初始入队失败".to_owned())?;
@@ -1361,39 +1312,46 @@ async fn run_direct_lane<T: WireTransport>(
                     let Ok(()) = cq.result;
                     completed += 1;
                     payload_bytes += 4;
-                    if let Some(lat) = ctx.latency
-                        && let Some(slot) = ctx
+                    let now = if let Some(lat) = latency {
+                        let ts = Instant::now();
+                        if let Some(slot) = ctx
                             .starts
                             .get(usize::try_from(cq.user_data & ring_mask_u64).unwrap_or(0))
-                    {
-                        lat.borrow_mut().record(elapsed_nanos(slot.get()));
-                    }
-                    if quota.should_continue_pipelined(
-                        ctx.deadline,
-                        ctx.hard_deadline,
-                        admitted,
-                        &mut allowed,
-                    ) {
-                        let start = ctx.latency.map(|_| Instant::now());
-                        if submitter.try_push(admitted, VALUE).is_ok() {
-                            if let Some(start) = start
-                                && let Some(slot) = ctx
-                                    .starts
-                                    .get(usize::try_from(admitted & ring_mask_u64).unwrap_or(0))
-                            {
-                                slot.set(start);
-                            }
-                            admitted = admitted.wrapping_add(1);
+                        {
+                            lat.borrow_mut().record(duration_nanos(slot.get(), ts));
                         }
+                        Some(ts)
+                    } else {
+                        None
+                    };
+                    if allowed && (admitted & latency::PIPELINE_DEADLINE_MASK) == 0 {
+                        let check_ts = now.unwrap_or_else(Instant::now);
+                        allowed = quota.should_continue_at(
+                            check_ts,
+                            ctx.deadline,
+                            ctx.hard_deadline,
+                            admitted,
+                        );
+                    }
+                    if allowed && submitter.try_push(admitted, VALUE).is_ok() {
+                        if let (Some(ts), Some(slot)) = (
+                            now,
+                            ctx.starts
+                                .get(usize::try_from(admitted & ring_mask_u64).unwrap_or(0)),
+                        ) {
+                            slot.set(ts);
+                        }
+                        admitted = admitted.wrapping_add(1);
                     }
                     PipelineControl::Continue
                 },
             )
             .await
-            .map_err(|err| format!("BatchRing 流式双环执行失败：{err}"))?;
+            .map_err(|_| "BatchRing 流式双环执行失败".to_owned())?;
         }
         DirectPlan::Read(statement) => {
             let depth = NonZeroUsize::new(ctx.inflight).ok_or("inflight 必须大于零")?;
+            let depth_u64 = latency::usize_to_u64(depth.get());
             let ring_mask = ctx.starts.len().saturating_sub(1);
             let ring_mask_u64 = latency::usize_to_u64(ring_mask);
             let scheduling = conn.options().scheduling;
@@ -1402,36 +1360,59 @@ async fn run_direct_lane<T: WireTransport>(
                 SyncMode::Group => PipelineOptions::group(depth, scheduling),
                 SyncMode::GroupStream => PipelineOptions::group_stream(depth, scheduling),
             };
+            let measure = latency.is_some();
+            let per_stmt = ctx.sync_mode == SyncMode::PerStatement;
             let mut admitted = 0_u64;
             let mut allowed = true;
             let current_val = Cell::new(None::<i32>);
-            conn.pipeline_window(
+            let reuse_ts = Cell::new(None::<Instant>);
+            let mut pipeline_fut = std::pin::pin!(conn.pipeline_window(
                 options,
                 |stage| {
-                    if !quota.should_continue_pipelined(
-                        ctx.deadline,
-                        ctx.hard_deadline,
-                        admitted,
-                        &mut allowed,
-                    ) {
+                    // 组同步模式仅在整组边界（admitted % depth == 0）检查配额，保证每次发出完整 D 条组并与 pgx-group / zero-compio-group 时钟开销严格一致。
+                    let check_quota = if per_stmt {
+                        (admitted & latency::PIPELINE_DEADLINE_MASK) == 0
+                    } else {
+                        admitted.is_multiple_of(depth_u64)
+                    };
+                    let now = if let Some(ts) = reuse_ts.take() {
+                        Some(ts)
+                    } else if measure || check_quota {
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    if allowed
+                        && check_quota
+                        && let Some(ts) = now
+                    {
+                        allowed =
+                            quota.should_continue_at(ts, ctx.deadline, ctx.hard_deadline, admitted);
+                    }
+                    if !allowed {
+                        reuse_ts.set(None);
                         return Ok(PipelineSupply::Exhausted);
                     }
-                    if ctx.latency.is_some()
-                        && let Some(slot) = ctx
-                            .starts
-                            .get(usize::try_from(admitted & ring_mask_u64).unwrap_or(0))
+                    if measure
+                        && let (Some(ts), Some(slot)) = (
+                            now,
+                            ctx.starts
+                                .get(usize::try_from(admitted & ring_mask_u64).unwrap_or(0)),
+                        )
                     {
-                        slot.set(Instant::now());
+                        slot.set(ts);
                     }
                     admitted = admitted.wrapping_add(1);
                     stage.push(statement, &[Parameter::from(VALUE)])
                 },
                 |_index, row| {
+                    reuse_ts.set(None);
                     let val: i32 = row.get(0)?;
                     current_val.set(Some(val));
                     Ok(PipelineControl::Continue)
                 },
                 |index, event| {
+                    reuse_ts.set(None);
                     match event {
                         PipelineMemberEvent::Completed(_) => {
                             if current_val.take() != Some(VALUE) {
@@ -1439,10 +1420,14 @@ async fn run_direct_lane<T: WireTransport>(
                             }
                             completed += 1;
                             payload_bytes += 4;
-                            if let Some(lat) = ctx.latency
+                            if let Some(lat) = latency
                                 && let Some(slot) = ctx.starts.get(index & ring_mask)
                             {
-                                lat.borrow_mut().record(elapsed_nanos(slot.get()));
+                                let ts = Instant::now();
+                                lat.borrow_mut().record(duration_nanos(slot.get(), ts));
+                                if per_stmt {
+                                    reuse_ts.set(Some(ts));
+                                }
                             }
                         }
                         PipelineMemberEvent::DatabaseError(err) => {
@@ -1454,50 +1439,81 @@ async fn run_direct_lane<T: WireTransport>(
                     }
                     Ok(PipelineControl::Continue)
                 },
-            )
+            ));
+            // 同步轮次内仅单槽复用刚完成成员的时间戳；一旦退出接纳进入异步 I/O 挂起等待，立即清除缓存时间戳。
+            std::future::poll_fn(|cx| {
+                let res = pipeline_fut.as_mut().poll(cx);
+                if res.is_pending() {
+                    reuse_ts.set(None);
+                }
+                res
+            })
             .await
             .map_err(|_| "流水线批查询失败".to_owned())?;
         }
-        DirectPlan::Write(stmt) => loop {
-            let now = Instant::now();
-            if !quota.should_continue_at(now, ctx.deadline, ctx.hard_deadline, completed) {
-                break;
+        DirectPlan::Write(stmt) => {
+            let mut now = Instant::now();
+            loop {
+                if !quota.should_continue_at(now, ctx.deadline, ctx.hard_deadline, completed) {
+                    break;
+                }
+                let key = write_key(ctx.lane_id, completed, ctx.total_lanes, ctx.write_total);
+                exec_write_tx(conn, stmt, key).await?;
+                completed += 1;
+                payload_bytes += 12;
+                let finished = Instant::now();
+                if let Some(lat) = latency {
+                    lat.borrow_mut().record(duration_nanos(now, finished));
+                }
+                now = finished;
             }
-            let key = write_key(ctx.lane_id, completed, ctx.total_lanes, ctx.write_total);
-            exec_write_tx(conn, stmt, key).await?;
-            completed += 1;
-            payload_bytes += 12;
-            if let Some(lat) = ctx.latency {
-                lat.borrow_mut().record(elapsed_nanos(now));
+        }
+        DirectPlan::TxPipeline(tx_plan, stmt) => {
+            let mut now = Instant::now();
+            loop {
+                if !quota.should_continue_at(now, ctx.deadline, ctx.hard_deadline, completed) {
+                    break;
+                }
+                let key = write_key(ctx.lane_id, completed, ctx.total_lanes, ctx.write_total);
+                exec_write_tx_pipeline(conn, tx_plan, stmt, key).await?;
+                completed += 1;
+                payload_bytes += 12;
+                let finished = Instant::now();
+                if let Some(lat) = latency {
+                    lat.borrow_mut().record(duration_nanos(now, finished));
+                }
+                now = finished;
             }
-        },
-        DirectPlan::CopyIn => {
+        }
+        DirectPlan::CopyIn(stmt) => {
             let expected_rows = latency::usize_to_u64(copy_in_rows());
             let copy_limits = CopyInLimits::standard();
+            let mut now = Instant::now();
             loop {
-                let now = Instant::now();
                 if !quota.should_continue_at(now, ctx.deadline, ctx.hard_deadline, completed) {
                     break;
                 }
                 let input = conn
-                    .copy_in(SQL_COPY_IN, copy_limits)
+                    .copy_in_prepared(stmt, copy_limits)
                     .await
                     .map_err(|_| "启动 COPY IN 失败".to_owned())?;
                 let confirmed = input
-                    .finish_with(ctx.copy_in_payload)
+                    .send_and_finish(ctx.copy_in_payload)
                     .await
                     .map_err(|_| "完成 COPY IN 失败".to_owned())?;
                 if confirmed.rows != expected_rows {
                     return Err("COPY IN 服务端确认行数不符".to_owned());
                 }
-                completed += 1;
+                completed += expected_rows;
                 payload_bytes += latency::usize_to_u64(ctx.copy_in_payload.len());
-                if let Some(lat) = ctx.latency {
-                    lat.borrow_mut().record(elapsed_nanos(now));
+                let finished = Instant::now();
+                if let Some(lat) = latency {
+                    lat.borrow_mut().record(duration_nanos(now, finished));
                 }
+                now = finished;
             }
         }
-        DirectPlan::CopyOut => {
+        DirectPlan::CopyOut(stmt) => {
             let expected_rows = copy_out_rows();
             let expected_bytes = latency::expected_copy_out_bytes(expected_rows)?;
             let copy_limits = CopyOutLimits {
@@ -1507,14 +1523,15 @@ async fn run_direct_lane<T: WireTransport>(
                 ..CopyOutLimits::standard()
             };
             let expected_rows = latency::usize_to_u64(expected_rows);
+            let measure = latency.is_some();
+            let mut now = Instant::now();
             loop {
-                let now = Instant::now();
                 if !quota.should_continue_at(now, ctx.deadline, ctx.hard_deadline, completed) {
                     break;
                 }
-                let mut last_ts = ctx.latency.map(|_| now);
+                let mut last_ts = measure.then_some(now);
                 let output = conn
-                    .copy_out(SQL_COPY_OUT, copy_limits)
+                    .copy_out_prepared(stmt, copy_limits)
                     .await
                     .map_err(|_| "启动 COPY OUT 失败".to_owned())?;
                 let mut bytes = 0_u64;
@@ -1526,12 +1543,10 @@ async fn run_direct_lane<T: WireTransport>(
                         }
                         bytes += latency::usize_to_u64(chunk.len());
                         frames += 1;
-                        if let (Some(lat), Some(prev)) = (ctx.latency, last_ts.as_mut()) {
-                            let now = Instant::now();
-                            let ns = u64::try_from(now.saturating_duration_since(*prev).as_nanos())
-                                .unwrap_or(u64::MAX);
-                            *prev = now;
-                            lat.borrow_mut().record(ns);
+                        if let (Some(lat), Some(prev)) = (latency, last_ts.as_mut()) {
+                            let ts = Instant::now();
+                            lat.borrow_mut().record(duration_nanos(*prev, ts));
+                            *prev = ts;
                         }
                         Ok(())
                     })
@@ -1542,6 +1557,7 @@ async fn run_direct_lane<T: WireTransport>(
                 }
                 completed += frames;
                 payload_bytes += bytes;
+                now = last_ts.unwrap_or_else(Instant::now);
             }
         }
     }
@@ -1584,6 +1600,333 @@ async fn exec_write_tx<T: WireTransport>(
     }
     tx.commit().await.map_err(|_| "提交事务失败".to_owned())?;
     Ok(())
+}
+
+async fn exec_write_tx_pipeline<T: WireTransport>(
+    conn: &mut Connection<T>,
+    tx_plan: &PreparedTransaction,
+    stmt: &PreparedStatement,
+    key: i32,
+) -> Result<(), String> {
+    let mut row_out: Option<(i64, i32)> = None;
+    let params = [
+        Parameter::from(1_i64),
+        Parameter::from(1_i32),
+        Parameter::from(key),
+    ];
+    conn.query_transaction_for_each(tx_plan, stmt, &params, |row| {
+        let bal: i64 = row.get(0)?;
+        let ver: i32 = row.get(1)?;
+        row_out = Some((bal, ver));
+        Ok(())
+    })
+    .await
+    .map_err(|_| "单往返流水线事务执行失败".to_owned())?;
+    let Some((bal, ver)) = row_out else {
+        return Err("单往返流水线事务未返回行".to_owned());
+    };
+    if !latency::valid_write_result(bal, ver) {
+        return Err("单往返流水线事务返回值异常".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+trait PoolableTransport: WireTransport + Sized + 'static {
+    async fn connect_transport(env: &BenchEnv) -> Result<Connection<Self>, String>;
+}
+
+#[cfg(unix)]
+impl PoolableTransport for TcpTransport {
+    async fn connect_transport(env: &BenchEnv) -> Result<Connection<Self>, String> {
+        connect_plain(env).await
+    }
+}
+
+#[cfg(unix)]
+impl PoolableTransport for UnixTransport {
+    async fn connect_transport(env: &BenchEnv) -> Result<Connection<Self>, String> {
+        connect_unix(env).await
+    }
+}
+
+#[cfg(unix)]
+impl PoolableTransport for TlsTransport {
+    async fn connect_transport(env: &BenchEnv) -> Result<Connection<Self>, String> {
+        connect_tls(env).await
+    }
+}
+
+#[cfg(unix)]
+struct ExternalPoolManager<T> {
+    env: BenchEnv,
+    workload: Workload,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+
+#[cfg(unix)]
+impl<T: PoolableTransport> compio_pool::ManageConnection for ExternalPoolManager<T> {
+    type Connection = Option<(Connection<T>, PreparedStatement)>;
+    type Error = std::io::Error;
+
+    async fn connect(&self) -> std::io::Result<Self::Connection> {
+        let mut conn = T::connect_transport(&self.env)
+            .await
+            .map_err(std::io::Error::other)?;
+        let stmt = prepare_for(&mut conn, self.workload)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(Some((conn, stmt)))
+    }
+
+    async fn is_valid(&self, conn: &mut Self::Connection) -> std::io::Result<()> {
+        if conn
+            .as_ref()
+            .is_some_and(|(c, _)| c.reuse_state() == ReuseState::ProtocolIdle)
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("连接状态不可复用"))
+        }
+    }
+
+    fn has_broken(&self, conn: &mut Self::Connection) -> bool {
+        !conn
+            .as_ref()
+            .is_some_and(|(c, _)| c.reuse_state() == ReuseState::ProtocolIdle)
+    }
+}
+
+/// 第三方 `compio-pool` crate 连接池对照模式（禁用借出探活与超期回收，预先 `warm` 建满热连接）。
+#[cfg(unix)]
+async fn worker_external_pool<T: PoolableTransport>(
+    env: BenchEnv,
+    spec: TaskWorkerSpec,
+    sync: WorkerSync<'_>,
+) -> Result<(u64, u64, Latency), String> {
+    let Ok(max_size) = u32::try_from(spec.connections) else {
+        abort_before_start(sync.init_failed, sync.start_gate, sync.end_gate);
+        return Err("compio-pool 容量超出范围".to_owned());
+    };
+    if max_size == 0 {
+        abort_before_start(sync.init_failed, sync.start_gate, sync.end_gate);
+        return Err("连接池容量必须大于零".to_owned());
+    }
+    let pool = compio_pool::Pool::builder()
+        .max_size(max_size)
+        .min_idle(max_size)
+        .test_on_check_out(false)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connection_timeout(Duration::from_secs(spec.timing.max_seconds.max(600)))
+        .build(ExternalPoolManager::<T> {
+            env,
+            workload: spec.workload,
+            _marker: std::marker::PhantomData,
+        });
+    let local = pool.local();
+    if local.warm().await.is_err() {
+        pool.close();
+        local.clear();
+        abort_before_start(sync.init_failed, sync.start_gate, sync.end_gate);
+        return Err("预热 compio-pool 失败".to_owned());
+    }
+
+    let worker_latency = Rc::new(RefCell::new(Latency::new()));
+    let warmup_err_cell = Rc::new(RefCell::new(None::<String>));
+    let go_gate = LocalGate::new(spec.tasks);
+    let ready_cd = LocalCountdown::new(spec.tasks);
+    let done_cd = LocalCountdown::new(spec.tasks);
+    let local_abort = Rc::new(Cell::new(false));
+    let deadlines = Rc::new(Cell::new((Instant::now(), Instant::now())));
+
+    let warmup_deadline = Instant::now() + Duration::from_secs(spec.timing.warmup_seconds);
+    let mut task_handles = Vec::with_capacity(spec.tasks);
+    for local_idx in 0..spec.tasks {
+        let local_pool = local.clone();
+        let lat = Rc::clone(&worker_latency);
+        let warm_err = Rc::clone(&warmup_err_cell);
+        let gate = go_gate.clone();
+        let ready = ready_cd.clone();
+        let done = done_cd.clone();
+        let abort = Rc::clone(&local_abort);
+        let dl = Rc::clone(&deadlines);
+        let mut lane_quota = sync.quota.lane();
+        let lane_id = spec.task_offset + local_idx;
+        task_handles.push(compio::runtime::spawn(async move {
+            let mut ready_guard = CountdownGuard::new(ready);
+            let mut done_guard = CountdownGuard::new(done);
+
+            let mut iter = 0_u64;
+            while Instant::now() < warmup_deadline {
+                if let Err(err) = exec_external_pool_once(
+                    &local_pool,
+                    spec.workload,
+                    lane_id,
+                    iter,
+                    spec.total_tasks,
+                    spec.write_total,
+                )
+                .await
+                {
+                    let mut slot = warm_err.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    break;
+                }
+                iter += 1;
+            }
+
+            latency::write_warmup::record(iter);
+
+            ready_guard.arrive_now();
+            gate.wait().await;
+            if abort.get() {
+                done_guard.arrive_now();
+                return Ok::<u64, String>(0);
+            }
+
+            let (deadline, hard_deadline) = dl.get();
+            let mut count = 0_u64;
+            let mut res = Ok(());
+            let mut t0 = Instant::now();
+            loop {
+                if !lane_quota.should_continue_at(t0, deadline, hard_deadline, count) {
+                    break;
+                }
+                if let Err(err) = exec_external_pool_once(
+                    &local_pool,
+                    spec.workload,
+                    lane_id,
+                    count,
+                    spec.total_tasks,
+                    spec.write_total,
+                )
+                .await
+                {
+                    latency::mark_failure(&err);
+                    res = Err(err);
+                    break;
+                }
+                count += 1;
+                let finished = Instant::now();
+                lat.borrow_mut().record(duration_nanos(t0, finished));
+                t0 = finished;
+            }
+            done_guard.arrive_now();
+            res.map(|()| count)
+        }));
+    }
+
+    ready_cd.wait().await;
+    let warmup_err = warmup_err_cell.borrow_mut().take();
+    if warmup_err.is_some() {
+        sync.init_failed.store(true, Ordering::Release);
+    }
+
+    sync.start_gate.wait();
+    sync.start_gate.wait();
+    if sync.init_failed.load(Ordering::Acquire) {
+        local_abort.set(true);
+        go_gate.open();
+        sync.end_gate.wait();
+        sync.end_gate.wait();
+        for h in task_handles {
+            drop(h.await);
+        }
+        close_external_pool(&pool, &local).await;
+        return match warmup_err {
+            Some(err) => Err(err),
+            None => Ok((0, 0, Latency::new())),
+        };
+    }
+
+    let now = Instant::now();
+    deadlines.set((
+        now + Duration::from_secs(spec.timing.seconds),
+        now + Duration::from_secs(spec.timing.max_seconds),
+    ));
+    go_gate.open();
+    done_cd.wait().await;
+
+    sync.end_gate.wait();
+    sync.end_gate.wait();
+
+    let mut total = 0_u64;
+    let mut first_err: Option<String> = None;
+    for h in task_handles {
+        match h.await {
+            Ok(Ok(c)) => total += c,
+            Ok(Err(err)) if first_err.is_none() => first_err = Some(err),
+            Err(_) if first_err.is_none() => first_err = Some("测量任务 panic".to_owned()),
+            _ => {}
+        }
+    }
+    close_external_pool(&pool, &local).await;
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    let bytes_per_op = if spec.workload == Workload::Write {
+        12
+    } else {
+        4
+    };
+    let latency = Rc::try_unwrap(worker_latency)
+        .map_err(|_| "worker 直方图仍有未释放引用".to_owned())?
+        .into_inner();
+    Ok((total, total * bytes_per_op, latency))
+}
+
+#[cfg(unix)]
+async fn close_external_pool<T: PoolableTransport>(
+    pool: &compio_pool::Pool<ExternalPoolManager<T>>,
+    local: &compio_pool::LocalPool<ExternalPoolManager<T>>,
+) {
+    while local.state().idle_connections > 0 {
+        let Ok(mut guard) = local.get().await else {
+            break;
+        };
+        if let Some((conn, _)) = guard.take() {
+            drop(conn.close().await);
+        }
+    }
+    pool.close();
+    local.clear();
+}
+
+#[cfg(unix)]
+async fn exec_external_pool_once<T: PoolableTransport>(
+    local: &compio_pool::LocalPool<ExternalPoolManager<T>>,
+    workload: Workload,
+    lane_id: usize,
+    iter: u64,
+    total_tasks: usize,
+    write_total: usize,
+) -> Result<(), String> {
+    let mut guard = local
+        .get()
+        .await
+        .map_err(|_| "compio-pool 获取连接失败".to_owned())?;
+    let Some((conn, stmt)) = guard.as_mut() else {
+        return Err("compio-pool 连接槽位为空".to_owned());
+    };
+    let res = match workload {
+        Workload::Write => {
+            let key = write_key(lane_id, iter, total_tasks, write_total);
+            exec_write_tx(conn, stmt, key).await
+        }
+        _ => match conn.query_one::<i32>(stmt, &[Parameter::from(VALUE)]).await {
+            Ok(v) if v == VALUE => Ok(()),
+            Ok(_) => Err("返回值不符".to_owned()),
+            Err(_) => Err("池点查失败".to_owned()),
+        },
+    };
+    let need_retire = res.is_err() && conn.reuse_state() != ReuseState::ProtocolIdle;
+    if need_retire && let Some((broken, _)) = guard.take() {
+        drop(broken.close().await);
+    }
+    res
 }
 
 /// 独占借还连接池模式（`compio-pool`，每连接 `inflight=1`，与 `deadpool`/`sqlx-pool`/`pgxpool` 对等）。
@@ -1680,8 +2023,8 @@ where
             let (deadline, hard_deadline) = dl.get();
             let mut count = 0_u64;
             let mut res = Ok(());
+            let mut t0 = Instant::now();
             loop {
-                let t0 = Instant::now();
                 if !lane_quota.should_continue_at(t0, deadline, hard_deadline, count) {
                     break;
                 }
@@ -1700,7 +2043,9 @@ where
                     break;
                 }
                 count += 1;
-                lat.borrow_mut().record(elapsed_nanos(t0));
+                let finished = Instant::now();
+                lat.borrow_mut().record(duration_nanos(t0, finished));
+                t0 = finished;
             }
             done_guard.arrive_now();
             res.map(|()| count)
@@ -1796,7 +2141,8 @@ async fn exec_pool_once<T: WireTransport + 'static>(
             }
         }
     };
-    let hygiene = if res.is_ok() && lease.connection().reuse_state() == ReuseState::ProtocolIdle {
+    // PoolReuse::VerifyOnRelease 在归还内部已校验 reuse_state() == ProtocolIdle，无需在外层重复检查。
+    let hygiene = if res.is_ok() {
         SessionHygiene::Verified
     } else {
         SessionHygiene::Quarantine
@@ -1805,9 +2151,10 @@ async fn exec_pool_once<T: WireTransport + 'static>(
     res
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct BatchReadOp {
     inflight: usize,
+    max_conns_per_worker: usize,
 }
 
 impl<T: WireTransport> BatchOperation<T, PreparedStatement> for BatchReadOp {
@@ -1826,22 +2173,44 @@ impl<T: WireTransport> BatchOperation<T, PreparedStatement> for BatchReadOp {
         state: &mut PreparedStatement,
         deliverer: &BatchDeliverer<Self::Request, Self::Response, Self::Error>,
     ) -> SessionHygiene {
+        if deliverer.max_batch_size().get() == 1 || self.inflight <= 1 {
+            let stmt = &*state;
+            let mut idx = 0_usize;
+            while let Some(v) = deliverer.try_pull() {
+                let outcome = match connection
+                    .query_one::<i32>(stmt, &[Parameter::from(v)])
+                    .await
+                {
+                    Ok(got) if got == VALUE => Ok(()),
+                    Ok(_) => Err("返回值不符".to_owned()),
+                    Err(_) => Err("读取单条派发结果失败".to_owned()),
+                };
+                let failed = outcome.is_err();
+                deliverer.deliver(idx, outcome);
+                idx += 1;
+                if failed && connection.reuse_state() != ReuseState::ProtocolIdle {
+                    deliverer.fail_remaining(|| "连接异常中断".to_owned());
+                    return SessionHygiene::Quarantine;
+                }
+            }
+            return if connection.reuse_state() == ReuseState::ProtocolIdle {
+                SessionHygiene::Verified
+            } else {
+                SessionHygiene::Quarantine
+            };
+        }
+
         let Some(depth) =
             NonZeroUsize::new(self.inflight.min(deliverer.max_batch_size().get()).max(1))
         else {
             deliverer.fail_remaining(|| "无效批深度".to_owned());
             return SessionHygiene::Quarantine;
         };
-        // D >= 2 时按半窗帧数设置协作让出额度，使调用协程在窗中段即刻补推新请求，避免每窗排空归还租约。
-        let scheduling = if depth.get() >= 2 {
-            let quantum_units = depth.get().saturating_mul(2).clamp(4, 256);
-            NonZeroUsize::new(quantum_units).map_or_else(
-                || connection.options().scheduling,
-                ExecutionScheduling::cooperative,
-            )
-        } else {
-            connection.options().scheduling
-        };
+        let scheduling = scheduling_for(
+            Workload::Concurrency,
+            depth.get(),
+            self.max_conns_per_worker,
+        );
         let opts = PipelineOptions::per_statement(depth, scheduling);
         let stmt = &*state;
         let current_val = Cell::new(None::<i32>);
@@ -2006,6 +2375,7 @@ where
         pool.clone(),
         BatchReadOp {
             inflight: max_batch.get(),
+            max_conns_per_worker: spec.connections,
         },
         limits,
     ) {
@@ -2057,12 +2427,9 @@ where
             let mut done_guard = CountdownGuard::new(done);
 
             let execute = async |request| {
-                let reply = d
-                    .try_submit(request)
-                    .map_err(|rejected| format!("派发请求未获接纳：{:?}", rejected.reason))?;
-                reply
+                d.submit(request)
                     .await
-                    .map_err(|_| "已接纳的派发请求执行失败".to_owned())
+                    .map_err(|err| format!("派发请求执行失败：{err}"))
             };
             let mut iter = 0_u64;
             while Instant::now() < warmup_deadline {
@@ -2093,8 +2460,8 @@ where
             let (deadline, hard_deadline) = dl.get();
             let mut count = 0_u64;
             let mut res = Ok(());
+            let mut t0 = Instant::now();
             loop {
-                let t0 = Instant::now();
                 if !lane_quota.should_continue_at(t0, deadline, hard_deadline, count) {
                     break;
                 }
@@ -2109,7 +2476,9 @@ where
                     break;
                 }
                 count += 1;
-                lat.borrow_mut().record(elapsed_nanos(t0));
+                let finished = Instant::now();
+                lat.borrow_mut().record(duration_nanos(t0, finished));
+                t0 = finished;
             }
             done_guard.arrive_now();
             res.map(|()| count)

@@ -3,7 +3,7 @@
 
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
-if [[ ${1-} == -h || ${1-} == --help ]]; then
+if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
     printf '%s\n' '用法：[BIN_DIR=<输出目录>] bash bench-compare/build.sh'
     printf '%s\n' '在客户端机生成 native 与 allocations 两套 release 对照基准二进制并签发 build-info.json。'
     exit 0
@@ -33,7 +33,7 @@ for mode in native allocations; do
     features=()
     if [[ $mode == allocations ]]; then features=(--features alloc-stats); fi
     mkdir -p "$out/$mode"
-    for client in compio compio-sync tokio sqlx diesel seaorm; do
+    for client in compio compio-sync compio-bridge zero-compio tokio sqlx diesel seaorm; do
         client_features=("${features[@]}")
         if [[ $client == diesel ]]; then client_features+=(--features libpq-copy); fi
         name="compare-$client"
@@ -41,6 +41,13 @@ for mode in native allocations; do
             "${client_features[@]}" --manifest-path "$base/$client-client/Cargo.toml" \
             | python3 "$base/build_info.py" cargo-executable "$name")
         install -m 755 -- "$program" "$out/$mode/$name"
+        if [[ $client == zero-compio ]]; then
+            tls_features=("${features[@]}" --features tls)
+            tls_program=$(cargo build --locked --release --bin "$name" --message-format=json-render-diagnostics \
+                "${tls_features[@]}" --manifest-path "$base/$client-client/Cargo.toml" \
+                | python3 "$base/build_info.py" cargo-executable "$name")
+            install -m 755 -- "$tls_program" "$out/$mode/${name}-tls"
+        fi
     done
 done
 (cd "$base/go-pgx-client" && go build -mod=readonly -trimpath -buildvcs=false -o "$out/native/compare-pgx" .)

@@ -13,24 +13,27 @@ use futures_core::Stream;
 use crate::{
     Error, OnError, QueryOptions,
     client::{
-        boundary::{CopyResponse, ProtocolCore, drain_management_to_ready, management_cleanup},
-        statement::StatementRegistry,
+        boundary::{
+            CopyResponse, ManagementDrain, ProtocolCore, drain_management_to_ready,
+            flush_trailing_sends, flush_trailing_sends_with_error, management_cleanup,
+            yield_on_transport,
+        },
+        query::QueryCancelGuard,
+        statement::{PreparedStatement, StatementRegistry},
     },
     config::{CopyInLimits, CopyOutLimits, QueryLimits},
     error::DatabaseError,
-    scheduler::{ExecutionQuantum, ExecutionScheduling},
+    scheduler::{ExecutionQuantum, ExecutionScheduling, spend_buffered_frame},
     transport::{CopyFlush, DrainAction, WireTransport},
     types::Format,
     wire::{
-        BackendMessage, ProtocolError, encode_copy_data, encode_copy_data_batch, encode_copy_done,
-        encode_copy_fail, parse_backend,
+        BackendMessage, CommandTag, ProtocolError, encode_copy_data, encode_copy_data_batch,
+        encode_copy_done, encode_copy_fail, encode_sync, match_fused_simple_cmd_ready,
+        parse_backend, parse_command_complete, parse_command_tag,
     },
 };
 
 const INLINE_COPY_COLUMN_FORMATS: usize = 32;
-/// 连续载荷自动分片的网络流水线步长（64 KiB 线协议帧，含 5 字节帧头）：
-/// 兼顾 L1/套接字写缓冲命中与远端后端提前启动首批发片解析。
-const COPY_STREAM_PACKET_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 enum CopyColumnFormatsRepr {
@@ -51,6 +54,13 @@ impl CopyColumnFormats {
         buf: [Format::Text; INLINE_COPY_COLUMN_FORMATS],
         len: 0,
     });
+
+    /// 构造空列格式列表（零堆分配）。
+    #[must_use]
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
 
     /// 借用底层列格式切片。
     #[must_use]
@@ -111,10 +121,10 @@ impl CopyColumnFormats {
     }
 }
 
-impl Default for CopyColumnFormats {
+impl std::hash::Hash for CopyColumnFormats {
     #[inline]
-    fn default() -> Self {
-        Self::EMPTY
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
     }
 }
 
@@ -228,7 +238,7 @@ impl<'a> IntoIterator for &'a CopyColumnFormats {
 }
 
 /// `COPY` 启动后服务端通告的格式元数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CopyInfo {
     /// 整体传输格式（文本或二进制）。
     pub overall_format: Format,
@@ -237,7 +247,7 @@ pub struct CopyInfo {
 }
 
 /// `COPY` 正常结束后的完成摘要。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CopyCompletion {
     /// 服务端报告导入或导出的行数。
     pub rows: u64,
@@ -247,7 +257,7 @@ pub struct CopyCompletion {
 
 /// 预留 5 字节 `CopyData` 协议帧头的零拷贝写缓冲，实现 [`std::io::Write`]。
 ///
-/// 写入完毕后通过 [`CopyIn::send_owned`] 直接转移底层 `Vec<u8>` 给发送环，零载荷拷贝。
+/// 写入完毕后可通过 [`CopyIn::send_buffer`] 原地零拷贝发送并自动回收底层缓冲，或通过 [`CopyIn::send_owned`] 按值移交发送环。
 pub struct CopyDataBuffer {
     buf: Vec<u8>,
     max_payload_bytes: usize,
@@ -265,13 +275,29 @@ impl fmt::Debug for CopyDataBuffer {
 impl CopyDataBuffer {
     /// 按载荷最大字节上限构造缓冲（仅预留必要头部与容量，绝不提前零填充载荷区）。
     pub fn new(max_payload_bytes: usize) -> Result<Self, Error> {
-        let total = max_payload_bytes
+        Self::with_capacity(max_payload_bytes, max_payload_bytes)
+    }
+
+    /// 按指定初始预留载荷容量与最大载荷上限构造缓冲（初始容量不超过 `max_payload_bytes`，零提前零填充）。
+    pub fn with_capacity(
+        initial_payload_capacity: usize,
+        max_payload_bytes: usize,
+    ) -> Result<Self, Error> {
+        if initial_payload_capacity > max_payload_bytes {
+            return Err(Error::InvalidInput(
+                "CopyDataBuffer initial_payload_capacity exceeds max_payload_bytes",
+            ));
+        }
+        let _ = max_payload_bytes
             .checked_add(5)
             .ok_or_else(|| Error::Limit("CopyDataBuffer capacity overflow"))?;
         let _ = i32::try_from(max_payload_bytes.saturating_add(4))
             .map_err(|_| Error::Limit("CopyDataBuffer exceeds i32::MAX frame limit"))?;
+        let reserve = initial_payload_capacity
+            .checked_add(5)
+            .ok_or_else(|| Error::Limit("CopyDataBuffer capacity overflow"))?;
         let mut buf = Vec::new();
-        buf.try_reserve_exact(total)?;
+        buf.try_reserve_exact(reserve)?;
         buf.extend_from_slice(&[b'd', 0, 0, 0, 4]);
         Ok(Self {
             buf,
@@ -303,7 +329,11 @@ impl CopyDataBuffer {
     /// 清空已写载荷并保留容量以供复用。
     #[inline]
     pub fn clear(&mut self) {
-        self.buf.truncate(5);
+        if self.buf.len() >= 5 {
+            self.buf.truncate(5);
+        } else {
+            self.buf.clear();
+        }
     }
 
     /// 追加载荷切片，超限时返回 [`Error::Limit`]。
@@ -316,21 +346,47 @@ impl CopyDataBuffer {
         if next > self.max_payload_bytes {
             return Err(Error::Limit("CopyDataBuffer payload exceeds limit"));
         }
+        if self.buf.len() < 5 {
+            self.buf.clear();
+            let needed = bytes
+                .len()
+                .checked_add(5)
+                .ok_or_else(|| Error::Limit("CopyDataBuffer capacity overflow"))?;
+            self.buf.try_reserve(needed)?;
+            self.buf.extend_from_slice(&[b'd', 0, 0, 0, 4]);
+        } else {
+            let target_total = next
+                .checked_add(5)
+                .ok_or_else(|| Error::Limit("CopyDataBuffer capacity overflow"))?;
+            if self.buf.capacity() < target_total {
+                self.buf.try_reserve(target_total - self.buf.len())?;
+            }
+        }
         self.buf.extend_from_slice(bytes);
         Ok(())
     }
 
-    /// 回填 5 字节 `CopyData` 帧头并交出底层完整帧 `Vec<u8>`。
-    fn into_wire_packet(mut self) -> Result<Vec<u8>, Error> {
-        let payload_len = self.len();
+    /// 回填 5 字节 `CopyData` 帧头。
+    fn write_wire_header(buf: &mut [u8]) -> Result<(), Error> {
+        let payload_len = buf.len().saturating_sub(5);
         let declared = payload_len
             .checked_add(4)
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| Error::Limit("CopyData frame length overflow"))?;
-        if let Some(hdr) = self.buf.get_mut(0..5) {
+        if let Some(hdr) = buf.get_mut(0..5) {
             let [l0, l1, l2, l3] = declared.to_be_bytes();
             hdr.copy_from_slice(&[b'd', l0, l1, l2, l3]);
+            Ok(())
+        } else {
+            Err(Error::InvalidInput(
+                "CopyDataBuffer missing 5-byte frame header",
+            ))
         }
+    }
+
+    /// 回填 5 字节 `CopyData` 帧头并交出底层完整帧 `Vec<u8>`。
+    fn into_wire_packet(mut self) -> Result<Vec<u8>, Error> {
+        Self::write_wire_header(&mut self.buf)?;
         Ok(self.buf)
     }
 }
@@ -355,6 +411,113 @@ impl io::Write for CopyDataBuffer {
     }
 }
 
+/// 计算单次 `TxRing` 尾缓冲预算 `avail_wire` 内可连续打包的最大 `CopyData` 窗口：
+/// 返回 `(载荷总字节数, 含 5 字节帧头的线字节总数, 消费切片长度)`。
+fn plan_copy_data_window(
+    cursor: &[u8],
+    max_chunk_payload: usize,
+    avail_wire: usize,
+) -> Result<(usize, usize, usize), Error> {
+    if avail_wire < 6 {
+        return Err(Error::Limit("COPY IN max_request_len is too small"));
+    }
+    let max_chunk_wire = max_chunk_payload
+        .checked_add(5)
+        .ok_or_else(|| Error::Limit("COPY IN frame length overflow"))?;
+    let full_in_cursor = cursor.len() / max_chunk_payload;
+    let max_full_frames = avail_wire / max_chunk_wire;
+    if full_in_cursor < max_full_frames {
+        let rem = cursor.len() % max_chunk_payload;
+        let full_wire = full_in_cursor.saturating_mul(max_chunk_wire);
+        if rem == 0 {
+            return Ok((cursor.len(), full_wire, cursor.len()));
+        }
+        let rem_wire = rem.saturating_add(5);
+        if full_wire.saturating_add(rem_wire) <= avail_wire {
+            let total_wire = full_wire.saturating_add(rem_wire);
+            return Ok((cursor.len(), total_wire, cursor.len()));
+        }
+        if full_in_cursor > 0 {
+            let take = full_in_cursor.saturating_mul(max_chunk_payload);
+            return Ok((take, full_wire, take));
+        }
+        let take = avail_wire.saturating_sub(5).min(cursor.len());
+        return Ok((take, take.saturating_add(5), take));
+    }
+    if max_full_frames > 0 {
+        let take = max_full_frames.saturating_mul(max_chunk_payload);
+        let wire = max_full_frames.saturating_mul(max_chunk_wire);
+        return Ok((take, wire, take));
+    }
+    let take = avail_wire.saturating_sub(5).min(cursor.len());
+    Ok((take, take.saturating_add(5), take))
+}
+
+/// 单次预留并将切片按 `max_chunk_payload` 连续编码为多条 `CopyData` 线帧，异常时回滚输出长度。
+fn encode_chunked_copy_data(
+    out: &mut Vec<u8>,
+    payload: &[u8],
+    max_chunk_payload: usize,
+    reserve_wire: usize,
+    max_bytes: usize,
+) -> Result<(), Error> {
+    let target_end = out
+        .len()
+        .checked_add(reserve_wire)
+        .ok_or_else(|| Error::Limit("COPY IN batch length overflow"))?;
+    if target_end > max_bytes {
+        return Err(Error::Limit("COPY IN batch exceeds max_request_len"));
+    }
+    if out.capacity() < target_end {
+        out.try_reserve(target_end.saturating_sub(out.len()))?;
+    }
+    let start = out.len();
+    let mut guard = std::mem::DropGuard::new(out, |buf| buf.truncate(start));
+    for chunk in payload.chunks(max_chunk_payload) {
+        encode_copy_data(&mut guard, chunk, max_bytes)?;
+    }
+    let _ = std::mem::DropGuard::dismiss(guard);
+    Ok(())
+}
+
+/// 将聚集直写发生部分写出后尚未发出的尾部字节（跳过前 `skip_bytes`）追加至 `out`。
+#[cold]
+fn stage_unwritten_vectored(
+    out: &mut Vec<u8>,
+    segments: &[&[u8]],
+    mut skip_bytes: usize,
+    remaining_wire: usize,
+    max_bytes: usize,
+) -> Result<(), Error> {
+    let target_end = out
+        .len()
+        .checked_add(remaining_wire)
+        .ok_or_else(|| Error::Limit("COPY IN batch length overflow"))?;
+    if target_end > max_bytes {
+        return Err(Error::Limit("COPY IN batch exceeds max_request_len"));
+    }
+    if out.capacity() < target_end {
+        out.try_reserve(target_end.saturating_sub(out.len()))?;
+    }
+    for &seg in segments {
+        if skip_bytes >= seg.len() {
+            skip_bytes -= seg.len();
+            continue;
+        }
+        if let Some(tail) = seg.get(skip_bytes..) {
+            out.extend_from_slice(tail);
+        }
+        skip_bytes = 0;
+    }
+    Ok(())
+}
+
+enum DirectCopySend {
+    NotAttempted,
+    SentAll,
+    PartialStaged,
+}
+
 /// 活跃的 `COPY ... FROM STDIN` 写入句柄。
 #[derive(Debug)]
 pub struct CopyIn<'c, T: WireTransport> {
@@ -362,24 +525,317 @@ pub struct CopyIn<'c, T: WireTransport> {
     core: &'c mut ProtocolCore,
     info: CopyInfo,
     limits: CopyInLimits,
+    query_limits: QueryLimits,
     scheduling: ExecutionScheduling,
+    on_error: OnError,
     bytes_sent: usize,
     controls: usize,
     read_pending: bool,
+    extended_protocol: bool,
     finished: bool,
 }
 
+enum UploadFrameStep {
+    Consumed(usize),
+    NonFatalError(DatabaseError),
+}
+
+async fn start_copy_handshake<T: WireTransport>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    registry: &mut StatementRegistry,
+    sql: &str,
+    expect_in: bool,
+    options: QueryOptions,
+    quantum: &mut ExecutionQuantum,
+) -> Result<(CopyInfo, usize), Error> {
+    core.submit_simple_query(transport.as_transport_mut(), registry, sql)?;
+    drive_copy_handshake(
+        transport, core, registry, expect_in, false, options, quantum,
+    )
+    .await
+}
+
+async fn start_prepared_copy_handshake<T: WireTransport>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    registry: &mut StatementRegistry,
+    stmt: &PreparedStatement,
+    expect_in: bool,
+    options: QueryOptions,
+    quantum: &mut ExecutionQuantum,
+) -> Result<(CopyInfo, usize), Error> {
+    core.sync_statements(registry);
+    registry.check_owner(stmt)?;
+    if stmt.has_rows() {
+        return Err(Error::InvalidInput(
+            "COPY prepared statement cannot have result columns",
+        ));
+    }
+    {
+        let tr = transport.as_transport_mut();
+        let raw_max = tr.max_request_len();
+        tr.discard_staged();
+        let enc_res = {
+            let (stage, read_offset) = tr.stage_with_read_offset();
+            let max_req = read_offset.saturating_add(raw_max);
+            stmt.validate_and_encode(stage, &[], true, max_req)
+        }
+        .and_then(|()| tr.commit_staged().map(|_| ()));
+        if let Err(err) = enc_res {
+            tr.discard_staged();
+            return Err(err);
+        }
+        tr.clear_optimistic_recv();
+        core.published_prepared_copy();
+    }
+    drive_copy_handshake(transport, core, registry, expect_in, true, options, quantum).await
+}
+
+const fn copy_direction_mismatch_error(extended_protocol: bool, expect_in: bool) -> Error {
+    Error::InvalidInput(match (extended_protocol, expect_in) {
+        (false, true) => "SQL did not start COPY FROM STDIN",
+        (false, false) => "SQL did not start COPY TO STDOUT",
+        (true, true) => "prepared statement did not start COPY FROM STDIN",
+        (true, false) => "prepared statement did not start COPY TO STDOUT",
+    })
+}
+
+async fn drive_copy_handshake<T: WireTransport>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    registry: &mut StatementRegistry,
+    expect_in: bool,
+    extended_protocol: bool,
+    options: QueryOptions,
+    quantum: &mut ExecutionQuantum,
+) -> Result<(CopyInfo, usize), Error> {
+    let mut core = QueryCancelGuard::new(core, options.limits, options.on_error);
+    let max_control_messages = options.limits.max_control_messages;
+    let mut controls = 0;
+    let mut copy_info: Option<CopyInfo> = None;
+    let mut db_error: Option<DatabaseError> = None;
+    let mut saw_command_complete = false;
+
+    enum HandshakeMismatch {
+        Drainable { row_columns: Option<usize> },
+        Unrecoverable,
+    }
+
+    while copy_info.is_none() && core.remaining_boundaries > 0 {
+        if quantum.is_exhausted() {
+            yield_on_transport(quantum, transport, &mut core).await?;
+        }
+        let suspended = transport
+            .as_transport_mut()
+            .next_frame_after_owner_check()
+            .await
+            .inspect_err(|_| core.mark_broken())?;
+        quantum.refill_if(suspended);
+        while copy_info.is_none() && core.remaining_boundaries > 0 && !quantum.is_exhausted() {
+            let tr = transport.as_transport_mut();
+            let had_db_error = db_error.is_some();
+            let tag;
+            let mut mismatch: Option<HandshakeMismatch> = None;
+            let frame_len = {
+                let Some(frame) = tr.try_current_frame()? else {
+                    break;
+                };
+                tag = frame.tag;
+                if saw_command_complete && matches!(tag, b'G' | b'H') {
+                    if let Err(err) = parse_backend(frame) {
+                        core.mark_broken();
+                        tr.break_connection();
+                        return Err(Error::protocol(err));
+                    }
+                    core.mark_discard_only();
+                    tr.break_connection();
+                    core.disarm();
+                    return Err(copy_direction_mismatch_error(extended_protocol, expect_in));
+                }
+                if let Err(err) = core.check_query_response(tag) {
+                    tr.break_connection();
+                    return Err(err);
+                }
+                let frame_len = frame.payload.len().saturating_add(5);
+                let msg = match parse_backend(frame) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        core.mark_broken();
+                        tr.break_connection();
+                        return Err(Error::protocol(err));
+                    }
+                };
+                let handled_async = match core.handle_async_message(&msg) {
+                    Ok(handled) => handled,
+                    Err(err) => {
+                        if core.broken {
+                            tr.break_connection();
+                        }
+                        return Err(err);
+                    }
+                };
+                if !handled_async {
+                    let resp_opt = match msg {
+                        BackendMessage::BindComplete if extended_protocol => None,
+                        BackendMessage::CommandComplete(cmd_tag) => {
+                            let parsed_tag = match parse_command_tag(cmd_tag) {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    core.mark_broken();
+                                    tr.break_connection();
+                                    return Err(Error::protocol(err));
+                                }
+                            };
+                            if parsed_tag.invalidates_statements() {
+                                registry.clear_all();
+                            }
+                            saw_command_complete = true;
+                            None
+                        }
+                        BackendMessage::EmptyQueryResponse => None,
+                        BackendMessage::CopyInResponse(resp) if expect_in => Some(resp),
+                        BackendMessage::CopyOutResponse(resp) if !expect_in => Some(resp),
+                        BackendMessage::RowDescription(desc) => {
+                            mismatch = Some(HandshakeMismatch::Drainable {
+                                row_columns: Some(desc.len()),
+                            });
+                            None
+                        }
+                        BackendMessage::CopyOutResponse(_) if expect_in => {
+                            core.expect_copy_response(CopyResponse::Data);
+                            mismatch = Some(HandshakeMismatch::Drainable { row_columns: None });
+                            None
+                        }
+                        BackendMessage::CopyInResponse(_) if !expect_in => {
+                            mismatch = Some(HandshakeMismatch::Unrecoverable);
+                            None
+                        }
+                        BackendMessage::ErrorResponse(err) => {
+                            let dbe = DatabaseError::from_response(err);
+                            if dbe.is_fatal() {
+                                core.mark_broken();
+                                tr.break_connection();
+                                return Err(Error::Database(dbe));
+                            }
+                            let _ = db_error.get_or_insert(dbe);
+                            None
+                        }
+                        BackendMessage::ReadyForQuery(status) => {
+                            core.observe_ready(status);
+                            core.remaining_boundaries = core.remaining_boundaries.saturating_sub(1);
+                            None
+                        }
+                        _ => {
+                            core.mark_broken();
+                            tr.break_connection();
+                            return Err(Error::protocol(ProtocolError::InvalidField(
+                                "unexpected backend message during COPY handshake",
+                            )));
+                        }
+                    };
+                    if let Some(resp) = resp_opt {
+                        let column_formats = match CopyColumnFormats::from_exact_iter(
+                            resp.columns,
+                            resp.column_formats(),
+                        ) {
+                            Ok(formats) => formats,
+                            Err(err) => {
+                                core.mark_broken();
+                                tr.break_connection();
+                                return Err(err);
+                            }
+                        };
+                        copy_info = Some(CopyInfo {
+                            overall_format: resp.overall_format,
+                            column_formats,
+                        });
+                    }
+                }
+                frame_len
+            };
+            if matches!(mismatch, Some(HandshakeMismatch::Unrecoverable)) {
+                core.mark_discard_only();
+                transport.as_transport_mut().break_connection();
+                core.disarm();
+                return Err(copy_direction_mismatch_error(extended_protocol, expect_in));
+            }
+            transport.as_transport_mut().consume_frame()?;
+            quantum.spend_bytes(frame_len);
+            core.charge_control_limit(max_control_messages, &mut controls, tag, had_db_error)?;
+            if let Some(HandshakeMismatch::Drainable { row_columns }) = mismatch {
+                let primary = copy_direction_mismatch_error(extended_protocol, expect_in);
+                match options.on_error {
+                    OnError::Discard => {
+                        core.mark_discard_only();
+                        core.disarm();
+                        return Err(primary);
+                    }
+                    OnError::RecoverExplicitly => {
+                        core.record_recovery_limits(options.limits);
+                        core.disarm();
+                        return Err(primary);
+                    }
+                    OnError::DrainToReady => {
+                        if row_columns.is_some_and(|cols| cols > options.limits.max_columns) {
+                            core.mark_discard_only();
+                            core.disarm();
+                            return Err(management_cleanup(
+                                primary,
+                                Error::Limit("recovery exceeded max_columns"),
+                            ));
+                        }
+                        let management = ManagementDrain {
+                            limit: max_control_messages,
+                            spent: controls,
+                            seen_nonfatal_error: db_error.is_some(),
+                        };
+                        if let Err(cleanup) = drain_management_to_ready(
+                            transport,
+                            &mut core,
+                            options.limits,
+                            quantum,
+                            None,
+                            management,
+                        )
+                        .await
+                        {
+                            core.mark_discard_only();
+                            core.disarm();
+                            return Err(management_cleanup(primary, cleanup));
+                        }
+                        core.disarm();
+                        return Err(primary);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dbe) = db_error {
+        return Err(
+            flush_trailing_sends_with_error(transport, &mut core, Error::Database(dbe)).await,
+        );
+    }
+    let Some(info) = copy_info else {
+        let err = copy_direction_mismatch_error(extended_protocol, expect_in);
+        return Err(flush_trailing_sends_with_error(transport, &mut core, err).await);
+    };
+    core.disarm();
+    Ok((info, controls))
+}
+
 impl<'c, T: WireTransport> CopyIn<'c, T> {
-    pub(crate) async fn start(
+    pub(crate) async fn start<const PREVALIDATED: bool>(
         transport: &'c mut T,
         core: &'c mut ProtocolCore,
         registry: &mut StatementRegistry,
         sql: &str,
         limits: CopyInLimits,
-        scheduling: ExecutionScheduling,
+        options: QueryOptions,
     ) -> Result<Self, Error> {
         transport.as_transport().check_owner()?;
-        let tr = transport.as_transport_mut();
+        let tr = transport.as_transport();
         // 先检查连接是否损坏/不可复用，再检查是否有在途操作占用连接。
         if core.broken || core.discard_only || tr.is_broken() {
             return Err(Error::Broken);
@@ -388,121 +844,80 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
             return Err(Error::Busy);
         }
         limits.validate()?;
+        if !PREVALIDATED {
+            options.validate()?;
+        }
 
-        core.submit_simple_query(tr, registry, sql)?;
-
-        let mut quantum = ExecutionQuantum::new(scheduling);
-        let mut controls = 0;
-        let mut copy_info: Option<CopyInfo> = None;
-        let mut db_error: Option<DatabaseError> = None;
-
-        while copy_info.is_none() && core.remaining_boundaries > 0 {
-            if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(transport.as_transport().owner())
-                    .await?;
-            }
-            let suspended = transport
-                .as_transport_mut()
-                .next_frame_after_owner_check()
+        let mut quantum = ExecutionQuantum::new(options.scheduling);
+        let (info, controls) =
+            start_copy_handshake(transport, core, registry, sql, true, options, &mut quantum)
                 .await?;
-            quantum.refill_if(suspended);
-            while copy_info.is_none() && core.remaining_boundaries > 0 && !quantum.is_exhausted() {
-                let tr = transport.as_transport_mut();
-                let had_db_error = db_error.is_some();
-                let tag;
-                let frame_len = {
-                    let Some(frame) = tr.try_current_frame()? else {
-                        break;
-                    };
-                    tag = frame.tag;
-                    if let Err(err) = core.check_query_response(tag) {
-                        tr.break_connection();
-                        return Err(err);
-                    }
-                    let frame_len = frame.payload.len().saturating_add(5);
-                    let msg = match parse_backend(frame) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            core.mark_broken();
-                            tr.break_connection();
-                            return Err(Error::protocol(err));
-                        }
-                    };
-                    let handled_async = match core.handle_async_message(&msg) {
-                        Ok(handled) => handled,
-                        Err(err) => {
-                            if core.broken {
-                                tr.break_connection();
-                            }
-                            return Err(err);
-                        }
-                    };
-                    if !handled_async {
-                        match msg {
-                            BackendMessage::CopyInResponse(resp) => {
-                                let column_formats = match CopyColumnFormats::from_exact_iter(
-                                    resp.columns,
-                                    resp.column_formats(),
-                                ) {
-                                    Ok(formats) => formats,
-                                    Err(err) => {
-                                        core.mark_broken();
-                                        tr.break_connection();
-                                        return Err(err);
-                                    }
-                                };
-                                copy_info = Some(CopyInfo {
-                                    overall_format: resp.overall_format,
-                                    column_formats,
-                                });
-                            }
-                            BackendMessage::ErrorResponse(err) => {
-                                let dbe = DatabaseError::from_response(err);
-                                if dbe.is_fatal() {
-                                    core.mark_broken();
-                                    tr.break_connection();
-                                    return Err(Error::Database(dbe));
-                                }
-                                let _ = db_error.get_or_insert(dbe);
-                            }
-                            BackendMessage::ReadyForQuery(status) => {
-                                core.observe_ready(status);
-                                core.remaining_boundaries =
-                                    core.remaining_boundaries.saturating_sub(1);
-                            }
-                            _ => {
-                                core.mark_broken();
-                                tr.break_connection();
-                                return Err(Error::protocol(ProtocolError::InvalidField(
-                                    "SQL did not initiate COPY FROM STDIN",
-                                )));
-                            }
-                        }
-                    }
-                    frame_len
-                };
-                transport.as_transport_mut().consume_frame()?;
-                quantum.spend_bytes(frame_len);
-                core.charge_management(&mut controls, tag, had_db_error)?;
-            }
-        }
-
-        if let Some(dbe) = db_error {
-            return Err(Error::Database(dbe));
-        }
-        let info =
-            copy_info.ok_or_else(|| Error::InvalidInput("SQL did not start COPY FROM STDIN"))?;
+        transport.as_transport_mut().clear_optimistic_recv();
         core.exclusive_exchange = true;
+        core.expect_copy_response(CopyResponse::Command);
         Ok(Self {
             transport,
             core,
             info,
             limits,
-            scheduling,
+            query_limits: options.limits,
+            scheduling: options.scheduling,
+            on_error: options.on_error,
             bytes_sent: 0,
             controls,
             read_pending: false,
+            extended_protocol: false,
+            finished: false,
+        })
+    }
+
+    pub(crate) async fn start_prepared<const PREVALIDATED: bool>(
+        transport: &'c mut T,
+        core: &'c mut ProtocolCore,
+        registry: &mut StatementRegistry,
+        stmt: &PreparedStatement,
+        limits: CopyInLimits,
+        options: QueryOptions,
+    ) -> Result<Self, Error> {
+        transport.as_transport().check_owner()?;
+        let tr = transport.as_transport();
+        if core.broken || core.discard_only || tr.is_broken() {
+            return Err(Error::Broken);
+        }
+        if core.has_pending_exchange() {
+            return Err(Error::Busy);
+        }
+        limits.validate()?;
+        if !PREVALIDATED {
+            options.validate()?;
+        }
+
+        let mut quantum = ExecutionQuantum::new(options.scheduling);
+        let (info, controls) = start_prepared_copy_handshake(
+            transport,
+            core,
+            registry,
+            stmt,
+            true,
+            options,
+            &mut quantum,
+        )
+        .await?;
+        transport.as_transport_mut().clear_optimistic_recv();
+        core.exclusive_exchange = true;
+        core.expect_copy_response(CopyResponse::Command);
+        Ok(Self {
+            transport,
+            core,
+            info,
+            limits,
+            query_limits: options.limits,
+            scheduling: options.scheduling,
+            on_error: options.on_error,
+            bytes_sent: 0,
+            controls,
+            read_pending: false,
+            extended_protocol: true,
             finished: false,
         })
     }
@@ -514,13 +929,29 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         &self.info
     }
 
-    /// 消费上传时已收到的带外消息。服务端拒绝上传后停止接收新分片，排空已提交报文与最终边界。
+    /// 返回当前 `COPY IN` 流是否已结束。
+    #[must_use]
+    #[inline]
+    pub const fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// 同步消费上传期收到的带外消息（通知、参数状态、告警），零堆分配、零 `Future` 装箱；
+    /// 仅当服务端返回非致命 `ErrorResponse` 且需排空或入队 `Sync` 时转交冷异步恢复分支。
     #[cold]
-    async fn consume_upload_frame(&mut self) -> Result<usize, Error> {
+    fn try_consume_upload_frame(&mut self) -> Result<UploadFrameStep, Error> {
         let tr = self.transport.as_transport_mut();
-        let frame = tr
-            .try_current_frame()?
-            .ok_or_else(|| Error::InvalidInput("missing COPY IN response"))?;
+        let frame = match tr.try_current_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Err(Error::InvalidInput("missing COPY IN response")),
+            Err(err) => {
+                self.core.mark_broken();
+                tr.break_connection();
+                self.core.exclusive_exchange = false;
+                self.finished = true;
+                return Err(err);
+            }
+        };
         let len = frame.payload.len().saturating_add(5);
         let msg = match parse_backend(frame) {
             Ok(msg) => msg,
@@ -540,18 +971,26 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                     self.core.exclusive_exchange = false;
                     self.finished = true;
                     tr.break_connection();
+                } else if self.core.discard_only {
+                    self.core.exclusive_exchange = false;
+                    self.finished = true;
                 }
                 return Err(err);
             }
         };
         if handled_async {
             tr.consume_frame()?;
-            if let Err(err) = self.core.charge_management(&mut self.controls, tag, false) {
+            if let Err(err) = self.core.charge_control_limit(
+                self.query_limits.max_control_messages,
+                &mut self.controls,
+                tag,
+                false,
+            ) {
                 self.core.exclusive_exchange = false;
                 self.finished = true;
                 return Err(err);
             }
-            return Ok(len);
+            return Ok(UploadFrameStep::Consumed(len));
         }
         let BackendMessage::ErrorResponse(response) = msg else {
             self.core.mark_broken();
@@ -565,58 +1004,196 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         let error = DatabaseError::from_response(response);
         tr.consume_frame()?;
         tr.discard_staged();
-        self.finished = true;
-        self.core.exclusive_exchange = false;
         if error.is_fatal() {
             self.core.mark_broken();
             tr.break_connection();
+            self.core.exclusive_exchange = false;
+            self.finished = true;
             return Err(Error::Database(error));
         }
-        self.core.expect_copy_response(CopyResponse::Ready);
-        let mut quantum = ExecutionQuantum::new(self.scheduling);
-        let management = self.core.management_drain(self.controls, true);
-        if let Err(cleanup) = drain_management_to_ready(
-            self.transport,
-            self.core,
-            QueryLimits::short_queries(),
-            &mut quantum,
-            None,
-            management,
-        )
-        .await
-        {
+        if self.on_error == OnError::Discard {
             self.core.mark_discard_only();
-            return Err(management_cleanup(Error::Database(error), cleanup));
+            self.core.exclusive_exchange = false;
+            self.finished = true;
+            return Err(Error::Database(error));
         }
-        Err(Error::Database(error))
+        if !self.extended_protocol && self.on_error == OnError::RecoverExplicitly {
+            self.core.expect_copy_response(CopyResponse::Ready);
+            self.core.record_recovery_limits(self.query_limits);
+            self.core.exclusive_exchange = false;
+            self.finished = true;
+            return Err(Error::Database(error));
+        }
+        Ok(UploadFrameStep::NonFatalError(error))
+    }
+
+    /// 服务端在上传中途返回非致命 `ErrorResponse` 后的冷路径恢复处理。
+    #[cold]
+    async fn recover_upload_error(&mut self, error: DatabaseError) -> Error {
+        if !self.extended_protocol && self.on_error != OnError::DrainToReady {
+            match self.on_error {
+                OnError::RecoverExplicitly => {
+                    self.core.expect_copy_response(CopyResponse::Ready);
+                    self.core.record_recovery_limits(self.query_limits);
+                }
+                OnError::Discard => {
+                    self.core.mark_discard_only();
+                }
+                OnError::DrainToReady => {}
+            }
+            self.core.exclusive_exchange = false;
+            self.finished = true;
+            return Error::Database(error);
+        }
+        Box::pin(self.recover_upload_error_async(error)).await
+    }
+
+    #[cold]
+    async fn recover_upload_error_async(&mut self, error: DatabaseError) -> Error {
+        let query_limits = self.query_limits;
+        let scheduling = self.scheduling;
+        let mut guard = std::mem::DropGuard::new(self, |this| {
+            this.core.exclusive_exchange = false;
+            this.core.mark_discard_only();
+            this.finished = true;
+        });
+        if guard.extended_protocol {
+            // 扩展协议进入 CopyGetData 后已忽略启动包的 Sync；服务端遇到非致命错误后进入 ignore_till_sync，须补发 Sync 触发 ReadyForQuery。
+            let max_req = guard.transport.as_transport().max_request_len();
+            if guard.transport.as_transport().has_committed_tail()
+                && guard
+                    .transport
+                    .as_transport_mut()
+                    .tx_mut()
+                    .seal_committed_tail()
+                    .is_err()
+                && let Err(cleanup) = guard
+                    .transport
+                    .as_transport_mut()
+                    .flush_sends_after_owner_check()
+                    .await
+            {
+                return management_cleanup(Error::Database(error), cleanup);
+            }
+            let stage_res = {
+                let tr = guard.transport.as_transport_mut();
+                tr.discard_staged();
+                let (stage, read_offset) = tr.stage_with_read_offset();
+                let stage_max = read_offset.saturating_add(max_req);
+                encode_sync(stage, stage_max)
+            };
+            if let Err(cleanup) = stage_res {
+                return management_cleanup(Error::Database(error), cleanup);
+            }
+            let commit_res = match guard.transport.as_transport_mut().commit_staged() {
+                Ok(_) => Ok(()),
+                Err(Error::Busy) => match guard
+                    .transport
+                    .as_transport_mut()
+                    .flush_sends_after_owner_check()
+                    .await
+                {
+                    Ok(()) => guard
+                        .transport
+                        .as_transport_mut()
+                        .commit_staged()
+                        .map(|_| ()),
+                    Err(cleanup) => Err(cleanup),
+                },
+                Err(cleanup) => Err(cleanup),
+            };
+            if let Err(cleanup) = commit_res {
+                guard.transport.as_transport_mut().discard_staged();
+                return management_cleanup(Error::Database(error), cleanup);
+            }
+            guard.transport.as_transport_mut().clear_optimistic_recv();
+        }
+        guard.core.expect_copy_response(CopyResponse::Ready);
+        if guard.on_error == OnError::RecoverExplicitly {
+            guard.core.record_recovery_limits(query_limits);
+            let this = std::mem::DropGuard::dismiss(guard);
+            this.core.exclusive_exchange = false;
+            this.finished = true;
+            return Error::Database(error);
+        }
+        let mut quantum = ExecutionQuantum::new(scheduling);
+        let management = ManagementDrain {
+            limit: query_limits.max_control_messages,
+            spent: guard.controls,
+            seen_nonfatal_error: true,
+        };
+        let drain_res = {
+            let this = &mut **guard;
+            drain_management_to_ready(
+                this.transport,
+                this.core,
+                query_limits,
+                &mut quantum,
+                None,
+                management,
+            )
+            .await
+        };
+        if let Err(cleanup) = drain_res {
+            return management_cleanup(Error::Database(error), cleanup);
+        }
+        let this = std::mem::DropGuard::dismiss(guard);
+        this.core.exclusive_exchange = false;
+        this.finished = true;
+        Error::Database(error)
     }
 
     async fn flush_upload(&mut self) -> Result<bool, Error> {
         let mut quantum = ExecutionQuantum::new(self.scheduling);
         let mut any_suspended = false;
         loop {
-            let tr = self.transport.as_transport_mut();
-            let mut resumed = false;
-            let progress = std::future::poll_fn(|cx| {
-                if resumed {
-                    tr.owner().check()?;
-                }
-                let step = tr.poll_copy_in_flush(cx, &mut self.read_pending);
-                resumed |= step.is_pending();
-                step
-            })
-            .await?;
+            let (progress, resumed) = {
+                let tr = self.transport.as_transport_mut();
+                let mut resumed = false;
+                std::future::poll_fn(|cx| {
+                    if resumed && let Err(err) = tr.owner().check() {
+                        self.core.mark_broken();
+                        tr.break_connection();
+                        self.core.exclusive_exchange = false;
+                        self.finished = true;
+                        return Poll::Ready(Err(err));
+                    }
+                    match tr.poll_copy_in_flush(cx, &mut self.read_pending) {
+                        Poll::Pending => {
+                            resumed = true;
+                            Poll::Pending
+                        }
+                        Poll::Ready(Ok(step)) => Poll::Ready(Ok((step, resumed))),
+                        Poll::Ready(Err(err)) => {
+                            self.core.mark_broken();
+                            tr.break_connection();
+                            self.core.exclusive_exchange = false;
+                            self.finished = true;
+                            Poll::Ready(Err(err))
+                        }
+                    }
+                })
+                .await?
+            };
             any_suspended |= resumed;
             if matches!(progress, CopyFlush::Sent) {
                 return Ok(any_suspended);
             }
             quantum.refill_if(resumed);
-            quantum.spend_bytes(Box::pin(self.consume_upload_frame()).await?);
+            match self.try_consume_upload_frame()? {
+                UploadFrameStep::Consumed(bytes) => quantum.spend_bytes(bytes),
+                UploadFrameStep::NonFatalError(error) => {
+                    return Err(self.recover_upload_error(error).await);
+                }
+            }
             if quantum.is_exhausted() {
                 any_suspended = true;
-                quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+                if let Err(err) = yield_on_transport(&mut quantum, self.transport, self.core).await
+                {
+                    self.core.exclusive_exchange = false;
+                    self.finished = true;
+                    return Err(err);
+                }
             }
         }
     }
@@ -650,6 +1227,161 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         self.flush_upload().await
     }
 
+    /// 在发送环完全空闲且最多 8 块 `CopyData` 不超限时，直接从调用方切片向底层套接字发起聚集非阻塞写出（零用户态拷贝）。
+    #[inline]
+    fn try_direct_vectored_chunks(
+        &mut self,
+        chunks: &[&[u8]],
+        trailer: &[u8],
+        limit: usize,
+        max_req: usize,
+    ) -> Result<DirectCopySend, Error> {
+        if chunks.is_empty()
+            || chunks.len() > 8
+            || self.read_pending
+            || self.transport.as_transport().has_unsent()
+            || self.transport.as_transport().has_buffered_rx()
+        {
+            return Ok(DirectCopySend::NotAttempted);
+        }
+        let mut hdrs = [[0_u8; 5]; 8];
+        let mut total_payload = 0_usize;
+        let mut total_wire = 0_usize;
+        for (idx, &chunk) in chunks.iter().enumerate() {
+            let Some(frame_wire) = chunk.len().checked_add(5) else {
+                return Ok(DirectCopySend::NotAttempted);
+            };
+            if frame_wire > limit {
+                return Ok(DirectCopySend::NotAttempted);
+            }
+            let Some(declared) = chunk
+                .len()
+                .checked_add(4)
+                .and_then(|n| i32::try_from(n).ok())
+            else {
+                return Ok(DirectCopySend::NotAttempted);
+            };
+            let Some(next_wire) = total_wire.checked_add(frame_wire) else {
+                return Ok(DirectCopySend::NotAttempted);
+            };
+            total_wire = next_wire;
+            total_payload = total_payload.saturating_add(chunk.len());
+            let [l0, l1, l2, l3] = declared.to_be_bytes();
+            if let Some(hdr) = hdrs.get_mut(idx) {
+                *hdr = [b'd', l0, l1, l2, l3];
+            }
+        }
+        let Some(total_wire) = total_wire.checked_add(trailer.len()) else {
+            return Ok(DirectCopySend::NotAttempted);
+        };
+        if total_wire > max_req {
+            return Ok(DirectCopySend::NotAttempted);
+        }
+
+        let mut iovecs = [io::IoSlice::new(&[]); 17];
+        let mut segments: [&[u8]; 17] = [&[]; 17];
+        let mut seg_idx = 0_usize;
+        for (idx, &chunk) in chunks.iter().enumerate() {
+            let Some(hdr) = hdrs.get(idx) else {
+                return Ok(DirectCopySend::NotAttempted);
+            };
+            if let (Some(iov_h), Some(seg_h)) = (iovecs.get_mut(seg_idx), segments.get_mut(seg_idx))
+            {
+                *iov_h = io::IoSlice::new(hdr);
+                *seg_h = hdr;
+            }
+            seg_idx += 1;
+            if let (Some(iov_p), Some(seg_p)) = (iovecs.get_mut(seg_idx), segments.get_mut(seg_idx))
+            {
+                *iov_p = io::IoSlice::new(chunk);
+                *seg_p = chunk;
+            }
+            seg_idx += 1;
+        }
+        if !trailer.is_empty() {
+            if let (Some(iov_t), Some(seg_t)) = (iovecs.get_mut(seg_idx), segments.get_mut(seg_idx))
+            {
+                *iov_t = io::IoSlice::new(trailer);
+                *seg_t = trailer;
+            }
+            seg_idx += 1;
+        }
+        let iov_slice = iovecs.get(..seg_idx).unwrap_or_default();
+        let written = match self
+            .transport
+            .as_transport_mut()
+            .try_send_vectored_direct(iov_slice)
+        {
+            Ok(None | Some(0)) => return Ok(DirectCopySend::NotAttempted),
+            Ok(Some(n)) => n,
+            Err(err) => {
+                self.core.mark_broken();
+                self.transport.as_transport_mut().break_connection();
+                self.core.exclusive_exchange = false;
+                self.finished = true;
+                return Err(err);
+            }
+        };
+        if written >= total_wire {
+            self.bytes_sent = self.bytes_sent.saturating_add(total_payload);
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::copy_in(total_payload);
+            return Ok(DirectCopySend::SentAll);
+        }
+        let remaining_wire = total_wire - written;
+        let seg_slice = segments.get(..seg_idx).unwrap_or_default();
+        let stage_res = {
+            let tr = self.transport.as_transport_mut();
+            tr.discard_staged();
+            let (stage, read_offset) = tr.stage_with_read_offset();
+            let stage_max = read_offset.saturating_add(max_req);
+            stage_unwritten_vectored(stage, seg_slice, written, remaining_wire, stage_max)
+                .and_then(|()| tr.commit_staged().map(|_| ()))
+        };
+        if let Err(err) = stage_res {
+            let tr = self.transport.as_transport_mut();
+            tr.discard_staged();
+            self.core.mark_broken();
+            tr.break_connection();
+            self.core.exclusive_exchange = false;
+            self.finished = true;
+            return Err(err);
+        }
+        self.bytes_sent = self.bytes_sent.saturating_add(total_payload);
+        #[cfg(feature = "diagnostics")]
+        crate::diagnostics::copy_in(total_payload);
+        Ok(DirectCopySend::PartialStaged)
+    }
+
+    #[inline]
+    fn try_direct_vectored_split_payload(
+        &mut self,
+        payload: &[u8],
+        max_chunk_payload: usize,
+        trailer: &[u8],
+        limit: usize,
+        max_req: usize,
+    ) -> Result<DirectCopySend, Error> {
+        if payload.len() > max_chunk_payload.saturating_mul(8) {
+            return Ok(DirectCopySend::NotAttempted);
+        }
+        let mut chunks: [&[u8]; 8] = [&[]; 8];
+        let mut count = 0_usize;
+        let mut rest = payload;
+        while !rest.is_empty() {
+            let take = rest.len().min(max_chunk_payload);
+            let (head, tail) = rest.split_at_checked(take).unwrap_or((rest, &[]));
+            let Some(slot) = chunks.get_mut(count) else {
+                return Ok(DirectCopySend::NotAttempted);
+            };
+            *slot = head;
+            count += 1;
+            rest = tail;
+        }
+        let slice = chunks.get(..count).unwrap_or_default();
+        self.try_direct_vectored_chunks(slice, trailer, limit, max_req)
+    }
+
     /// 发送单块 `CopyData` 载荷。遇到写背压时会同时处理服务端通知与错误。
     pub async fn send(&mut self, payload: &[u8]) -> Result<(), Error> {
         self.transport.as_transport().check_owner()?;
@@ -662,14 +1394,26 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         if payload.is_empty() {
             return Ok(());
         }
-        let limit = self
-            .limits
-            .max_packet_bytes
-            .min(self.transport.as_transport().max_request_len());
+        let max_req = self.transport.as_transport().max_request_len();
+        let limit = self.limits.max_packet_bytes.min(max_req);
+        if payload.len().checked_add(5).is_some_and(|w| w <= limit) {
+            match self.try_direct_vectored_chunks(&[payload], &[], limit, max_req)? {
+                DirectCopySend::SentAll => return Ok(()),
+                DirectCopySend::PartialStaged => {
+                    let _ = self.flush_upload().await?;
+                    return Ok(());
+                }
+                DirectCopySend::NotAttempted => {}
+            }
+        }
         let _ = self.ensure_clean_tail_for_encode().await?;
-        let tr = self.transport.as_transport_mut();
-        tr.discard_staged();
-        encode_copy_data(tr.stage_mut(), payload, limit)?;
+        {
+            let tr = self.transport.as_transport_mut();
+            tr.discard_staged();
+            let (stage, read_offset) = tr.stage_with_read_offset();
+            let stage_limit = read_offset.saturating_add(limit);
+            encode_copy_data(stage, payload, stage_limit)?;
+        }
         let _ = self.commit_staged().await?;
         let _ = self.flush_committed(payload.len()).await?;
         Ok(())
@@ -687,32 +1431,73 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         if payload.is_empty() {
             return Ok(0);
         }
-        let limit = self
-            .limits
-            .max_packet_bytes
-            .min(self.transport.as_transport().max_request_len());
+        let max_req = self.transport.as_transport().max_request_len();
+        let limit = self.limits.max_packet_bytes.min(max_req);
         let max_chunk_payload = limit
-            .min(COPY_STREAM_PACKET_BYTES)
             .checked_sub(5)
             .filter(|&n| n > 0)
             .ok_or_else(|| Error::Limit("COPY IN max_packet_bytes is too small"))?;
+        match self.try_direct_vectored_split_payload(
+            payload,
+            max_chunk_payload,
+            &[],
+            limit,
+            max_req,
+        )? {
+            DirectCopySend::SentAll => return Ok(payload.len()),
+            DirectCopySend::PartialStaged => {
+                let _ = self.flush_upload().await?;
+                return Ok(payload.len());
+            }
+            DirectCopySend::NotAttempted => {}
+        }
         let mut quantum = ExecutionQuantum::new(self.scheduling);
-        for chunk in payload.chunks(max_chunk_payload) {
-            if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+        let mut cursor = payload;
+        while !cursor.is_empty() {
+            if quantum.is_exhausted()
+                && let Err(err) = yield_on_transport(&mut quantum, self.transport, self.core).await
+            {
+                self.core.exclusive_exchange = false;
+                self.finished = true;
+                return Err(err);
             }
             let mut suspended = self.ensure_clean_tail_for_encode().await?;
-            let tr = self.transport.as_transport_mut();
-            tr.discard_staged();
-            encode_copy_data(tr.stage_mut(), chunk, limit)?;
+            let (window_payload, window_wire, consumed) = {
+                let tr = self.transport.as_transport_mut();
+                tr.discard_staged();
+                let (stage, read_offset) = tr.stage_with_read_offset();
+                let avail_wire = max_req.saturating_sub(stage.len().saturating_sub(read_offset));
+                let (win_payload, win_wire, take_bytes) =
+                    plan_copy_data_window(cursor, max_chunk_payload, avail_wire)?;
+                let stage_max = read_offset.saturating_add(max_req);
+                let slice = cursor.get(..take_bytes).unwrap_or_default();
+                if let Err(err) =
+                    encode_chunked_copy_data(stage, slice, max_chunk_payload, win_wire, stage_max)
+                {
+                    tr.discard_staged();
+                    return Err(err);
+                }
+                (win_payload, win_wire, take_bytes)
+            };
+            cursor = cursor.get(consumed..).unwrap_or_default();
             suspended |= self.commit_staged().await?;
-            suspended |= self.flush_committed(chunk.len()).await?;
+            self.bytes_sent = self.bytes_sent.saturating_add(window_payload);
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::copy_in(window_payload);
+            if cursor.is_empty()
+                || self
+                    .transport
+                    .as_transport_mut()
+                    .tx_mut()
+                    .seal_committed_tail()
+                    .is_err()
+            {
+                suspended |= self.flush_upload().await?;
+            }
             if suspended {
                 quantum.refill_if(true);
             } else {
-                quantum.spend_bytes(chunk.len().saturating_add(5));
+                quantum.spend_bytes(window_wire);
             }
         }
         Ok(payload.len())
@@ -733,14 +1518,48 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let limit = self
-            .limits
-            .max_packet_bytes
-            .min(self.transport.as_transport().max_request_len());
+        let max_req = self.transport.as_transport().max_request_len();
+        let limit = self.limits.max_packet_bytes.min(max_req);
+        if chunks.len() <= 8 {
+            let mut non_empty: [&[u8]; 8] = [&[]; 8];
+            let mut count = 0_usize;
+            for chunk in chunks {
+                let s = chunk.as_ref();
+                if !s.is_empty() {
+                    if let Some(slot) = non_empty.get_mut(count) {
+                        *slot = s;
+                    }
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return Ok(0);
+            }
+            let slice = non_empty.get(..count).unwrap_or_default();
+            let total_payload: usize = slice.iter().map(|s| s.len()).sum();
+            // 仅当整批总重不超过单包预算 limit 时直接聚集写出（保持与 encode_copy_data_batch 单包限额一致）。
+            if total_payload
+                .checked_add(count.saturating_mul(5))
+                .is_some_and(|w| w <= limit)
+            {
+                match self.try_direct_vectored_chunks(slice, &[], limit, max_req)? {
+                    DirectCopySend::SentAll => return Ok(total_payload),
+                    DirectCopySend::PartialStaged => {
+                        let _ = self.flush_upload().await?;
+                        return Ok(total_payload);
+                    }
+                    DirectCopySend::NotAttempted => {}
+                }
+            }
+        }
         let _ = self.ensure_clean_tail_for_encode().await?;
-        let tr = self.transport.as_transport_mut();
-        tr.discard_staged();
-        let payload_bytes = encode_copy_data_batch(tr.stage_mut(), chunks, limit)?;
+        let payload_bytes = {
+            let tr = self.transport.as_transport_mut();
+            tr.discard_staged();
+            let (stage, read_offset) = tr.stage_with_read_offset();
+            let stage_limit = read_offset.saturating_add(limit);
+            encode_copy_data_batch(stage, chunks, stage_limit)?
+        };
         let _ = self.commit_staged().await?;
         let _ = self.flush_committed(payload_bytes).await?;
         Ok(payload_bytes)
@@ -774,6 +1593,62 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         }
         self.transport.as_transport_mut().commit_owned(packet)?;
         let _ = self.flush_committed(payload_len).await?;
+        Ok(payload_len)
+    }
+
+    /// 零拷贝发送并原地回收复用 [`CopyDataBuffer`]（稳态零堆分配、零载荷拷贝且取消安全）。
+    pub async fn send_buffer(&mut self, buffer: &mut CopyDataBuffer) -> Result<usize, Error> {
+        self.transport.as_transport().check_owner()?;
+        if self.core.broken || self.core.discard_only || self.transport.as_transport().is_broken() {
+            return Err(Error::Broken);
+        }
+        if self.finished {
+            return Err(Error::InvalidInput("COPY IN stream is already finished"));
+        }
+        let payload_len = buffer.len();
+        if payload_len == 0 {
+            return Ok(0);
+        }
+        let limit = self
+            .limits
+            .max_packet_bytes
+            .min(self.transport.as_transport().max_request_len());
+        if payload_len.saturating_add(5) > limit {
+            return Err(Error::Limit("CopyDataBuffer exceeds max_packet_bytes"));
+        }
+        CopyDataBuffer::write_wire_header(&mut buffer.buf)?;
+        self.transport.as_transport_mut().discard_staged();
+        if !self.transport.as_transport().has_ready_slot() {
+            let _ = self.flush_upload().await?;
+            self.transport.as_transport_mut().discard_staged();
+        }
+        if self.transport.as_transport().has_committed_tail() {
+            self.transport
+                .as_transport_mut()
+                .tx_mut()
+                .seal_committed_tail()?;
+        }
+        if self.core.broken || self.core.discard_only || self.transport.as_transport().is_broken() {
+            return Err(Error::Broken);
+        }
+        let packet = std::mem::take(&mut buffer.buf);
+        if let Err(err) = self.transport.as_transport_mut().commit_owned(packet) {
+            self.core.mark_discard_only();
+            return Err(err);
+        }
+        let _ = self.flush_committed(payload_len).await?;
+        if let Some(mut spare) = self
+            .transport
+            .as_transport_mut()
+            .tx_mut()
+            .reclaim_spare_or_idle_tail()
+        {
+            spare.clear();
+            if spare.capacity() >= 5 || spare.try_reserve(5).is_ok() {
+                spare.extend_from_slice(&[b'd', 0, 0, 0, 4]);
+                buffer.buf = spare;
+            }
+        }
         Ok(payload_len)
     }
 
@@ -820,6 +1695,10 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                 }
                 if need_owner_check {
                     if let Err(err) = tr.owner().check() {
+                        self.core.mark_broken();
+                        tr.break_connection();
+                        self.core.exclusive_exchange = false;
+                        self.finished = true;
                         return Poll::Ready(Err(err));
                     }
                     need_owner_check = false;
@@ -882,7 +1761,9 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                             if can_stage && let Some(chunk) = pending_chunk.take() {
                                 let slice = chunk.as_ref();
                                 tr.discard_staged();
-                                if let Err(err) = encode_copy_data(tr.stage_mut(), slice, limit) {
+                                let (stage, read_offset) = tr.stage_with_read_offset();
+                                let stage_limit = read_offset.saturating_add(limit);
+                                if let Err(err) = encode_copy_data(stage, slice, stage_limit) {
                                     tr.discard_staged();
                                     return Poll::Ready(Err(err));
                                 }
@@ -939,7 +1820,12 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                                 if staged_payload == 0 {
                                     tr.discard_staged();
                                 }
-                                match encode_copy_data(tr.stage_mut(), slice, limit) {
+                                let enc_res = {
+                                    let (stage, read_offset) = tr.stage_with_read_offset();
+                                    let stage_limit = read_offset.saturating_add(limit);
+                                    encode_copy_data(stage, slice, stage_limit)
+                                };
+                                match enc_res {
                                     Ok(()) => {
                                         staged_payload = staged_payload.saturating_add(slice.len());
                                         total = total.saturating_add(slice.len());
@@ -956,6 +1842,7 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                                                     self.core.mark_broken();
                                                     tr.break_connection();
                                                     self.core.exclusive_exchange = false;
+                                                    self.finished = true;
                                                     return Poll::Ready(Err(err));
                                                 }
                                                 Poll::Pending => {
@@ -1088,6 +1975,7 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                                 self.core.mark_broken();
                                 tr.break_connection();
                                 self.core.exclusive_exchange = false;
+                                self.finished = true;
                                 return Poll::Ready(Err(err));
                             }
                             Poll::Pending => {
@@ -1120,6 +2008,7 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                                 self.core.mark_broken();
                                 tr.break_connection();
                                 self.core.exclusive_exchange = false;
+                                self.finished = true;
                                 return Poll::Ready(Err(err));
                             }
                             Poll::Ready(Ok(())) => {
@@ -1141,25 +2030,37 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
             match step {
                 DuplexStep::Done => return Ok(total),
                 DuplexStep::Frame => {
-                    quantum.spend_bytes(Box::pin(self.consume_upload_frame()).await?);
-                    if quantum.is_exhausted() {
-                        quantum
-                            .yield_on_worker(self.transport.as_transport().owner())
-                            .await?;
+                    match self.try_consume_upload_frame()? {
+                        UploadFrameStep::Consumed(bytes) => quantum.spend_bytes(bytes),
+                        UploadFrameStep::NonFatalError(error) => {
+                            return Err(self.recover_upload_error(error).await);
+                        }
+                    }
+                    if quantum.is_exhausted()
+                        && let Err(err) =
+                            yield_on_transport(&mut quantum, self.transport, self.core).await
+                    {
+                        self.core.exclusive_exchange = false;
+                        self.finished = true;
+                        return Err(err);
                     }
                 }
                 DuplexStep::Yield => {
-                    quantum
-                        .yield_on_worker(self.transport.as_transport().owner())
-                        .await?;
+                    if let Err(err) =
+                        yield_on_transport(&mut quantum, self.transport, self.core).await
+                    {
+                        self.core.exclusive_exchange = false;
+                        self.finished = true;
+                        return Err(err);
+                    }
                     need_owner_check = false;
                 }
             }
         }
     }
 
-    /// 发送任意长度末尾载荷并将末帧 `CopyData` 与 `CopyDone` 合并提交后等待服务端确认，消除尾包单独系统调用。
-    pub async fn finish_with(mut self, payload: &[u8]) -> Result<CopyCompletion, Error> {
+    /// 发送任意长度末尾载荷并将末帧 `CopyData` 与 `CopyDone` 合并提交后等待服务端确认，免去尾包单独系统调用。
+    pub async fn send_and_finish(mut self, payload: &[u8]) -> Result<CopyCompletion, Error> {
         self.transport.as_transport().check_owner()?;
         if self.core.broken || self.core.discard_only || self.transport.as_transport().is_broken() {
             self.finished = true;
@@ -1175,61 +2076,100 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         let max_req = self.transport.as_transport().max_request_len();
         let limit = self.limits.max_packet_bytes.min(max_req);
         let max_chunk_payload = limit
-            .min(COPY_STREAM_PACKET_BYTES)
             .checked_sub(5)
             .filter(|&n| n > 0)
             .ok_or_else(|| Error::Limit("COPY IN max_packet_bytes is too small"))?;
-        let tail_start = payload
-            .len()
-            .saturating_sub(1)
-            .checked_div(max_chunk_payload)
-            .unwrap_or(0)
-            .saturating_mul(max_chunk_payload);
-        let (prefix, tail_chunk) = payload
-            .split_at_checked(tail_start)
-            .unwrap_or((&[], payload));
+        let done_wire = if self.extended_protocol {
+            10_usize
+        } else {
+            5_usize
+        };
+        let trailer: &[u8] = if self.extended_protocol {
+            b"c\0\0\0\x04S\0\0\0\x04"
+        } else {
+            b"c\0\0\0\x04"
+        };
+        match self.try_direct_vectored_split_payload(
+            payload,
+            max_chunk_payload,
+            trailer,
+            limit,
+            max_req,
+        )? {
+            DirectCopySend::SentAll | DirectCopySend::PartialStaged => {
+                return self.await_copy_done_response().await;
+            }
+            DirectCopySend::NotAttempted => {}
+        }
         let mut quantum = ExecutionQuantum::new(self.scheduling);
-        for chunk in prefix.chunks(max_chunk_payload) {
+        let mut cursor = payload;
+        while !cursor.is_empty() {
             if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+                yield_on_transport(&mut quantum, self.transport, self.core).await?;
             }
             let mut suspended = self.ensure_clean_tail_for_encode().await?;
-            let tr = self.transport.as_transport_mut();
-            tr.discard_staged();
-            encode_copy_data(tr.stage_mut(), chunk, limit)?;
+            let (window_payload, window_wire, consumed, appended_done) = {
+                let tr = self.transport.as_transport_mut();
+                tr.discard_staged();
+                let (stage, read_offset) = tr.stage_with_read_offset();
+                let avail_wire = max_req.saturating_sub(stage.len().saturating_sub(read_offset));
+                let (win_payload, win_wire, take_bytes) =
+                    plan_copy_data_window(cursor, max_chunk_payload, avail_wire)?;
+                let is_last = take_bytes == cursor.len();
+                let with_done = is_last && win_wire.saturating_add(done_wire) <= avail_wire;
+                let reserve_wire = if with_done {
+                    win_wire.saturating_add(done_wire)
+                } else {
+                    win_wire
+                };
+                let stage_max = read_offset.saturating_add(max_req);
+                let slice = cursor.get(..take_bytes).unwrap_or_default();
+                let enc_res = encode_chunked_copy_data(
+                    stage,
+                    slice,
+                    max_chunk_payload,
+                    reserve_wire,
+                    stage_max,
+                )
+                .and_then(|()| {
+                    if with_done {
+                        encode_copy_done(stage, stage_max)?;
+                        if self.extended_protocol {
+                            encode_sync(stage, stage_max)?;
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(err) = enc_res {
+                    tr.discard_staged();
+                    return Err(err);
+                }
+                (win_payload, reserve_wire, take_bytes, with_done)
+            };
+            cursor = cursor.get(consumed..).unwrap_or_default();
             suspended |= self.commit_staged().await?;
-            suspended |= self.flush_committed(chunk.len()).await?;
+            self.bytes_sent = self.bytes_sent.saturating_add(window_payload);
+            #[cfg(feature = "diagnostics")]
+            crate::diagnostics::copy_in(window_payload);
+            if appended_done {
+                return self.await_copy_done_response().await;
+            }
+            if !cursor.is_empty()
+                && self
+                    .transport
+                    .as_transport_mut()
+                    .tx_mut()
+                    .seal_committed_tail()
+                    .is_err()
+            {
+                suspended |= self.flush_upload().await?;
+            }
             if suspended {
                 quantum.refill_if(true);
             } else {
-                quantum.spend_bytes(chunk.len().saturating_add(5));
+                quantum.spend_bytes(window_wire);
             }
         }
-        if quantum.is_exhausted() {
-            quantum
-                .yield_on_worker(self.transport.as_transport().owner())
-                .await?;
-        }
-
-        let _ = self.ensure_clean_tail_for_encode().await?;
-        let tr = self.transport.as_transport_mut();
-        tr.discard_staged();
-        encode_copy_data(tr.stage_mut(), tail_chunk, limit)?;
-        if tail_chunk.len().saturating_add(10) <= max_req {
-            encode_copy_done(tr.stage_mut(), max_req)?;
-            let _ = self.commit_staged().await?;
-            self.bytes_sent = self.bytes_sent.saturating_add(tail_chunk.len());
-            #[cfg(feature = "diagnostics")]
-            crate::diagnostics::copy_in(tail_chunk.len());
-            return self.await_copy_done_response().await;
-        }
-
-        let _ = self.commit_staged().await?;
-        self.bytes_sent = self.bytes_sent.saturating_add(tail_chunk.len());
-        #[cfg(feature = "diagnostics")]
-        crate::diagnostics::copy_in(tail_chunk.len());
         self.finish().await
     }
 
@@ -1246,14 +2186,31 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         }
         let max_req = self.transport.as_transport().max_request_len();
         let _ = self.ensure_clean_tail_for_encode().await?;
-        let tr = self.transport.as_transport_mut();
-        tr.discard_staged();
-        encode_copy_done(tr.stage_mut(), max_req)?;
+        {
+            let tr = self.transport.as_transport_mut();
+            tr.discard_staged();
+            let enc_res = {
+                let (stage, read_offset) = tr.stage_with_read_offset();
+                let stage_max = read_offset.saturating_add(max_req);
+                encode_copy_done(stage, stage_max).and_then(|()| {
+                    if self.extended_protocol {
+                        encode_sync(stage, stage_max)
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            if let Err(err) = enc_res {
+                tr.discard_staged();
+                return Err(err);
+            }
+        }
         let _ = self.commit_staged().await?;
         self.await_copy_done_response().await
     }
 
     async fn await_copy_done_response(mut self) -> Result<CopyCompletion, Error> {
+        self.transport.as_transport_mut().clear_optimistic_recv();
         let mut quantum = ExecutionQuantum::new(self.scheduling);
         self.core.expect_copy_response(CopyResponse::Command);
         let mut copy_rows = None;
@@ -1261,16 +2218,58 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
 
         while self.core.remaining_boundaries > 0 {
             if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+                yield_on_transport(&mut quantum, self.transport, self.core).await?;
             }
             let suspended = self
                 .transport
                 .as_transport_mut()
                 .next_frame_after_owner_check()
-                .await?;
+                .await
+                .inspect_err(|_| self.core.mark_broken())?;
             quantum.refill_if(suspended);
+            let init_coop_bytes = quantum.remaining_bytes();
+            if self.core.remaining_boundaries == 1
+                && self.core.is_expecting_copy_command()
+                && copy_rows.is_none()
+                && db_error.is_none()
+                && self.controls < self.query_limits.max_control_messages
+            {
+                let mut fused_done = false;
+                let fast_res = self.transport.as_transport_mut().drain_unread_prefix(
+                    |unread, max_frame_len| {
+                        let Some((c_payload, status, consumed)) =
+                            match_fused_simple_cmd_ready(unread, max_frame_len.saturating_sub(5))
+                        else {
+                            return (0, false);
+                        };
+                        if consumed > init_coop_bytes {
+                            return (0, false);
+                        }
+                        let Ok(cc) = parse_command_complete(c_payload) else {
+                            return (0, false);
+                        };
+                        let CommandTag::Copy(rows) = cc.tag else {
+                            return (0, false);
+                        };
+                        copy_rows = Some(rows);
+                        self.controls += 1;
+                        self.core.finish_fused_copy_ready(status);
+                        #[cfg(feature = "diagnostics")]
+                        crate::diagnostics::frames(2);
+                        fused_done = true;
+                        (consumed, true)
+                    },
+                );
+                if let Err(err) = fast_res {
+                    self.core.mark_broken();
+                    self.core.exclusive_exchange = false;
+                    self.finished = true;
+                    return Err(err);
+                }
+                if fused_done {
+                    break;
+                }
+            }
             while self.core.remaining_boundaries > 0 && !quantum.is_exhausted() {
                 let tr = self.transport.as_transport_mut();
                 let had_db_error = db_error.is_some();
@@ -1298,6 +2297,9 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                                 self.core.exclusive_exchange = false;
                                 self.finished = true;
                                 tr.break_connection();
+                            } else if self.core.discard_only {
+                                self.core.exclusive_exchange = false;
+                                self.finished = true;
                             }
                             return Err(err);
                         }
@@ -1347,10 +2349,12 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
                 };
                 self.transport.as_transport_mut().consume_frame()?;
                 quantum.spend_bytes(frame_len);
-                if let Err(err) = self
-                    .core
-                    .charge_management(&mut self.controls, tag, had_db_error)
-                {
+                if let Err(err) = self.core.charge_control_limit(
+                    self.query_limits.max_control_messages,
+                    &mut self.controls,
+                    tag,
+                    had_db_error,
+                ) {
                     self.core.exclusive_exchange = false;
                     self.finished = true;
                     return Err(err);
@@ -1407,18 +2411,39 @@ impl<'c, T: WireTransport> CopyIn<'c, T> {
         }
         let max_req = self.transport.as_transport().max_request_len();
         let _ = self.ensure_clean_tail_for_encode().await?;
-        let tr = self.transport.as_transport_mut();
-        tr.discard_staged();
-        encode_copy_fail(tr.stage_mut(), reason, max_req)?;
+        {
+            let tr = self.transport.as_transport_mut();
+            tr.discard_staged();
+            let enc_res = {
+                let (stage, read_offset) = tr.stage_with_read_offset();
+                let stage_max = read_offset.saturating_add(max_req);
+                encode_copy_fail(stage, reason, stage_max).and_then(|()| {
+                    if self.extended_protocol {
+                        encode_sync(stage, stage_max)
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            if let Err(err) = enc_res {
+                tr.discard_staged();
+                return Err(err);
+            }
+        }
         let _ = self.commit_staged().await?;
+        self.transport.as_transport_mut().clear_optimistic_recv();
         self.core.expect_copy_response(CopyResponse::Abort);
         let mut quantum = ExecutionQuantum::new(self.scheduling);
         // CopyFail 正常返回 ErrorResponse(57014) 作为中止确认帧，计入本次 COPY 的控制预算。
-        let management = self.core.management_drain(self.controls, true);
+        let management = ManagementDrain {
+            limit: self.query_limits.max_control_messages,
+            spent: self.controls,
+            seen_nonfatal_error: true,
+        };
         drain_management_to_ready(
             self.transport,
             self.core,
-            QueryLimits::short_queries(),
+            self.query_limits,
             &mut quantum,
             None,
             management,
@@ -1496,7 +2521,7 @@ const fn copy_out_limit_error(max_payload: usize, payload_len: usize) -> Error {
 }
 
 impl<'c, T: WireTransport> CopyOut<'c, T> {
-    pub(crate) async fn start(
+    pub(crate) async fn start<const PREVALIDATED: bool>(
         transport: &'c mut T,
         core: &'c mut ProtocolCore,
         registry: &mut StatementRegistry,
@@ -1505,7 +2530,7 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
         options: QueryOptions,
     ) -> Result<Self, Error> {
         transport.as_transport().check_owner()?;
-        let tr = transport.as_transport_mut();
+        let tr = transport.as_transport();
         if core.broken || core.discard_only || tr.is_broken() {
             return Err(Error::Broken);
         }
@@ -1513,112 +2538,67 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
             return Err(Error::Busy);
         }
         limits.validate()?;
-        options.limits.validate()?;
-
-        core.submit_simple_query(tr, registry, sql)?;
+        if !PREVALIDATED {
+            options.validate()?;
+        }
 
         let mut quantum = ExecutionQuantum::new(options.scheduling);
-        let mut controls = 0;
-        let mut copy_info: Option<CopyInfo> = None;
-        let mut db_error: Option<DatabaseError> = None;
-
-        while copy_info.is_none() && core.remaining_boundaries > 0 {
-            if quantum.is_exhausted() {
-                quantum
-                    .yield_on_worker(transport.as_transport().owner())
-                    .await?;
-            }
-            let suspended = transport
-                .as_transport_mut()
-                .next_frame_after_owner_check()
+        let (info, controls) =
+            start_copy_handshake(transport, core, registry, sql, false, options, &mut quantum)
                 .await?;
-            quantum.refill_if(suspended);
-            while copy_info.is_none() && core.remaining_boundaries > 0 && !quantum.is_exhausted() {
-                let tr = transport.as_transport_mut();
-                let had_db_error = db_error.is_some();
-                let tag;
-                let frame_len = {
-                    let Some(frame) = tr.try_current_frame()? else {
-                        break;
-                    };
-                    tag = frame.tag;
-                    if let Err(err) = core.check_query_response(tag) {
-                        tr.break_connection();
-                        return Err(err);
-                    }
-                    let frame_len = frame.payload.len().saturating_add(5);
-                    let msg = match parse_backend(frame) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            core.mark_broken();
-                            tr.break_connection();
-                            return Err(Error::protocol(err));
-                        }
-                    };
-                    let handled_async = match core.handle_async_message(&msg) {
-                        Ok(handled) => handled,
-                        Err(err) => {
-                            if core.broken {
-                                tr.break_connection();
-                            }
-                            return Err(err);
-                        }
-                    };
-                    if !handled_async {
-                        match msg {
-                            BackendMessage::CopyOutResponse(resp) => {
-                                let column_formats = match CopyColumnFormats::from_exact_iter(
-                                    resp.columns,
-                                    resp.column_formats(),
-                                ) {
-                                    Ok(formats) => formats,
-                                    Err(err) => {
-                                        core.mark_broken();
-                                        tr.break_connection();
-                                        return Err(err);
-                                    }
-                                };
-                                copy_info = Some(CopyInfo {
-                                    overall_format: resp.overall_format,
-                                    column_formats,
-                                });
-                            }
-                            BackendMessage::ErrorResponse(err) => {
-                                let dbe = DatabaseError::from_response(err);
-                                if dbe.is_fatal() {
-                                    core.mark_broken();
-                                    tr.break_connection();
-                                    return Err(Error::Database(dbe));
-                                }
-                                let _ = db_error.get_or_insert(dbe);
-                            }
-                            BackendMessage::ReadyForQuery(status) => {
-                                core.observe_ready(status);
-                                core.remaining_boundaries =
-                                    core.remaining_boundaries.saturating_sub(1);
-                            }
-                            _ => {
-                                core.mark_broken();
-                                tr.break_connection();
-                                return Err(Error::protocol(ProtocolError::InvalidField(
-                                    "SQL did not initiate COPY TO STDOUT",
-                                )));
-                            }
-                        }
-                    }
-                    frame_len
-                };
-                transport.as_transport_mut().consume_frame()?;
-                quantum.spend_bytes(frame_len);
-                core.charge_management(&mut controls, tag, had_db_error)?;
-            }
+        transport.as_transport_mut().promote_rx_window();
+        core.exclusive_exchange = true;
+        core.expect_copy_response(CopyResponse::Data);
+        Ok(Self {
+            transport,
+            core,
+            info,
+            limits,
+            recovery_limits: options.limits,
+            quantum,
+            on_error: options.on_error,
+            pending_frame_to_consume: false,
+            bytes_received: 0,
+            controls,
+            copy_rows: None,
+            db_error: None,
+            phase: CopyOutPhase::Active,
+        })
+    }
+
+    pub(crate) async fn start_prepared<const PREVALIDATED: bool>(
+        transport: &'c mut T,
+        core: &'c mut ProtocolCore,
+        registry: &mut StatementRegistry,
+        stmt: &PreparedStatement,
+        limits: CopyOutLimits,
+        options: QueryOptions,
+    ) -> Result<Self, Error> {
+        transport.as_transport().check_owner()?;
+        let tr = transport.as_transport();
+        if core.broken || core.discard_only || tr.is_broken() {
+            return Err(Error::Broken);
+        }
+        if core.has_pending_exchange() {
+            return Err(Error::Busy);
+        }
+        limits.validate()?;
+        if !PREVALIDATED {
+            options.validate()?;
         }
 
-        if let Some(dbe) = db_error {
-            return Err(Error::Database(dbe));
-        }
-        let info =
-            copy_info.ok_or_else(|| Error::InvalidInput("SQL did not start COPY TO STDOUT"))?;
+        let mut quantum = ExecutionQuantum::new(options.scheduling);
+        let (info, controls) = start_prepared_copy_handshake(
+            transport,
+            core,
+            registry,
+            stmt,
+            false,
+            options,
+            &mut quantum,
+        )
+        .await?;
+        transport.as_transport_mut().promote_rx_window();
         core.exclusive_exchange = true;
         core.expect_copy_response(CopyResponse::Data);
         Ok(Self {
@@ -1645,33 +2625,36 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
         &self.info
     }
 
+    /// 返回当前 `COPY OUT` 流是否已结束。
+    #[must_use]
+    #[inline]
+    pub const fn is_finished(&self) -> bool {
+        matches!(self.phase, CopyOutPhase::Finished)
+    }
+
     /// 按 `self.on_error` 处置 `COPY OUT` 本地错误（限额溢出或回调错误），保持连接复用语义对称。
+    #[cold]
     async fn handle_local_error(&mut self, primary: Error) -> Error {
         self.core.exclusive_exchange = false;
         if self.core.remaining_boundaries == 0 {
             self.phase = CopyOutPhase::Finished;
-            return primary;
+            if !self.transport.as_transport().has_unsent() {
+                return primary;
+            }
+            return Box::pin(flush_trailing_sends_with_error(
+                self.transport,
+                self.core,
+                primary,
+            ))
+            .await;
         }
         // 活动命令已停止交付，后续控制帧按独立的排空限额累计。
         self.controls = 0;
         match self.on_error {
-            OnError::DrainToReady => {
-                // 排空期间取消 next_chunk 后，finish 继续等待当前 COPY 的 ReadyForQuery。
-                self.phase = CopyOutPhase::RecoverableHalted;
-                match self.drain_after_error().await {
-                    Ok(()) => primary,
-                    Err(cleanup) => {
-                        self.core.mark_discard_only();
-                        Error::Cleanup {
-                            primary: Box::new(primary),
-                            cleanup: Box::new(cleanup),
-                        }
-                    }
-                }
-            }
             OnError::RecoverExplicitly => {
                 // 保持 remaining_boundaries > 0 且不置 Finished，既防止后续 next_chunk 误报 EOF，
                 // 又允许丢弃后由连接 recover_to_ready() 或显式调用 finish() 排空至 ReadyForQuery。
+                self.core.record_recovery_limits(self.recovery_limits);
                 self.phase = CopyOutPhase::RecoverableHalted;
                 primary
             }
@@ -1680,7 +2663,26 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                 self.core.mark_discard_only();
                 primary
             }
+            OnError::DrainToReady => Box::pin(self.drain_local_error_to_ready(primary)).await,
         }
+    }
+
+    #[cold]
+    async fn drain_local_error_to_ready(&mut self, primary: Error) -> Error {
+        // 排空期间取消 next_chunk 后，finish 继续等待当前 COPY 的 ReadyForQuery。
+        self.phase = CopyOutPhase::RecoverableHalted;
+        let err = match self.drain_after_error().await {
+            Ok(()) => primary,
+            Err(cleanup) => {
+                self.phase = CopyOutPhase::Finished;
+                self.core.mark_discard_only();
+                Error::Cleanup {
+                    primary: Box::new(primary),
+                    cleanup: Box::new(cleanup),
+                }
+            }
+        };
+        flush_trailing_sends_with_error(self.transport, self.core, err).await
     }
 
     /// 处理当前缓冲头部的一条非 `CopyData` 控制帧并推进协议状态，绝不误吞后续 `CopyData`。
@@ -1688,11 +2690,16 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
         let was_active = self.phase == CopyOutPhase::Active;
         let had_db_error = self.db_error.is_some();
         let (frame_len, tag) = {
-            let frame = self
-                .transport
-                .as_transport_mut()
-                .try_current_frame()?
-                .ok_or_else(|| Error::InvalidInput("missing control frame in COPY OUT"))?;
+            let frame = match self.transport.as_transport_mut().try_current_frame() {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Err(Error::InvalidInput("missing control frame in COPY OUT")),
+                Err(err) => {
+                    self.core.mark_broken();
+                    self.core.exclusive_exchange = false;
+                    self.phase = CopyOutPhase::Finished;
+                    return Err(err);
+                }
+            };
             let frame_len = frame.payload.len().saturating_add(5);
             let msg = match parse_backend(frame) {
                 Ok(m) => m,
@@ -1711,6 +2718,9 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                         self.core.exclusive_exchange = false;
                         self.phase = CopyOutPhase::Finished;
                         self.transport.as_transport_mut().break_connection();
+                    } else if self.core.discard_only {
+                        self.core.exclusive_exchange = false;
+                        self.phase = CopyOutPhase::Finished;
                     }
                     return Err(err);
                 }
@@ -1758,16 +2768,25 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
             }
             (frame_len, frame.tag)
         };
-        self.transport.as_transport_mut().consume_frame()?;
+        if let Err(err) = self.transport.as_transport_mut().consume_frame() {
+            self.core.mark_broken();
+            self.core.exclusive_exchange = false;
+            self.phase = CopyOutPhase::Finished;
+            return Err(err);
+        }
         self.quantum.spend_bytes(frame_len);
         if self.core.remaining_boundaries == 0 {
             self.core.exclusive_exchange = false;
+            self.core.clear_recovery_limits();
             self.phase = CopyOutPhase::Finished;
         }
         if was_active
-            && let Err(err) = self
-                .core
-                .charge_management(&mut self.controls, tag, had_db_error)
+            && let Err(err) = self.core.charge_control_limit(
+                self.recovery_limits.max_control_messages,
+                &mut self.controls,
+                tag,
+                had_db_error,
+            )
         {
             self.core.exclusive_exchange = false;
             self.phase = CopyOutPhase::Finished;
@@ -1790,15 +2809,23 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
             CopyOutPhase::Active => {}
         }
         if self.pending_frame_to_consume {
-            self.transport.as_transport_mut().consume_frame()?;
             self.pending_frame_to_consume = false;
+            if let Err(err) = self.transport.as_transport_mut().consume_frame() {
+                self.core.mark_broken();
+                self.core.exclusive_exchange = false;
+                self.phase = CopyOutPhase::Finished;
+                return Err(err);
+            }
         }
 
         while self.core.remaining_boundaries > 0 {
-            if self.quantum.is_exhausted() {
-                self.quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+            if self.quantum.is_exhausted()
+                && let Err(err) =
+                    yield_on_transport(&mut self.quantum, self.transport, self.core).await
+            {
+                self.core.exclusive_exchange = false;
+                self.phase = CopyOutPhase::Finished;
+                return Err(err);
             }
 
             enum ChunkCheck {
@@ -1807,19 +2834,34 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                 Control,
             }
 
-            let check = match self.transport.as_transport_mut().try_current_frame()? {
-                None => ChunkCheck::NeedMore,
-                Some(frame) if frame.tag == b'd' => ChunkCheck::Data(frame.payload.len()),
-                Some(_) => ChunkCheck::Control,
+            let check = match self.transport.as_transport_mut().try_current_frame() {
+                Ok(None) => ChunkCheck::NeedMore,
+                Ok(Some(frame)) if frame.tag == b'd' => ChunkCheck::Data(frame.payload.len()),
+                Ok(Some(_)) => ChunkCheck::Control,
+                Err(err) => {
+                    self.core.mark_broken();
+                    self.core.exclusive_exchange = false;
+                    self.phase = CopyOutPhase::Finished;
+                    return Err(err);
+                }
             };
 
             match check {
                 ChunkCheck::NeedMore => {
-                    let suspended = self
+                    let suspended = match self
                         .transport
                         .as_transport_mut()
                         .next_frame_after_owner_check()
-                        .await?;
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.core.mark_broken();
+                            self.core.exclusive_exchange = false;
+                            self.phase = CopyOutPhase::Finished;
+                            return Err(err);
+                        }
+                    };
                     self.quantum.refill_if(suspended);
                 }
                 ChunkCheck::Data(payload_len) => {
@@ -1834,8 +2876,15 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                         match copy_out_bytes(self.limits, self.bytes_received, payload_len) {
                             Ok(total) => total,
                             Err(error) => {
-                                self.transport.as_transport_mut().consume_frame()?;
-                                return Err(Box::pin(self.handle_local_error(error)).await);
+                                if let Err(consume_err) =
+                                    self.transport.as_transport_mut().consume_frame()
+                                {
+                                    self.core.mark_broken();
+                                    self.core.exclusive_exchange = false;
+                                    self.phase = CopyOutPhase::Finished;
+                                    return Err(consume_err);
+                                }
+                                return Err(self.handle_local_error(error).await);
                             }
                         };
                     self.bytes_received = next_bytes;
@@ -1857,21 +2906,18 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
         }
 
         self.core.exclusive_exchange = false;
+        self.core.clear_recovery_limits();
         self.phase = CopyOutPhase::Finished;
-        if let Some(dbe) = self.db_error.clone() {
-            return Err(Error::Database(dbe));
-        }
+        flush_trailing_sends(self.transport, self.core, self.db_error.clone()).await?;
         Ok(None)
     }
 
-    /// 同步组装已结束 `COPY OUT` 的完成摘要，避免在 `for_each_chunk` 结尾内嵌不可达的第二份 `drain_to_ready` 状态机。
-    #[inline]
-    fn into_completion(mut self) -> Result<CopyCompletion, Error> {
+    /// 组装已结束 `COPY OUT` 的完成摘要并刷空可能挂起的控制写（如 TLS 1.3 `KeyUpdate` 回复）。
+    async fn finish_completion(mut self) -> Result<CopyCompletion, Error> {
         self.core.exclusive_exchange = false;
+        self.core.clear_recovery_limits();
         self.phase = CopyOutPhase::Finished;
-        if let Some(dbe) = self.db_error.take() {
-            return Err(Error::Database(dbe));
-        }
+        flush_trailing_sends(self.transport, self.core, self.db_error.take()).await?;
         let Some(rows) = self.copy_rows else {
             self.core.mark_broken();
             self.transport.as_transport_mut().break_connection();
@@ -1917,15 +2963,14 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
         let delivered_before = self.bytes_received;
         while self.phase == CopyOutPhase::Active {
             if self.quantum.is_exhausted() {
-                self.quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+                yield_on_transport(&mut self.quantum, self.transport, self.core).await?;
             }
             let suspended = self
                 .transport
                 .as_transport_mut()
                 .next_frame_after_owner_check()
-                .await?;
+                .await
+                .inspect_err(|_| self.core.mark_broken())?;
             self.quantum.refill_if(suspended);
 
             while self.phase == CopyOutPhase::Active && !self.quantum.is_exhausted() {
@@ -1938,54 +2983,177 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                 let max_payload = limits.max_packet_bytes.saturating_sub(5);
                 let mut remaining_bytes =
                     limits.max_total_bytes.saturating_sub(self.bytes_received);
-                let mut coop_remaining = self.quantum.cooperative_remaining();
+                let mut coop_bytes = self.quantum.remaining_bytes();
+                let can_fuse_trailer = self.core.remaining_boundaries == 1
+                    && self.db_error.is_none()
+                    && self.controls.saturating_add(2) <= self.recovery_limits.max_control_messages;
                 let drain_res = {
                     let core_guard =
                         std::mem::DropGuard::new(&mut *self.core, ProtocolCore::mark_broken);
-                    let res = self
-                        .transport
-                        .as_transport_mut()
-                        .drain_buffered_frames(|frame| {
-                            if frame.tag != b'd' {
-                                need_control = true;
-                                return DrainAction::KeepAndStop;
+                    let mut fast_stopped = false;
+                    let mut fused_copy_done: Option<(u64, crate::wire::TransactionStatus)> = None;
+                    if copy_data_err.is_none() {
+                        let before_rem = remaining_bytes;
+                        let fast_res = self.transport.as_transport_mut().drain_unread_prefix(
+                            |unread, driver_max_frame| {
+                                let eff_max_payload =
+                                    max_payload.min(driver_max_frame.saturating_sub(5));
+                                let mut cursor = unread;
+                                let mut consumed = 0_usize;
+                                #[cfg(feature = "diagnostics")]
+                                let mut chunks = 0_usize;
+                                #[cfg(feature = "diagnostics")]
+                                let mut trailer_frames = 0_usize;
+                                let mut stop_now = false;
+                                while let Some((&[b'd', l0, l1, l2, l3], after_hdr)) =
+                                    cursor.split_first_chunk::<5>()
+                                {
+                                    let body = u32::from_be_bytes([l0, l1, l2, l3]);
+                                    let Some(payload_u32) = body.checked_sub(4) else {
+                                        break;
+                                    };
+                                    let Ok(payload_len) = usize::try_from(payload_u32) else {
+                                        break;
+                                    };
+                                    if payload_len > eff_max_payload
+                                        || payload_len > remaining_bytes
+                                    {
+                                        break;
+                                    }
+                                    let Some((payload, rest)) =
+                                        after_hdr.split_at_checked(payload_len)
+                                    else {
+                                        break;
+                                    };
+                                    let wire_len = payload_len + 5;
+                                    if DELIVER && let Err(err) = sink(payload) {
+                                        local_err = Some(err);
+                                        consumed += wire_len;
+                                        #[cfg(feature = "diagnostics")]
+                                        {
+                                            crate::diagnostics::frame();
+                                        }
+                                        stop_now = true;
+                                        break;
+                                    }
+                                    remaining_bytes -= payload_len;
+                                    consumed += wire_len;
+                                    #[cfg(feature = "diagnostics")]
+                                    {
+                                        chunks += 1;
+                                    }
+                                    cursor = rest;
+                                    if spend_buffered_frame(&mut coop_bytes, payload_len) {
+                                        stop_now = true;
+                                        break;
+                                    }
+                                }
+                                if !stop_now
+                                    && can_fuse_trailer
+                                    && let Some(after_done) = cursor.strip_prefix(b"c\0\0\0\x04")
+                                    && let Some((c_payload, status, cmd_ready_len)) =
+                                        match_fused_simple_cmd_ready(
+                                            after_done,
+                                            driver_max_frame.saturating_sub(5),
+                                        )
+                                {
+                                    let trailer_wire = 5 + cmd_ready_len;
+                                    if trailer_wire <= coop_bytes
+                                        && let Ok(cc) = parse_command_complete(c_payload)
+                                        && let CommandTag::Copy(rows) = cc.tag
+                                    {
+                                        consumed += trailer_wire;
+                                        if coop_bytes != usize::MAX {
+                                            coop_bytes -= trailer_wire;
+                                        }
+                                        #[cfg(feature = "diagnostics")]
+                                        {
+                                            trailer_frames = 3;
+                                        }
+                                        fused_copy_done = Some((rows, status));
+                                        stop_now = true;
+                                    }
+                                }
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    let total_frames = chunks + trailer_frames;
+                                    if total_frames > 0 {
+                                        crate::diagnostics::frames(total_frames);
+                                    }
+                                    if chunks > 0 && DELIVER {
+                                        crate::diagnostics::copy_out_chunks(
+                                            chunks,
+                                            before_rem.saturating_sub(remaining_bytes),
+                                        );
+                                    }
+                                }
+                                let _ = before_rem;
+                                (consumed, stop_now)
+                            },
+                        );
+                        match fast_res {
+                            Ok(stopped) => fast_stopped = stopped,
+                            Err(err) => {
+                                let _ = std::mem::DropGuard::dismiss(core_guard);
+                                self.bytes_received =
+                                    limits.max_total_bytes.saturating_sub(remaining_bytes);
+                                self.quantum.set_remaining_bytes(coop_bytes);
+                                self.core.mark_broken();
+                                self.core.exclusive_exchange = false;
+                                self.phase = CopyOutPhase::Finished;
+                                return Err(err);
                             }
-                            if let Some(err) = copy_data_err.take() {
-                                protocol_err = Some(Error::protocol(err));
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            let payload_len = frame.payload.len();
-                            if payload_len > max_payload.min(remaining_bytes) {
-                                local_err = Some(copy_out_limit_error(max_payload, payload_len));
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            if DELIVER && let Err(err) = sink(frame.payload) {
-                                local_err = Some(err);
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            remaining_bytes -= payload_len;
-                            #[cfg(feature = "diagnostics")]
-                            if DELIVER {
-                                crate::diagnostics::copy_out_chunk(payload_len);
-                            }
-                            if let Some(rem) = coop_remaining.as_mut() {
-                                let units = crate::scheduler::byte_work_units(
-                                    payload_len.saturating_add(5),
-                                );
-                                *rem = rem.saturating_sub(units);
-                                if *rem == 0 {
+                        }
+                    }
+                    let res = if fast_stopped {
+                        Ok(())
+                    } else {
+                        self.transport
+                            .as_transport_mut()
+                            .drain_buffered_frames(|frame| {
+                                if frame.tag != b'd' {
+                                    need_control = true;
+                                    return DrainAction::KeepAndStop;
+                                }
+                                if let Some(err) = copy_data_err.take() {
+                                    protocol_err = Some(Error::protocol(err));
                                     return DrainAction::ConsumeAndStop;
                                 }
-                            }
-                            DrainAction::Continue
-                        });
+                                let payload_len = frame.payload.len();
+                                if payload_len > max_payload.min(remaining_bytes) {
+                                    local_err =
+                                        Some(copy_out_limit_error(max_payload, payload_len));
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                                if DELIVER && let Err(err) = sink(frame.payload) {
+                                    local_err = Some(err);
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                                remaining_bytes -= payload_len;
+                                #[cfg(feature = "diagnostics")]
+                                if DELIVER {
+                                    crate::diagnostics::copy_out_chunk(payload_len);
+                                }
+                                if spend_buffered_frame(&mut coop_bytes, payload_len) {
+                                    DrainAction::ConsumeAndStop
+                                } else {
+                                    DrainAction::Continue
+                                }
+                            })
+                    };
                     let _ = std::mem::DropGuard::dismiss(core_guard);
+                    if let Some((rows, status)) = fused_copy_done {
+                        self.controls += 2;
+                        self.copy_rows = Some(rows);
+                        self.core.finish_fused_copy_ready(status);
+                        self.core.exclusive_exchange = false;
+                        self.core.clear_recovery_limits();
+                        self.phase = CopyOutPhase::Finished;
+                    }
                     res
                 };
                 self.bytes_received = limits.max_total_bytes.saturating_sub(remaining_bytes);
-                if let Some(rem) = coop_remaining {
-                    self.quantum.set_cooperative_remaining(rem);
-                }
+                self.quantum.set_remaining_bytes(coop_bytes);
                 if let Err(err) = drain_res {
                     self.core.mark_broken();
                     self.core.exclusive_exchange = false;
@@ -2000,7 +3168,7 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                     return Err(err);
                 }
                 if let Some(err) = local_err {
-                    return Err(Box::pin(self.handle_local_error(err)).await);
+                    return Err(self.handle_local_error(err).await);
                 }
                 if need_control {
                     self.consume_control_frame()?;
@@ -2012,19 +3180,30 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
         if !DELIVER {
             self.bytes_received = delivered_before;
         }
-        self.into_completion()
+        self.finish_completion().await
     }
 
-    /// 收集全部 `COPY OUT` 载荷至单个连续字节向量。
-    pub async fn collect(self) -> Result<(Vec<u8>, CopyCompletion), Error> {
-        let mut out = Vec::new();
-        let completion = self
+    /// 将全部 `COPY OUT` 载荷收集至调用方提供的连续字节向量（先清空 `out`，保留已分配容量复用）。
+    pub async fn collect_into(self, out: &mut Vec<u8>) -> Result<CopyCompletion, Error> {
+        self.transport.as_transport().check_owner()?;
+        out.clear();
+        let res = self
             .for_each_chunk(|chunk| {
                 out.try_reserve(chunk.len())?;
                 out.extend_from_slice(chunk);
                 Ok(())
             })
-            .await?;
+            .await;
+        if res.is_err() {
+            out.clear();
+        }
+        res
+    }
+
+    /// 收集全部 `COPY OUT` 载荷至单个连续字节向量。
+    pub async fn collect(self) -> Result<(Vec<u8>, CopyCompletion), Error> {
+        let mut out = Vec::new();
+        let completion = self.collect_into(&mut out).await?;
         Ok((out, completion))
     }
 
@@ -2048,26 +3227,26 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
         if self.phase == CopyOutPhase::RecoverableHalted {
             self.drain_after_error().await?;
         }
-        self.into_completion()
+        self.finish_completion().await
     }
 
     async fn drain_after_error(&mut self) -> Result<(), Error> {
         while self.core.remaining_boundaries > 0 {
             if self.quantum.is_exhausted() {
-                self.quantum
-                    .yield_on_worker(self.transport.as_transport().owner())
-                    .await?;
+                yield_on_transport(&mut self.quantum, self.transport, self.core).await?;
             }
             let suspended = self
                 .transport
                 .as_transport_mut()
                 .next_frame_after_owner_check()
-                .await?;
+                .await
+                .inspect_err(|_| self.core.mark_broken())?;
             self.quantum.refill_if(suspended);
             while self.core.remaining_boundaries > 0 && !self.quantum.is_exhausted() {
                 let mut protocol_err: Option<Error> = None;
                 let mut limit_err: Option<&'static str> = None;
                 let mut need_control = false;
+                let mut coop_bytes = self.quantum.remaining_bytes();
                 let drain_res = self
                     .transport
                     .as_transport_mut()
@@ -2081,7 +3260,7 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                             return DrainAction::ConsumeAndStop;
                         }
                         let payload_len = frame.payload.len();
-                        self.quantum.spend_bytes(payload_len.saturating_add(5));
+                        let quantum_exhausted = spend_buffered_frame(&mut coop_bytes, payload_len);
                         if self.recovery_limits.max_rows == 0 {
                             limit_err = Some("recovery exceeded max_rows");
                             return DrainAction::ConsumeAndStop;
@@ -2092,12 +3271,13 @@ impl<'c, T: WireTransport> CopyOut<'c, T> {
                         }
                         self.recovery_limits.max_rows -= 1;
                         self.recovery_limits.max_row_bytes -= payload_len;
-                        if self.quantum.is_exhausted() {
+                        if quantum_exhausted {
                             DrainAction::ConsumeAndStop
                         } else {
                             DrainAction::Continue
                         }
                     });
+                self.quantum.set_remaining_bytes(coop_bytes);
                 if let Err(err) = drain_res {
                     self.core.mark_broken();
                     self.core.exclusive_exchange = false;
@@ -2139,10 +3319,23 @@ impl<T: WireTransport> Drop for CopyOut<'_, T> {
             drop(self.transport.as_transport_mut().consume_frame());
             self.pending_frame_to_consume = false;
         }
-        if self.phase == CopyOutPhase::Active {
+        if self.phase != CopyOutPhase::Finished {
             self.core.exclusive_exchange = false;
-            if self.on_error == OnError::Discard {
-                self.core.mark_discard_only();
+            if !self.core.broken && !self.core.discard_only {
+                if self.on_error == OnError::Discard {
+                    self.core.mark_discard_only();
+                } else if self.core.remaining_boundaries > 0 {
+                    let mut drain_limits = self.recovery_limits;
+                    if self.phase == CopyOutPhase::Active {
+                        let rem_bytes = self
+                            .limits
+                            .max_total_bytes
+                            .saturating_sub(self.bytes_received);
+                        drain_limits.max_row_bytes = drain_limits.max_row_bytes.max(rem_bytes);
+                        drain_limits.max_rows = drain_limits.max_rows.max(rem_bytes);
+                    }
+                    self.core.record_recovery_limits(drain_limits);
+                }
             }
         }
     }
@@ -2236,7 +3429,9 @@ mod tests {
                     info,
                     TransactionStatus::Idle,
                     &crate::ConnectionOptions::internet_service(),
-                    Default::default(),
+                    crate::client::auth::ParameterBudget::new(
+                        crate::config::SessionLimits::standard(),
+                    ),
                 );
                 core.remaining_boundaries = 1;
                 core.exclusive_exchange = true;
@@ -2248,10 +3443,13 @@ mod tests {
                         column_formats: CopyColumnFormats::EMPTY,
                     },
                     limits: CopyInLimits::standard(),
+                    query_limits: QueryLimits::short_queries(),
                     scheduling: ExecutionScheduling::Uninterrupted,
+                    on_error: OnError::DrainToReady,
                     bytes_sent: 0,
                     controls: 0,
                     read_pending: false,
+                    extended_protocol: false,
                     finished: false,
                 };
                 let result = copy.send(b"1\n").await;
@@ -2358,7 +3556,9 @@ mod tests {
                     info,
                     TransactionStatus::Idle,
                     &crate::ConnectionOptions::internet_service(),
-                    Default::default(),
+                    crate::client::auth::ParameterBudget::new(
+                        crate::config::SessionLimits::standard(),
+                    ),
                 );
                 core.remaining_boundaries = 1;
                 core.exclusive_exchange = true;
@@ -2373,10 +3573,13 @@ mod tests {
                         max_chunks: 16,
                         max_packet_bytes: 12,
                     },
+                    query_limits: QueryLimits::short_queries(),
                     scheduling: ExecutionScheduling::Uninterrupted,
+                    on_error: OnError::DrainToReady,
                     bytes_sent: 0,
                     controls: 0,
                     read_pending: false,
+                    extended_protocol: false,
                     finished: false,
                 };
                 let second = if case == "oversized_next" {
@@ -2467,7 +3670,7 @@ mod tests {
                 ServerInfo::for_test("19", 19, 1),
                 TransactionStatus::Idle,
                 &zero_ctrl_opts,
-                Default::default(),
+                crate::client::auth::ParameterBudget::new(crate::config::SessionLimits::standard()),
             );
             core_out.remaining_boundaries = 1;
             core_out.exclusive_exchange = true;
@@ -2479,7 +3682,7 @@ mod tests {
                     column_formats: CopyColumnFormats::EMPTY,
                 },
                 limits: CopyOutLimits::standard(),
-                recovery_limits: QueryLimits::short_queries(),
+                recovery_limits: zero_ctrl_opts.query_limits,
                 quantum: ExecutionQuantum::new(ExecutionScheduling::Uninterrupted),
                 on_error: OnError::DrainToReady,
                 pending_frame_to_consume: false,
@@ -2517,7 +3720,7 @@ mod tests {
                 ServerInfo::for_test("19", 19, 1),
                 TransactionStatus::Idle,
                 &zero_ctrl_opts,
-                Default::default(),
+                crate::client::auth::ParameterBudget::new(crate::config::SessionLimits::standard()),
             );
             core_in.remaining_boundaries = 1;
             core_in.exclusive_exchange = true;
@@ -2529,20 +3732,131 @@ mod tests {
                     column_formats: CopyColumnFormats::EMPTY,
                 },
                 limits: CopyInLimits::standard(),
+                query_limits: zero_ctrl_opts.query_limits,
                 scheduling: ExecutionScheduling::Uninterrupted,
+                on_error: OnError::DrainToReady,
                 bytes_sent: 0,
                 controls: 0,
                 read_pending: false,
+                extended_protocol: false,
                 finished: false,
             });
             let err_in = copy_in
-                .consume_upload_frame()
-                .await
-                .expect_err("上传期 Notice 超限必须返回 Limit");
+                .try_consume_upload_frame()
+                .err()
+                .expect("上传期 Notice 超限必须返回 Limit");
             assert!(matches!(err_in, Error::Limit(_)));
             assert!(copy_in.finished);
+            assert!(copy_in.is_finished());
             assert!(!copy_in.core.exclusive_exchange);
             assert!(copy_in.core.discard_only);
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "校验 CopyDone 错误响应在全部 OnError 策略下消费 ReadyForQuery"
+    )]
+    fn copy_in_finish_error_consumes_ready_for_query_across_on_error_modes() {
+        #[derive(Debug)]
+        struct ImmediateReplyDriver {
+            reply: Option<Vec<u8>>,
+        }
+
+        impl ByteDriver for ImmediateReplyDriver {
+            fn poll_send_ring(
+                &mut self,
+                _: &mut Context<'_>,
+                tx: &mut TxRing,
+                promote: bool,
+            ) -> Poll<Result<(), Error>> {
+                while let Some((buffer, _)) = tx.take_for_send(promote)? {
+                    let end = buffer.len();
+                    tx.return_from_send(buffer, end);
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_recv_into(
+                &mut self,
+                _: &mut Context<'_>,
+                rx: &mut RxBuffer,
+            ) -> Poll<Result<usize, Error>> {
+                let Some(response) = self.reply.take() else {
+                    return Poll::Pending;
+                };
+                rx.append_slice(&response)?;
+                Poll::Ready(Ok(response.len()))
+            }
+
+            fn cancel_in_flight(&mut self) {}
+
+            async fn close_driver(self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let runtime = compio::runtime::Runtime::new().expect("初始化测试 runtime");
+        runtime.block_on(async {
+            let fields = b"VERROR\0C23505\0Mduplicate key at CopyDone\0\0";
+            let err_len = u32::try_from(fields.len()).expect("测试诊断帧长可表示") + 4;
+            for on_error in [
+                OnError::DrainToReady,
+                OnError::RecoverExplicitly,
+                OnError::Discard,
+            ] {
+                for extended_protocol in [false, true] {
+                    let mut reply = vec![b'E'];
+                    reply.extend_from_slice(&err_len.to_be_bytes());
+                    reply.extend_from_slice(fields);
+                    reply.extend_from_slice(b"Z\0\0\0\x05I");
+
+                    let mut transport = Transport::new(
+                        ImmediateReplyDriver { reply: Some(reply) },
+                        WireLimits::standard(),
+                        SendPolicy::BeforeBufferedRead,
+                        false,
+                        None,
+                    )
+                    .expect("初始化协议夹具");
+                    let mut core = ProtocolCore::new(
+                        ServerInfo::for_test("19", 19, 1),
+                        TransactionStatus::Idle,
+                        &crate::ConnectionOptions::internet_service(),
+                        crate::client::auth::ParameterBudget::new(
+                            crate::config::SessionLimits::standard(),
+                        ),
+                    );
+                    core.remaining_boundaries = 1;
+                    core.exclusive_exchange = true;
+                    core.expect_copy_response(CopyResponse::Command);
+                    let copy = CopyIn {
+                        transport: &mut transport,
+                        core: &mut core,
+                        info: CopyInfo {
+                            overall_format: Format::Text,
+                            column_formats: CopyColumnFormats::EMPTY,
+                        },
+                        limits: CopyInLimits::standard(),
+                        query_limits: QueryLimits::short_queries(),
+                        scheduling: ExecutionScheduling::Uninterrupted,
+                        on_error,
+                        bytes_sent: 0,
+                        controls: 0,
+                        read_pending: false,
+                        extended_protocol,
+                        finished: false,
+                    };
+                    assert!(!copy.is_finished());
+                    let err = copy
+                        .finish()
+                        .await
+                        .expect_err("CopyDone 违例应返回数据库错误");
+                    assert!(matches!(err, Error::Database(ref dbe) if dbe.code() == "23505"));
+                    assert_eq!(core.reuse_state(&transport), ReuseState::ProtocolIdle);
+                }
+            }
         });
     }
 }

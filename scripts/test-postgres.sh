@@ -71,6 +71,10 @@ require_command() {
     fi
 }
 require_command openssl '本地纯后量子 TLS 1.3 夹具需要支持 ML-DSA / ML-KEM 的 OpenSSL 3.5+'
+if ! openssl genpkey -algorithm ML-DSA-87 >/dev/null 2>&1; then
+    printf '当前 PATH 中的 openssl 不支持 ML-DSA-87 算法，请安装并使用 OpenSSL 3.5+\n' >&2
+    exit 1
+fi
 if [[ -n "$bench_dir" ]]; then
     require_command python3 '对照客户端功能验证需要 Python 3'
 else
@@ -86,7 +90,7 @@ elif [[ $mode == --native ]]; then
     if (( EUID == 0 )); then
         if ! id -u postgres >/dev/null 2>&1 || ! command -v runuser >/dev/null 2>&1; then
             printf '以 root 启动原生 PostgreSQL 夹具需要存在 postgres 系统用户与 runuser 命令\n' >&2
-            exit 2
+            exit 1
         fi
         native_as_postgres=1
     fi
@@ -100,7 +104,7 @@ elif [[ $mode == --native ]]; then
     fi
     if [[ $(postgres --version) != "postgres (PostgreSQL) 19."* ]]; then
         printf '请将 PostgreSQL 19 的 bin 目录加入 PATH\n' >&2
-        exit 2
+        exit 1
     fi
 fi
 
@@ -135,8 +139,9 @@ cleanup() {
     if [[ -s "$cid_file" ]]; then
         local id remaining
         id=$(<"$cid_file")
+        id=${id%$'\r'}
         if ! docker stop "$id" >/dev/null 2>&1; then
-            if ! remaining=$(docker ps --all --quiet --filter "id=$id") || [[ -n "$remaining" ]]; then
+            if ! remaining=$(docker ps --all --quiet --filter "id=$id") || [[ -n "${remaining%$'\r'}" ]]; then
                 printf '无法停止 PostgreSQL 测试容器 %s，保留夹具 %s\n' "$id" "$fixture" >&2
                 exit 1
             fi
@@ -265,6 +270,7 @@ EOF
 
 export CPG_HOST=127.0.0.1 CPG_USER=cpg_fixture CPG_DATABASE=postgres
 CPG_PASSWORD=$(openssl rand -hex 24)
+CPG_PASSWORD=${CPG_PASSWORD%$'\r'}
 export CPG_PASSWORD
 
 if [[ -z $bench_dir ]]; then
@@ -358,6 +364,7 @@ EOF
     fi
 else
     postgres_image=$(<"$root/scripts/postgres-image.txt")
+    postgres_image=${postgres_image%$'\r'}
     socket_mount=()
     socket_dirs=/var/run/postgresql
     case $OSTYPE in
@@ -382,6 +389,7 @@ else
         "${socket_mount[@]}" \
         "$postgres_image" postgres -c "unix_socket_directories=$socket_dirs" >/dev/null
     container=$(<"$cid_file")
+    container=${container%$'\r'}
 
     for attempt in {1..60}; do
         if docker exec "$container" pg_isready -q -h "$CPG_HOST" -U "$CPG_USER" -d "$CPG_DATABASE"; then
@@ -435,6 +443,8 @@ else
     done
 
     endpoint=$(docker port "$container" 5432/tcp)
+    endpoint=${endpoint%%$'\n'*}
+    endpoint=${endpoint%$'\r'}
     export CPG_PORT="${endpoint##*:}"
 fi
 

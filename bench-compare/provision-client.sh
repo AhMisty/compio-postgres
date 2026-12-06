@@ -10,15 +10,20 @@
 
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
-if [[ ${1-} == -h || ${1-} == --help ]]; then
-    printf '%s\n' '用法（root）：bash bench-compare/provision-client.sh <数据库机内网地址> [数据库端口，默认 55432]'
+usage_msg='用法（root）：bash bench-compare/provision-client.sh <数据库机内网地址> [数据库端口，默认 55432]'
+if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
+    printf '%s\n' "$usage_msg"
     exit 0
+fi
+if (($# < 1 || $# > 2)) || [[ -z $1 || $1 == -h || $1 == --help || ${2-} == -h || ${2-} == --help ]]; then
+    printf '%s\n' "$usage_msg" >&2
+    exit 2
 fi
 
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$script_dir/.."
 
-db_host=${1:?用法：provision-client.sh <数据库机内网地址> [数据库端口]}
+db_host=$1
 db_port=${2:-55432}
 bench_dir=/root/cpg-bench
 env_file=$bench_dir/client.env
@@ -66,6 +71,7 @@ printf '== 内核参数与时钟\n'
 cat >/etc/sysctl.d/99-cpg-bench.conf <<'EOF'
 net.core.somaxconn = 8192
 net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.ip_local_port_range = 10240 65535
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 262144 16777216

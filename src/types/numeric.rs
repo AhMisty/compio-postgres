@@ -3,8 +3,8 @@
 use std::fmt;
 
 use super::{
-    CodecError, Decode, EncodedValue, Format, Oid, Parameter, RawValue, TypedParameter, add_length,
-    check_storage_length, value_storage,
+    CodecError, Decode, EncodedBuf, EncodedValue, Format, Oid, Parameter, RawValue, TypedParameter,
+    add_length, check_storage_length,
 };
 
 const NUMERIC_HEADER_BYTES: usize = 8;
@@ -157,15 +157,15 @@ impl NumericFmtBuf<'_, '_> {
 /// `numeric` 符号及 PostgreSQL 三种非有限特殊值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NumericSign {
-    /// 正数或零（`0x0000`）。
+    /// 正数或零（线协议符号码 `0x0000`）。
     Positive,
-    /// 负数（`0x4000`）。
+    /// 负数（线协议符号码 `0x4000`）。
     Negative,
-    /// `NaN`（`0xc000`）。
+    /// 非数特殊值 `NaN`（线协议符号码 `0xc000`）。
     NaN,
-    /// `Infinity`（`0xd000`）。
+    /// 正无穷特殊值 `Infinity`（线协议符号码 `0xd000`）。
     PositiveInfinity,
-    /// `-Infinity`（`0xf000`）。
+    /// 负无穷特殊值 `-Infinity`（线协议符号码 `0xf000`）。
     NegativeInfinity,
 }
 
@@ -173,7 +173,7 @@ pub enum NumericSign {
 ///
 /// 线格式依次为 `u16` 数位数、`i16` `weight`、`u16` 符号、`u16` `dscale`（显示小数位），
 /// 随后每个数位为一个大端 `u16`（基数 `10000`）。视图省略首尾零组并保留有限数值的显示精度。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NumericView<'a> {
     sign: NumericSign,
     weight: i16,
@@ -250,32 +250,49 @@ impl fmt::Display for NumericView<'_> {
     }
 }
 
-impl NumericView<'_> {
+impl<'a> NumericView<'a> {
     /// 符号与特殊值标识。
     #[must_use]
+    #[inline]
     pub const fn sign(&self) -> NumericSign {
         self.sign
     }
 
     /// 首个数位的基数 10000 权重。
     #[must_use]
+    #[inline]
     pub const fn weight(&self) -> i16 {
         self.weight
     }
 
     /// 有限值的显示小数位数（`dscale`），特殊值为 0。
     #[must_use]
+    #[inline]
     pub const fn scale(&self) -> u16 {
         self.scale
     }
 
-    /// 按权重从高到低遍历 base-10000 数位。
+    /// 将当前已校验视图直接编码为有界二进制 `numeric` [`EncodedValue`]（`<= 25` 字节零堆分配）。
+    pub fn to_encoded(&self, max_bytes: usize) -> Result<EncodedValue, CodecError> {
+        let count = u16::try_from(self.digits.len())
+            .map_err(|_| CodecError::Limit("numeric digit count exceeds wire range"))?;
+        let digit_bytes = self.digits.as_flattened();
+        let mut output = EncodedBuf::with_capacity(
+            add_length(NUMERIC_HEADER_BYTES, digit_bytes.len())?,
+            max_bytes,
+        )?;
+        output.extend_from_slice(&numeric_header(count, self.weight, self.sign, self.scale));
+        output.extend_from_slice(digit_bytes);
+        output.into_encoded(Oid::NUMERIC, Format::Binary, max_bytes)
+    }
+
+    /// 按权重从高到低不可失败地遍历 base-10000 数位。
+    #[must_use]
     #[inline]
-    pub fn digits(
-        &self,
-    ) -> impl ExactSizeIterator<Item = u16> + DoubleEndedIterator + std::iter::FusedIterator + Clone + '_
-    {
-        self.digits.iter().map(|pair| u16::from_be_bytes(*pair))
+    pub const fn digits(&self) -> NumericDigits<'a> {
+        NumericDigits {
+            digits: self.digits,
+        }
     }
 
     /// 单遍精确转换为 `值 × 10^scale` 的 `i128` 系数，同时保证舍入错误优先于溢出错误。
@@ -381,6 +398,79 @@ impl NumericView<'_> {
     }
 }
 
+/// [`NumericView`] 各 base-10000 数位的不可失败精确长度迭代器。
+#[derive(Clone)]
+pub struct NumericDigits<'a> {
+    digits: &'a [[u8; 2]],
+}
+
+impl fmt::Debug for NumericDigits<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NumericDigits")
+            .field("remaining", &self.digits.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Iterator for NumericDigits<'_> {
+    type Item = u16;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&pair, rest) = self.digits.split_first()?;
+        self.digits = rest;
+        Some(u16::from_be_bytes(pair))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(rest) = self.digits.get(n..) else {
+            self.digits = &[];
+            return None;
+        };
+        self.digits = rest;
+        self.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.digits.len();
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for NumericDigits<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (&pair, rest) = self.digits.split_last()?;
+        self.digits = rest;
+        Some(u16::from_be_bytes(pair))
+    }
+
+    #[inline]
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(keep_len) = self.digits.len().checked_sub(n) else {
+            self.digits = &[];
+            return None;
+        };
+        let Some(rest) = self.digits.get(..keep_len) else {
+            self.digits = &[];
+            return None;
+        };
+        self.digits = rest;
+        self.next_back()
+    }
+}
+
+impl ExactSizeIterator for NumericDigits<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.digits.len()
+    }
+}
+
+impl std::iter::FusedIterator for NumericDigits<'_> {}
+
 /// 与 PostgreSQL 的数值存储一致，首尾零组不占空间；零保持显示精度，符号和权重固定。
 fn canonical_numeric_groups<T: PartialEq>(
     sign: NumericSign,
@@ -412,9 +502,25 @@ fn canonical_numeric_groups<T: PartialEq>(
 fn validate_numeric_digits(
     weight: i16,
     scale: u16,
-    digits: impl IntoIterator<Item = u16>,
+    digits: NumericDigits<'_>,
 ) -> Result<(), CodecError> {
-    let mut exponent = i32::from(weight) * 4 + i32::from(scale);
+    let len = digits.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let start_exp = i32::from(weight) * 4 + i32::from(scale);
+    if let Ok(len_i32) = i32::try_from(len)
+        && let Some(last_exp) = start_exp.checked_sub((len_i32 - 1) * 4)
+        && last_exp >= 0
+    {
+        for digit in digits {
+            if digit >= 10_000 {
+                return Err(CodecError::Invalid("numeric base-10000 digit >= 10000"));
+            }
+        }
+        return Ok(());
+    }
+    let mut exponent = start_exp;
     for digit in digits {
         if digit >= 10_000 {
             return Err(CodecError::Invalid("numeric base-10000 digit >= 10000"));
@@ -443,6 +549,7 @@ fn validate_numeric_digits(
 }
 
 impl<'a> Decode<'a> for NumericView<'a> {
+    #[inline]
     fn accepts(oid: Oid, format: Format) -> bool {
         oid == Oid::NUMERIC && format == Format::Binary
     }
@@ -475,12 +582,18 @@ impl<'a> Decode<'a> for NumericView<'a> {
         let finite = matches!(sign, NumericSign::Positive | NumericSign::Negative);
         let (sign, weight, digits) = if finite {
             canonical_numeric_groups(sign, weight, groups, [0, 0])?
-        } else if groups.is_empty() {
-            (sign, 0, groups)
         } else {
-            return Err(CodecError::Invalid(
-                "special numeric value has ordinary digits",
-            ));
+            if !groups.is_empty() {
+                return Err(CodecError::Invalid(
+                    "special numeric value has ordinary digits",
+                ));
+            }
+            if weight != 0 || scale != 0 {
+                return Err(CodecError::Invalid(
+                    "special numeric value must have zero weight and scale",
+                ));
+            }
+            (sign, 0, groups)
         };
         let view = Self {
             sign,
@@ -527,7 +640,8 @@ fn encode_numeric_raw(
         .len()
         .checked_mul(2)
         .ok_or_else(|| CodecError::Limit("numeric length overflow"))?;
-    let mut output = value_storage(add_length(NUMERIC_HEADER_BYTES, body_bytes)?, max_bytes)?;
+    let mut output =
+        EncodedBuf::with_capacity(add_length(NUMERIC_HEADER_BYTES, body_bytes)?, max_bytes)?;
     output.extend_from_slice(&numeric_header(count, weight, sign, scale));
     if !digits.is_empty() {
         let mut chunk_buf = [0_u8; 128];
@@ -540,7 +654,7 @@ fn encode_numeric_raw(
             }
         }
     }
-    EncodedValue::from_raw(Oid::NUMERIC, Format::Binary, Some(output), max_bytes)
+    output.into_encoded(Oid::NUMERIC, Format::Binary, max_bytes)
 }
 
 /// 将 base-10000 数位数组编码为有界二进制 `numeric` 值。
@@ -559,12 +673,41 @@ pub fn encode_numeric(
                 return Err(CodecError::Invalid("invalid numeric scale"));
             }
             let (sign, weight, digits) = canonical_numeric_groups(sign, weight, digits, 0)?;
-            validate_numeric_digits(weight, scale, digits.iter().copied())?;
+            let mut exponent = i32::from(weight) * 4 + i32::from(scale);
+            for &digit in digits {
+                if digit >= 10_000 {
+                    return Err(CodecError::Invalid("numeric base-10000 digit >= 10000"));
+                }
+                if exponent < -3 {
+                    if digit != 0 {
+                        return Err(CodecError::Invalid(
+                            "numeric has non-zero digits beyond dscale",
+                        ));
+                    }
+                } else if exponent < 0 {
+                    let rem = match exponent {
+                        -1 => digit % 10,
+                        -2 => digit % 100,
+                        _ => digit % 1_000,
+                    };
+                    if rem != 0 {
+                        return Err(CodecError::Invalid(
+                            "numeric has non-zero digits beyond dscale",
+                        ));
+                    }
+                }
+                exponent -= 4;
+            }
             (sign, weight, scale, digits)
         } else {
             if !digits.is_empty() {
                 return Err(CodecError::Invalid(
                     "special numeric value has ordinary digits",
+                ));
+            }
+            if weight != 0 || scale != 0 {
+                return Err(CodecError::Invalid(
+                    "special numeric value must have zero weight and scale",
                 ));
             }
             (sign, 0, 0, digits)
@@ -576,7 +719,7 @@ pub fn encode_numeric(
 ///
 /// 校验数位数、权重及字节预算后分配目标缓冲，直接写入大端数位。
 pub fn encode_numeric_str(input: &str, max_bytes: usize) -> Result<EncodedValue, CodecError> {
-    let trimmed = input.trim();
+    let trimmed = input.trim_ascii();
     if trimmed.eq_ignore_ascii_case("nan") {
         return encode_numeric_raw(NumericSign::NaN, 0, 0, &[], max_bytes);
     }
@@ -610,10 +753,10 @@ pub fn encode_numeric_str(input: &str, max_bytes: usize) -> Result<EncodedValue,
         return Err(CodecError::Invalid("invalid decimal numeric string"));
     }
 
-    let dscale = u16::try_from(frac_part.len())
-        .map_err(|_| CodecError::Invalid("numeric scale too large"))?;
+    let dscale =
+        u16::try_from(frac_part.len()).map_err(|_| CodecError::Invalid("invalid numeric scale"))?;
     if dscale > 0x3fff {
-        return Err(CodecError::Invalid("numeric scale exceeds 0x3fff"));
+        return Err(CodecError::Invalid("invalid numeric scale"));
     }
 
     // 去除整数部分前导零与小数部分尾随零。
@@ -646,7 +789,8 @@ pub fn encode_numeric_str(input: &str, max_bytes: usize) -> Result<EncodedValue,
         let body_bytes = ndigits
             .checked_mul(2)
             .ok_or_else(|| CodecError::Limit("numeric length overflow"))?;
-        let mut output = value_storage(add_length(NUMERIC_HEADER_BYTES, body_bytes)?, max_bytes)?;
+        let mut output =
+            EncodedBuf::with_capacity(add_length(NUMERIC_HEADER_BYTES, body_bytes)?, max_bytes)?;
         let mut staged = stage_numeric_header(&mut stage, count, weight, sign, dscale);
 
         let int_bytes = int_trimmed.as_bytes();
@@ -691,7 +835,7 @@ pub fn encode_numeric_str(input: &str, max_bytes: usize) -> Result<EncodedValue,
         if let Some(filled) = stage.get(..staged) {
             output.extend_from_slice(filled);
         }
-        EncodedValue::from_raw(Oid::NUMERIC, Format::Binary, Some(output), max_bytes)
+        output.into_encoded(Oid::NUMERIC, Format::Binary, max_bytes)
     } else {
         // 纯小数：跳过完整 4 位全零前缀；因 frac_trimmed 已去尾零，末组必定非零。
         let leading_zeros = frac_trimmed.bytes().take_while(|&b| b == b'0').count();
@@ -709,7 +853,8 @@ pub fn encode_numeric_str(input: &str, max_bytes: usize) -> Result<EncodedValue,
         let body_bytes = ndigits
             .checked_mul(2)
             .ok_or_else(|| CodecError::Limit("numeric length overflow"))?;
-        let mut output = value_storage(add_length(NUMERIC_HEADER_BYTES, body_bytes)?, max_bytes)?;
+        let mut output =
+            EncodedBuf::with_capacity(add_length(NUMERIC_HEADER_BYTES, body_bytes)?, max_bytes)?;
         let mut staged = stage_numeric_header(&mut stage, count, weight, sign, dscale);
 
         let mut fpos = start;
@@ -729,7 +874,7 @@ pub fn encode_numeric_str(input: &str, max_bytes: usize) -> Result<EncodedValue,
         if let Some(filled) = stage.get(..staged) {
             output.extend_from_slice(filled);
         }
-        EncodedValue::from_raw(Oid::NUMERIC, Format::Binary, Some(output), max_bytes)
+        output.into_encoded(Oid::NUMERIC, Format::Binary, max_bytes)
     }
 }
 
@@ -748,7 +893,7 @@ fn stage_numeric_header(
 }
 
 #[inline]
-fn stage_u16_be(out: &mut Vec<u8>, stage: &mut [u8; 128], staged: &mut usize, digit: u16) {
+fn stage_u16_be(out: &mut EncodedBuf, stage: &mut [u8; 128], staged: &mut usize, digit: u16) {
     if staged.saturating_add(2) > stage.len() {
         if let Some(filled) = stage.get(..*staged) {
             out.extend_from_slice(filled);
@@ -788,9 +933,13 @@ pub struct ScaledNumeric {
     end: u8,
 }
 
+const _: () = assert!(size_of::<ScaledNumeric>() == 32);
+
 impl fmt::Debug for ScaledNumeric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.raw_value().fmt(f)
+        f.debug_struct("ScaledNumeric")
+            .field("byte_len", &self.as_bytes().len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -803,6 +952,20 @@ impl PartialEq for ScaledNumeric {
 
 impl Eq for ScaledNumeric {}
 
+impl std::hash::Hash for ScaledNumeric {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl fmt::Display for ScaledNumeric {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.view().fmt(f)
+    }
+}
+
 impl ScaledNumeric {
     /// 借用编码后的完整二进制 `numeric` 载荷（含 `u16` 数位数、`i16` 权重、`u16` 符号、`u16` 显示小数位与数位）。
     #[must_use]
@@ -813,11 +976,40 @@ impl ScaledNumeric {
             .unwrap_or_default()
     }
 
-    /// 借用字节构造二进制 `numeric` 绑定参数。
+    /// 零拷贝构造 [`NumericView`]（构造期已完成全部规范化校验，O(1) 不可失败）。
+    #[must_use]
+    #[inline]
+    pub fn view(&self) -> NumericView<'_> {
+        let Some((&[_, _, c, d, e, f, g, h], digit_bytes)) =
+            self.as_bytes().split_first_chunk::<NUMERIC_HEADER_BYTES>()
+        else {
+            return NumericView {
+                sign: NumericSign::Positive,
+                weight: 0,
+                scale: 0,
+                digits: &[],
+            };
+        };
+        let sign = match u16::from_be_bytes([e, f]) {
+            0x4000 => NumericSign::Negative,
+            0xc000 => NumericSign::NaN,
+            0xd000 => NumericSign::PositiveInfinity,
+            0xf000 => NumericSign::NegativeInfinity,
+            _ => NumericSign::Positive,
+        };
+        NumericView {
+            sign,
+            weight: i16::from_be_bytes([c, d]),
+            scale: u16::from_be_bytes([g, h]),
+            digits: digit_bytes.as_chunks::<2>().0,
+        }
+    }
+
+    /// 借用字节构造二进制 `numeric` 绑定参数（`<= 16` 字节直接提升为内联标量）。
     #[must_use]
     #[inline]
     pub fn parameter(&self) -> Parameter<'_> {
-        Parameter::binary(Oid::NUMERIC, self.as_bytes())
+        Parameter::inline_slice_binary(Oid::NUMERIC, self.as_bytes())
     }
 
     /// 借出原始值视图。

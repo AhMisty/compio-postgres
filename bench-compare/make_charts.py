@@ -27,11 +27,16 @@ SHORT_NAMES = {
     "compio": "compio",
     "compio-ring": "cpg-ring",
     "compio-multishot": "cpg-ms",
-    "compio-readiness": "cpg-rdy",
-    "compio-tls-readiness": "cpg-trdy",
     "compio-group": "cpg-grp",
+    "compio-tx-pipeline": "cpg-txp",
     "compio-pool": "cpg-pool",
+    "compio-pool-crate": "ext-pool",
     "compio-service": "cpg-svc",
+    "zero-compio": "zero",
+    "zero-compio-group": "zero-grp",
+    "zero-compio-pool": "zero-p",
+    "zero-compio-tx-pipeline": "zero-txp",
+    "compio-bridge": "cpg-brg",
     "compio-sync": "cpg-sync",
     "tokio": "tokio",
     "tokio-tpc": "tok-tpc",
@@ -45,6 +50,7 @@ SHORT_NAMES = {
     "pgx": "pgx",
     "pgx-group": "pgx-grp",
     "pgx-batch": "pgx-bat",
+    "pgx-tx-pipeline": "pgx-txp",
     "pgxpool": "pgx-p",
     "pgx-mux": "pgx-mux",
     "pgx-mux-drain": "pgx-drain",
@@ -56,11 +62,16 @@ COLORS = {
     "compio": (14, 116, 144),
     "compio-ring": (8, 145, 178),
     "compio-multishot": (6, 182, 212),
-    "compio-readiness": (20, 184, 166),
-    "compio-tls-readiness": (13, 148, 136),
     "compio-group": (15, 118, 110),
+    "compio-tx-pipeline": (5, 150, 105),
     "compio-pool": (56, 189, 248),
+    "compio-pool-crate": (96, 165, 250),
     "compio-service": (2, 132, 199),
+    "zero-compio": (101, 163, 13),
+    "zero-compio-group": (77, 124, 15),
+    "zero-compio-pool": (132, 204, 22),
+    "zero-compio-tx-pipeline": (63, 98, 18),
+    "compio-bridge": (100, 116, 139),
     "compio-sync": (148, 163, 184),
     "tokio": (234, 88, 12),
     "tokio-tpc": (194, 65, 12),
@@ -74,6 +85,7 @@ COLORS = {
     "pgx": (217, 70, 239),
     "pgx-group": (134, 25, 143),
     "pgx-batch": (162, 28, 175),
+    "pgx-tx-pipeline": (147, 51, 234),
     "pgxpool": (244, 114, 182),
     "pgx-mux": (192, 38, 211),
     "pgx-mux-drain": (111, 17, 115),
@@ -243,13 +255,15 @@ def load_summary_csv(path: Path) -> list[dict[str, object]]:
         for raw in csv.DictReader(handle):
             if path.stem.startswith("summary-"):
                 phase = path.stem.removeprefix("summary-")
-                if raw["phase"] != phase or raw["workload"] != ("read" if phase == "group_batch" else phase):
+                expected_workload = {"group_batch": "read", "tx_pipeline": "write"}.get(phase, phase)
+                if raw["phase"] != phase or raw["workload"] != expected_workload:
                     raise ValueError(f"{path.name} 的阶段或负载与文件名不符")
             row: dict[str, object] = {
                 "phase": raw["phase"],
                 "workload": raw["workload"],
                 "client": raw["client"],
                 "connections": int(raw["connections"]),
+                "requests_s": opt_float(raw, "requests_s"),
                 "inclusive_batches_s": opt_float(raw, "inclusive_batches_s"),
                 "workers": int(raw["workers"]),
                 "inflight": int(raw["inflight"]),
@@ -282,6 +296,10 @@ def load_summary_csv(path: Path) -> list[dict[str, object]]:
                 "db_memory_mib": float(raw["db_memory_mib"]),
                 "rx": float(raw["rx_bytes_per_query"]),
                 "tx": float(raw["tx_bytes_per_query"]),
+                "db_rx": opt_float(raw, "db_rx_bytes_per_query"),
+                "db_tx": opt_float(raw, "db_tx_bytes_per_query"),
+                "db_cpu_budget_cores": opt_float(raw, "db_cpu_budget_cores"),
+                "db_cpu_mask_hex": (raw.get("db_cpu_mask_hex") or "").strip() or None,
             }
             for col, _ in PERCENTILES:
                 flag = "resolvable_" + col[: -len("_us")]
@@ -455,7 +473,12 @@ def chart_copy_rates(panels, title, unit, destination):
 def chart_two_panel_bars(left_rows: list[dict[str, object]], right_rows: list[dict[str, object]], left_title: str, right_title: str, left_label: str, right_label: str, val_key: str, main_title: str, out_path: Path) -> None:
     if not left_rows and not right_rows:
         return
-    canvas = Canvas(1720, 960, main_title, "median of independent rounds" + db_note(left_rows + right_rows))
+    effective_title = main_title
+    if left_rows and not right_rows:
+        effective_title = left_title + " Throughput"
+    elif right_rows and not left_rows:
+        effective_title = right_title + " Throughput"
+    canvas = Canvas(1720, 960, effective_title, "median of independent rounds" + db_note(left_rows + right_rows))
     all_clients = sorted({str(r["client"]) for r in (left_rows + right_rows)}, key=client_order)
 
     def plot_half(rows, x0, x1, sub_t, ylab):
@@ -486,8 +509,13 @@ def chart_two_panel_bars(left_rows: list[dict[str, object]], right_rows: list[di
                 label_y_offset=((i % tiers) * 18 if tiers > 1 else 0),
             )
 
-    plot_half(left_rows, 100, 825, left_title, left_label)
-    plot_half(right_rows, 925, 1650, right_title, right_label)
+    if left_rows and right_rows:
+        plot_half(left_rows, 100, 825, left_title, left_label)
+        plot_half(right_rows, 925, 1650, right_title, right_label)
+    elif left_rows:
+        plot_half(left_rows, 100, 1650, left_title, left_label)
+    else:
+        plot_half(right_rows, 100, 1650, right_title, right_label)
     draw_legend(canvas, 100, 830, [(DISPLAY.get(c, c), COLORS.get(c, MUTED)) for c in all_clients], cols=5)
     canvas.save(out_path)
 
@@ -500,7 +528,12 @@ TS_KERNEL_METRICS = (("client_host_iowait_cores", "Client host iowait (cores)"),
                      ("client_host_softirq_cores", "Client host softirq (cores)"),
                      ("db_host_iowait_cores", "Database host iowait (cores)"),
                      ("db_host_softirq_cores", "Database host softirq (cores)"))
-TS_NET_METRICS = (("client_rx_mib_s", "Client NIC RX (MiB/s)"), ("client_tx_mib_s", "Client NIC TX (MiB/s)"))
+TS_NET_METRICS = (
+    ("client_rx_mib_s", "Client NIC RX (MiB/s)"),
+    ("client_tx_mib_s", "Client NIC TX (MiB/s)"),
+    ("db_rx_mib_s", "Database NIC RX (MiB/s)"),
+    ("db_tx_mib_s", "Database NIC TX (MiB/s)"),
+)
 
 
 def timeseries_header(ts_path: Path) -> set[str]:
@@ -698,6 +731,18 @@ def chart_cost_and_bytes(rows: list[dict[str, object]], title: str, out_path: Pa
     canvas.save(out_path)
 
 
+def _campaign_phases(data: dict[str, object]) -> set[str]:
+    if "phases" in data:
+        raw_phases = data["phases"]
+        if not isinstance(raw_phases, list) or not all(isinstance(p, str) for p in raw_phases):
+            raise ValueError("阶段归档的阶段列表格式无效")
+        return set(raw_phases)
+    phase = data.get("phase")
+    if not isinstance(phase, str) or not phase:
+        raise ValueError("阶段归档缺少有效阶段标识")
+    return {phase}
+
+
 def source_identity(directory: Path, mode: str) -> str:
     """读取阶段归档、直跑的 summary 子目录或独立分发构建清单的源码身份。"""
     sources = set()
@@ -705,7 +750,13 @@ def source_identity(directory: Path, mode: str) -> str:
     if field.is_file():
         data = json.loads(field.read_text(encoding="utf-8"))
         phases = {p.stem.removeprefix("summary-") for p in directory.glob("summary-*.csv")}
-        if data.get("mode") != mode or phases != {data.get("phase")}:
+        expected_phases = _campaign_phases(data)
+        transport = data.get("transport")
+        if transport is not None and transport not in ("tcp", "unix"):
+            raise ValueError("阶段归档的传输模式无效")
+        if transport == "unix" and (expected_phases & {"tls", "tls_connect"}):
+            raise ValueError("Unix 域套接字归档不得包含 TLS 阶段")
+        if data.get("mode") != mode or not (bool(phases) and phases <= expected_phases):
             raise ValueError("阶段归档与待绘图模式或阶段不一致")
         sources.add(data.get("source"))
     field = directory / "build-info.json"
@@ -725,6 +776,30 @@ def source_identity(directory: Path, mode: str) -> str:
     return source
 
 
+def validate_dual_campaigns(res_dir: Path, alloc_dir: Path) -> None:
+    """校验双轨 campaign.json 归档对称性，以及阶段集合、传输模式与数据库运行环境一致性。"""
+    native_path = res_dir / "campaign.json"
+    alloc_path = alloc_dir / "campaign.json"
+    if native_path.is_file() != alloc_path.is_file():
+        raise ValueError("双轨汇总目录的 campaign.json 归档记录不对称")
+    if not native_path.is_file():
+        return
+    native_meta = json.loads(native_path.read_text(encoding="utf-8"))
+    alloc_meta = json.loads(alloc_path.read_text(encoding="utf-8"))
+    if _campaign_phases(native_meta) != _campaign_phases(alloc_meta):
+        raise ValueError("双轨 campaign.json 的阶段集合不一致")
+    if native_meta.get("transport", "tcp") != alloc_meta.get("transport", "tcp"):
+        raise ValueError("双轨 campaign.json 的传输环境不一致")
+    native_cond = native_meta.get("conditions")
+    alloc_cond = alloc_meta.get("conditions")
+    if isinstance(native_cond, dict) or isinstance(alloc_cond, dict):
+        if not (isinstance(native_cond, dict) and isinstance(alloc_cond, dict)):
+            raise ValueError("双轨 campaign.json 的运行条件记录不对称")
+        shared_keys = ("client", "database", "target", "budget", "mask")
+        if {k: native_cond.get(k) for k in shared_keys} != {k: alloc_cond.get(k) for k in shared_keys}:
+            raise ValueError("双轨 campaign.json 的传输或数据库运行环境不一致")
+
+
 def overlay_allocations(
     rows: list[dict[str, object]],
     alloc_rows: list[dict[str, object]],
@@ -741,8 +816,31 @@ def overlay_allocations(
         raise ValueError("两个构建的阶段、连接数、worker、深度或并发配置存在错配或重复")
     if any(row["allocs_per_op"] is None or row["alloc_bytes_per_op"] is None for row in alloc_rows):
         raise ValueError("分配构建的堆分配次数或字节数缺失")
+    for row in rows:
+        peer = lookup[key(row)]
+        if row.get("db_cpu_mask_hex") is not None and peer.get("db_cpu_mask_hex") is not None:
+            if row["db_cpu_mask_hex"] != peer["db_cpu_mask_hex"]:
+                raise ValueError("双轨汇总的数据库 CPU 亲和掩码不一致")
+        if row.get("db_cpu_budget_cores") is not None and peer.get("db_cpu_budget_cores") is not None:
+            if not math.isclose(
+                float(row["db_cpu_budget_cores"]),
+                float(peer["db_cpu_budget_cores"]),
+                rel_tol=1e-9,
+                abs_tol=1e-9,
+            ):
+                raise ValueError("双轨汇总的数据库 CPU 预算核数不一致")
     return [row | {field: lookup[key(row)][field] for field in ("allocs_per_op", "alloc_bytes_per_op")}
             for row in rows], True
+
+
+def _bar_labels(row: dict[str, object]) -> list[str]:
+    labels = [
+        SHORT_NAMES.get(str(row["client"]), str(row["client"])) + ("*" if row["db_saturated"] else ""),
+        f"d{int(row['inflight'])}",
+    ]
+    if row.get("phase") == "concurrency" or row.get("workload") == "concurrency":
+        labels.append(f"k{int(row['concurrency'])}")
+    return labels
 
 
 def chart_resource_breakdown(
@@ -767,12 +865,7 @@ def chart_resource_breakdown(
     )
     left, right = 110, 1830
     slot = (right - left) / len(eligible)
-
-    def label_for(row: dict[str, object]) -> list[str]:
-        return [
-            SHORT_NAMES.get(str(row["client"]), str(row["client"])) + ("*" if row["db_saturated"] else ""),
-            f"d{int(row['inflight'])}",
-        ]
+    label_for = _bar_labels
 
     client_vals = [
         (
@@ -850,6 +943,65 @@ def chart_resource_breakdown(
     canvas.save(out_path)
 
 
+def chart_allocations_detail(rows: list[dict[str, object]], title: str, out_path: Path) -> None:
+    """绘制专用的每操作堆分配次数与堆分配字节数双栏图（当整组均含完整分配计数时生成）。"""
+    eligible = [r for r in rows if r["allocs_per_op"] is not None and r["alloc_bytes_per_op"] is not None]
+    if not eligible or len(eligible) != len(rows):
+        return
+    eligible.sort(key=lambda r: (client_order(str(r["client"])), int(r["inflight"]), int(r["concurrency"])))
+    canvas = Canvas(1920, 980, title, "Heap allocations/op (top) and allocated bytes/op (bottom)" + db_note(eligible))
+    left, right = 110, 1830
+    slot = (right - left) / len(eligible)
+    a_max = max(0.1, max(float(r["allocs_per_op"] or 0.0) for r in eligible) * 1.24)
+    b_max = max(1.0, max(float(r["alloc_bytes_per_op"] or 0.0) for r in eligible) * 1.24)
+    draw_frame(canvas, left, canvas.top + 35, right, 465, "allocs / op", 0.0, a_max)
+    draw_frame(canvas, left, 545, right, 895, "allocated bytes / op", 0.0, b_max)
+    for i, r in enumerate(eligible):
+        gl, gr = left + slot * i + slot * 0.1, left + slot * (i + 1) - slot * 0.1
+        c = str(r["client"])
+        lbls = _bar_labels(r)
+        color = COLORS.get(c, MUTED)
+        draw_bar_group(canvas, gl, gr, canvas.top + 35, 465, [("allocs", float(r["allocs_per_op"] or 0.0), color)], a_max, lbls)
+        draw_bar_group(canvas, gl, gr, 545, 895, [("bytes", float(r["alloc_bytes_per_op"] or 0.0), color)], b_max, lbls)
+    canvas.save(out_path)
+
+
+def _overlay_phase(
+    phase: str,
+    rows: list[dict[str, object]],
+    alloc_dir: Path | None,
+) -> tuple[list[dict[str, object]], bool]:
+    if not alloc_dir:
+        return rows, False
+    alloc_rows = load_summary_csv(alloc_dir / f"summary-{phase}.csv")
+    if bool(rows) != bool(alloc_rows):
+        raise ValueError(f"双轨汇总目录的 summary-{phase}.csv 存在性不一致")
+    return overlay_allocations(rows, alloc_rows)
+
+
+def _emit_breakdown_and_allocations(
+    rows: list[dict[str, object]],
+    overlaid: bool,
+    phase_slug: str,
+    title_prefix: str,
+    out_dir: Path,
+) -> None:
+    has_allocs = bool(rows) and all(r["allocs_per_op"] is not None for r in rows)
+    chart_resource_breakdown(
+        rows,
+        f"{title_prefix} CPU Split, Read/Write Calls & Allocations"
+        if has_allocs
+        else f"{title_prefix} CPU Split, Read/Write Calls & Context Switches",
+        out_dir / f"resource-breakdown-{phase_slug}.png",
+        alloc_overlaid=overlaid,
+    )
+    chart_allocations_detail(
+        rows,
+        f"{title_prefix} Heap Allocations & Bytes per Op",
+        out_dir / f"allocations-{phase_slug}.png",
+    )
+
+
 def connection_shape(rows):
     shapes = {(int(row["connections"]), int(row["workers"])) for row in rows}
     if len(shapes) == 1:
@@ -865,7 +1017,7 @@ def main() -> None:
     parser.add_argument(
         "--alloc-dir",
         default=None,
-        help="可选 allocations 轨道汇总目录，仅为资源分解图底栏叠加 allocs/op（CPU 仍取自 --results-dir）",
+        help="可选 allocations 轨道汇总目录，为各阶段资源分解图与分配明细图叠加 allocs/op 及 alloc_bytes/op（CPU 仍取自 --results-dir）",
     )
     parser.add_argument("--client-cpu-label", default="1 physical core / 2 HT threads", help="客户端绑核说明")
     args = parser.parse_args()
@@ -877,20 +1029,26 @@ def main() -> None:
     read_rows = load_summary_csv(res_dir / "summary-read.csv")
     group_rows = load_summary_csv(res_dir / "summary-group_batch.csv")
     write_rows = load_summary_csv(res_dir / "summary-write.csv")
+    tx_pipe_rows = load_summary_csv(res_dir / "summary-tx_pipeline.csv")
     tls_rows = load_summary_csv(res_dir / "summary-tls.csv")
     handshake_rows = load_summary_csv(res_dir / "summary-tls_connect.csv")
     cin_rows = load_summary_csv(res_dir / "summary-copy_in.csv")
     cout_rows = load_summary_csv(res_dir / "summary-copy_out.csv")
     conc_rows = load_summary_csv(res_dir / "summary-concurrency.csv")
-    alloc_read_rows = load_summary_csv(alloc_dir / "summary-read.csv") if alloc_dir else []
-    alloc_tls_rows = load_summary_csv(alloc_dir / "summary-tls.csv") if alloc_dir else []
-    alloc_write_rows = load_summary_csv(alloc_dir / "summary-write.csv") if alloc_dir else []
 
-    if alloc_dir and source_identity(res_dir, "native") != source_identity(alloc_dir, "allocations"):
-        raise ValueError("两套绘图输入来自不同源码构建")
-    read_breakdown_rows, read_overlaid = overlay_allocations(read_rows, alloc_read_rows)
-    write_breakdown_rows, write_overlaid = overlay_allocations(write_rows, alloc_write_rows)
-    tls_breakdown_rows, tls_overlaid = overlay_allocations(tls_rows, alloc_tls_rows)
+    if alloc_dir:
+        if source_identity(res_dir, "native") != source_identity(alloc_dir, "allocations"):
+            raise ValueError("两套绘图输入来自不同源码构建")
+        validate_dual_campaigns(res_dir, alloc_dir)
+    read_breakdown_rows, read_overlaid = _overlay_phase("read", read_rows, alloc_dir)
+    group_breakdown_rows, group_overlaid = _overlay_phase("group_batch", group_rows, alloc_dir)
+    write_breakdown_rows, write_overlaid = _overlay_phase("write", write_rows, alloc_dir)
+    tx_pipe_breakdown_rows, tx_pipe_overlaid = _overlay_phase("tx_pipeline", tx_pipe_rows, alloc_dir)
+    tls_breakdown_rows, tls_overlaid = _overlay_phase("tls", tls_rows, alloc_dir)
+    handshake_breakdown_rows, handshake_overlaid = _overlay_phase("tls_connect", handshake_rows, alloc_dir)
+    cin_breakdown_rows, cin_overlaid = _overlay_phase("copy_in", cin_rows, alloc_dir)
+    cout_breakdown_rows, cout_overlaid = _overlay_phase("copy_out", cout_rows, alloc_dir)
+    conc_breakdown_rows, conc_overlaid = _overlay_phase("concurrency", conc_rows, alloc_dir)
 
     if read_rows:
         chart_bars_by_group(
@@ -911,15 +1069,7 @@ def main() -> None:
         read_cost_rows = [r for r in read_rows if int(r["inflight"]) in (1, 64)] or read_rows
         chart_cost_and_bytes(read_cost_rows, "Point Read Resource Cost, Network Bytes & Memory", out_dir / "cost-bytes.png")
         read_breakdown_rows = [r for r in read_breakdown_rows if int(r["inflight"]) in (1, 64)] or read_breakdown_rows
-        read_has_allocs = bool(read_breakdown_rows) and all(r["allocs_per_op"] is not None for r in read_breakdown_rows)
-        chart_resource_breakdown(
-            read_breakdown_rows,
-            "Point Read CPU Split, Read/Write Calls & Allocations"
-            if read_has_allocs
-            else "Point Read CPU Split, Read/Write Calls & Context Switches",
-            out_dir / "resource-breakdown-read.png",
-            alloc_overlaid=read_overlaid,
-        )
+        _emit_breakdown_and_allocations(read_breakdown_rows, read_overlaid, "read", "Point Read", out_dir)
     if group_rows:
         chart_bars_by_group(
             group_rows,
@@ -933,32 +1083,41 @@ def main() -> None:
         )
         for depth in sorted({int(r["inflight"]) for r in group_rows}):
             chart_latency_curve(group_rows, depth, f"GROUP BATCH D={depth} latency", out_dir / f"latency-group-batch-d{depth}.png")
+        _emit_breakdown_and_allocations(group_breakdown_rows, group_overlaid, "group-batch", "Group Batch", out_dir)
+    if tx_pipe_rows:
+        chart_bars_by_group(
+            tx_pipe_rows,
+            "inflight",
+            lambda d: f"Inflight D={d}",
+            f"Single-Roundtrip Pipelined Write Transaction Throughput ({args.client_cpu_label})",
+            f"BEGIN + UPDATE..RETURNING + COMMIT in 1 RTT, {connection_shape(tx_pipe_rows)}, median of rounds",
+            "tx / sec",
+            "rate",
+            out_dir / "throughput-tx-pipeline.png",
+        )
+        for depth in sorted({int(r["inflight"]) for r in tx_pipe_rows}):
+            chart_latency_curve(tx_pipe_rows, depth, f"TX PIPELINE D={depth} latency", out_dir / f"latency-tx-pipeline-d{depth}.png")
+        _emit_breakdown_and_allocations(tx_pipe_breakdown_rows, tx_pipe_overlaid, "tx-pipeline", "Pipelined Write Tx", out_dir)
     if tls_rows:
+        chart_bars_by_group(
+            tls_rows,
+            "inflight",
+            lambda d: f"Inflight D={d}",
+            f"TLS 1.3 (verify-full) Point Read Throughput ({args.client_cpu_label})",
+            f"PQ TLS 1.3 (MLKEM1024 / X25519MLKEM768, TLS_AES_256_GCM_SHA384) + SCRAM, {connection_shape(tls_rows)}, median of rounds",
+            "queries / sec",
+            "rate",
+            out_dir / "throughput-tls.png",
+        )
         for depth in sorted({int(r["inflight"]) for r in tls_rows}):
             chart_latency_curve(tls_rows, depth, f"TLS D={depth} latency", out_dir / f"latency-tls-d{depth}.png")
         tls_breakdown_rows = [r for r in tls_breakdown_rows if int(r["inflight"]) in (1, 64)] or tls_breakdown_rows
-        tls_has_allocs = bool(tls_breakdown_rows) and all(r["allocs_per_op"] is not None for r in tls_breakdown_rows)
-        chart_resource_breakdown(
-            tls_breakdown_rows,
-            "TLS 1.3 CPU Split, Read/Write Calls & Allocations"
-            if tls_has_allocs
-            else "TLS 1.3 CPU Split, Read/Write Calls & Context Switches",
-            out_dir / "resource-breakdown-tls.png",
-            alloc_overlaid=tls_overlaid,
-        )
+        _emit_breakdown_and_allocations(tls_breakdown_rows, tls_overlaid, "tls", "TLS 1.3", out_dir)
     if write_rows:
         for depth in sorted({int(r["inflight"]) for r in write_rows}):
             suffix = "" if depth == 1 else f"-d{depth}"
             chart_latency_curve(write_rows, depth, f"Transactional Write Latency (D={depth})", out_dir / f"latency-write{suffix}.png")
-        write_has_allocs = bool(write_breakdown_rows) and all(r["allocs_per_op"] is not None for r in write_breakdown_rows)
-        chart_resource_breakdown(
-            write_breakdown_rows,
-            "Transactional Write CPU Split, Read/Write Calls & Allocations"
-            if write_has_allocs
-            else "Transactional Write CPU Split, Read/Write Calls & Context Switches",
-            out_dir / "resource-breakdown-write.png",
-            alloc_overlaid=write_overlaid,
-        )
+        _emit_breakdown_and_allocations(write_breakdown_rows, write_overlaid, "write", "Transactional Write", out_dir)
     if write_rows or tls_rows:
         chart_two_panel_bars(write_rows, tls_rows, "Transactional Write (BEGIN; UPDATE ... RETURNING; COMMIT)", "TLS 1.3 (verify-full) Point Read", "tx / sec", "queries / sec", "rate", "Write Transaction & TLS 1.3 Throughput", out_dir / "workloads-write-tls.png")
     if handshake_rows:
@@ -971,18 +1130,22 @@ def main() -> None:
             if rows:
                 chart_latency_curve(rows, 1, f"Fresh TLS connection latency ({scope})",
                                     out_dir / f"latency-tls-connect-{scope}.png")
+        _emit_breakdown_and_allocations(handshake_breakdown_rows, handshake_overlaid, "tls-connect", "Fresh TLS 1.3 Connection", out_dir)
     if cin_rows and all(r["inclusive_batches_s"] is not None for r in cin_rows):
-        chart_copy_rates([("Driver-reported batches", cin_rows, "rate"),
+        batch_col = "requests_s" if all(r.get("requests_s") is not None for r in cin_rows) else "rate"
+        chart_copy_rates([("Driver-reported batches", cin_rows, batch_col),
                           ("Including row verification and reset", cin_rows, "inclusive_batches_s")],
                          "COPY IN batch throughput", "batches/s", out_dir / "copy-in-maintenance.png")
     if cin_rows:
         chart_latency_curve(cin_rows, 1, "COPY IN batch latency", out_dir / "latency-copy-in.png")
+        _emit_breakdown_and_allocations(cin_breakdown_rows, cin_overlaid, "copy-in", "COPY IN", out_dir)
     if cin_rows or cout_rows:
         panels = [(name, rows, "payload_mib_s") for name, rows in (("COPY IN", cin_rows), ("COPY OUT", cout_rows)) if rows]
         title = " and ".join(name for name, _, _ in panels) + " payload throughput"
         chart_copy_rates(panels, title, "MiB/s", out_dir / "workloads-copy.png")
     if cout_rows:
         chart_latency_curve(cout_rows, 1, "COPY OUT row delivery intervals", out_dir / "latency-copy-out.png", copy_out=True)
+        _emit_breakdown_and_allocations(cout_breakdown_rows, cout_overlaid, "copy-out", "COPY OUT", out_dir)
     if conc_rows:
         excl_rows = [r for r in conc_rows if int(r["inflight"]) == 1]
         mux_rows = [r for r in conc_rows if int(r["inflight"]) > 1]
@@ -1020,6 +1183,7 @@ def main() -> None:
                     out_dir / f"latency-concurrency-multiplexed-d{depth}-k{concurrency}.png",
                     concurrency=concurrency,
                 )
+        _emit_breakdown_and_allocations(conc_breakdown_rows, conc_overlaid, "concurrency", "Concurrency", out_dir)
 
     for ts in sorted(res_dir.glob("timeseries-*.csv")):
         phase = ts.stem.removeprefix("timeseries-")
@@ -1030,7 +1194,7 @@ def main() -> None:
         if {name for name, _ in TS_KERNEL_METRICS}.issubset(cols):
             render_timeseries_pages(ts, TS_KERNEL_METRICS, f"Host iowait & softirq: {phase}", out_dir / f"timeseries-kernel-{phase}.png", phase=phase)
         if {name for name, _ in TS_NET_METRICS}.issubset(cols):
-            render_timeseries_pages(ts, TS_NET_METRICS, f"Client NIC RX/TX throughput: {phase}", out_dir / f"timeseries-net-{phase}.png", phase=phase)
+            render_timeseries_pages(ts, TS_NET_METRICS, f"Client & Database NIC RX/TX throughput: {phase}", out_dir / f"timeseries-net-{phase}.png", phase=phase)
 
     print(f"图表已生成至 {out_dir}")
 

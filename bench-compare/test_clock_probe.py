@@ -47,7 +47,7 @@ class ClockProbeTests(unittest.TestCase):
                 tasks = [pool.submit(clock_probe.append_group, path, probe) for _ in range(2)]
                 for task in tasks:
                     task.result(timeout=5)
-            with path.open() as handle:
+            with path.open(encoding="utf-8", newline="") as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual(len(rows), 10)
             self.assertEqual(len({r["anchor"] for r in rows[:5]}), 1)
@@ -60,7 +60,8 @@ class ClockProbeTests(unittest.TestCase):
             root = Path(directory)
             psql = root / "psql"
             psql.write_text(f"#!{sys.executable}\nimport os,time\nfrom pathlib import Path\n"
-                            "p=Path(os.environ['PROBE_STARTED']); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid())); t.replace(p)\ntime.sleep(20)\n")
+                            "p=Path(os.environ['PROBE_STARTED']); t=p.with_suffix('.tmp'); t.write_text(str(os.getpid()), encoding='utf-8'); t.replace(p)\ntime.sleep(20)\n",
+                            encoding="utf-8")
             psql.chmod(0o700)
             mark = root / "started"
             env = {**{"CPG_" + key: "fixture" for key in ("HOST", "PORT", "USER", "DATABASE", "PASSWORD")},
@@ -73,7 +74,7 @@ class ClockProbeTests(unittest.TestCase):
                 while not mark.exists() and time.monotonic() < deadline:
                     time.sleep(.01)
                 self.assertTrue(mark.exists())
-                pid = int(mark.read_text())
+                pid = int(mark.read_text(encoding="utf-8"))
             self.assertIsNotNone(clock.process.returncode)
             self.assertFalse(Path(f"/proc/{pid}").exists())
             self.assertEqual(dest.read_bytes(), b"")

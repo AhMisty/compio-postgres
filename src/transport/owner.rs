@@ -11,6 +11,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::{
     cell::RefCell,
+    mem::DropGuard,
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -30,23 +31,45 @@ thread_local! {
 }
 
 #[cfg(target_os = "linux")]
-struct IoUringSentinelGuard(Arc<AtomicBool>);
-
-#[cfg(target_os = "linux")]
-impl Drop for IoUringSentinelGuard {
-    fn drop(&mut self) {
-        // `compio::runtime::Runtime` 为 `!Send`，哨兵写入与热路径读取恒发生在同一操作系统线程，
-        // 线程内修改序由 `Relaxed` 完整保证，避免在 ARM64 上产生冗余 `stlr`/`ldar` 屏障指令。
-        self.0.store(false, Ordering::Relaxed);
-    }
-}
-
-#[cfg(target_os = "linux")]
 thread_local! {
     /// 按当前线程缓存各活跃 `io_uring` runtime 的存活哨兵（按需清理已失效项），
     /// 避免单线程内多个 runtime 交替构造连接时重复派生哨兵任务。
     static LINUX_IOURING_SENTINEL: RefCell<Vec<(RawFd, Arc<AtomicBool>, Waker)>> =
         const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn spawn_iouring_sentinel(runtime: &Runtime, alive: Arc<AtomicBool>) {
+    // `compio::runtime::Runtime` 为 `!Send`，哨兵析构写入与热路径读取恒发生在同一操作系统线程，
+    // 线程内修改序由 `Relaxed` 完整保证，避免在 ARM64 上产生冗余屏障指令。
+    let guard = DropGuard::new(alive, |flag| {
+        flag.store(false, Ordering::Relaxed);
+    });
+    runtime
+        .spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        })
+        .detach();
+}
+
+#[cfg(target_os = "linux")]
+fn purge_dead_sentinels(cache: &RefCell<Vec<(RawFd, Arc<AtomicBool>, Waker)>>) {
+    while let Some(stale_entry) = {
+        if let Ok(mut entries) = cache.try_borrow_mut() {
+            let dead_idx = entries
+                .iter()
+                .position(|(_, a, _)| !a.load(Ordering::Relaxed));
+            let removed = dead_idx.map(|idx| entries.swap_remove(idx));
+            drop(entries);
+            removed
+        } else {
+            None
+        }
+    } {
+        drop(stale_entry);
+    }
 }
 
 /// 获取当前 Linux `io_uring` runtime 的存活哨兵。
@@ -55,46 +78,50 @@ thread_local! {
 /// 当 `Runtime` 析构（或在 `block_on` 捕获 panic 清空任务队列）时，`Executor::clear`
 /// 在关闭 `io_uring` 文件描述符之前同步析构哨兵并将标志置为 `false`，
 /// 因此只要标志为 `true`，原 `io_uring` 描述符必然仍处于打开状态，绝不可能发生同线程 fd 复用 ABA。
+/// 若同一仍存活的 runtime 曾因捕获 panic 清空过哨兵，原地重新派生哨兵恢复零原子快路径。
 #[cfg(target_os = "linux")]
 #[cold]
 #[inline(never)]
 fn acquire_iouring_sentinel(runtime: &Runtime, driver_fd: RawFd) -> (Arc<AtomicBool>, Waker) {
     LINUX_IOURING_SENTINEL.with(|cache| {
-        {
+        let mut dead_candidate: Option<(Arc<AtomicBool>, Waker)> = None;
+        let live_hit = {
             let borrowed = cache.borrow();
+            let mut found = None;
             for (cached_fd, cached_alive, cached_waker) in borrowed.iter() {
-                if *cached_fd == driver_fd && cached_alive.load(Ordering::Relaxed) {
-                    return (Arc::clone(cached_alive), cached_waker.clone());
+                if *cached_fd == driver_fd {
+                    if cached_alive.load(Ordering::Relaxed) {
+                        found = Some((Arc::clone(cached_alive), cached_waker.clone()));
+                        break;
+                    }
+                    if dead_candidate.is_none() {
+                        dead_candidate = Some((Arc::clone(cached_alive), cached_waker.clone()));
+                    }
                 }
             }
+            drop(borrowed);
+            found
+        };
+        if let Some(hit) = live_hit {
+            return hit;
+        }
+        let waker = runtime.waker();
+        if let Some((reused_alive, cached_waker)) = dead_candidate
+            && cached_waker.will_wake(&waker)
+        {
+            reused_alive.store(true, Ordering::Relaxed);
+            spawn_iouring_sentinel(runtime, Arc::clone(&reused_alive));
+            purge_dead_sentinels(cache);
+            return (reused_alive, waker);
         }
         let alive = Arc::new(AtomicBool::new(true));
-        let waker = runtime.waker();
-        let guard = IoUringSentinelGuard(Arc::clone(&alive));
-        runtime
-            .spawn(async move {
-                let _guard = guard;
-                std::future::pending::<()>().await;
-            })
-            .detach();
-        let mut stale = Vec::new();
+        spawn_iouring_sentinel(runtime, Arc::clone(&alive));
+        purge_dead_sentinels(cache);
         {
             let mut entries = cache.borrow_mut();
-            let mut i = 0;
-            while i < entries.len() {
-                if entries
-                    .get(i)
-                    .is_some_and(|(_, a, _)| !a.load(Ordering::Relaxed))
-                {
-                    stale.push(entries.swap_remove(i));
-                } else {
-                    i += 1;
-                }
-            }
             entries.push((driver_fd, Arc::clone(&alive), waker.clone()));
+            drop(entries);
         }
-        // 在释放 RefCell 可变借用后再析构已失效哨兵与 Waker，避免自定义 Waker Drop 重入触发借用冲突。
-        drop(stale);
         (alive, waker)
     })
 }
@@ -122,10 +149,9 @@ const fn err_wrong_runtime() -> Error {
 }
 
 /// 连接、池或挂起操作的 Compio runtime 归属标记。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) enum IoOwner {
     /// 尚未绑定到任何 Compio runtime（用于离线纯内存测试或尚未挂起的惰性句柄）。
-    #[default]
     Unbound,
     /// 已绑定到指定线程上的特定 Compio runtime 实例。
     Bound {
@@ -251,7 +277,7 @@ impl IoOwner {
                         return if alive.load(Ordering::Relaxed) {
                             runtime.as_raw_fd() == *driver_fd
                         } else {
-                            Self::matches_waker_fallback(waker, runtime)
+                            Self::matches_waker_fallback(alive, *driver_fd, waker, runtime)
                         };
                     }
                     let _ = waker;
@@ -262,12 +288,34 @@ impl IoOwner {
         }
     }
 
-    /// 哨兵已被清空后的冷路径回退：经 `runtime.waker()` 精确核对，兼顾防 ABA 与 panic 后复用同一 runtime。
+    /// 哨兵已被清空后的冷路径核对：经 `runtime.waker()` 精确确认仍为同一存活 runtime 后，
+    /// 原地重新挂载新哨兵任务以恢复后续轮询的零原子快路径。
     #[cfg(target_os = "linux")]
     #[cold]
     #[inline(never)]
-    fn matches_waker_fallback(expected_waker: &Waker, runtime: &Runtime) -> bool {
-        expected_waker.will_wake(&runtime.waker())
+    fn matches_waker_fallback(
+        alive: &Arc<AtomicBool>,
+        driver_fd: RawFd,
+        expected_waker: &Waker,
+        runtime: &Runtime,
+    ) -> bool {
+        let current_waker = runtime.waker();
+        if !expected_waker.will_wake(&current_waker) {
+            return false;
+        }
+        alive.store(true, Ordering::Relaxed);
+        spawn_iouring_sentinel(runtime, Arc::clone(alive));
+        LINUX_IOURING_SENTINEL.with(|cache| {
+            purge_dead_sentinels(cache);
+            if let Ok(mut entries) = cache.try_borrow_mut() {
+                let has_self = entries.iter().any(|(_, a, _)| Arc::ptr_eq(a, alive));
+                if !has_self {
+                    entries.push((driver_fd, Arc::clone(alive), current_waker));
+                }
+                drop(entries);
+            }
+        });
+        true
     }
 
     /// 校验当前上下文归属；不匹配时返回 [`Error::WrongRuntime`]。
@@ -377,7 +425,7 @@ mod tests {
         assert!(rt2.enter(|| owner2.matches_current()));
         assert!(!rt2.enter(|| owner1.matches_current()));
 
-        // block_on 内部 panic 被捕获后 Executor 清空哨兵，复用同一 runtime 时回退 Waker 比对仍应判定匹配。
+        // block_on 内部 panic 被捕获后 Executor 清空哨兵，复用同一 runtime 时自动重挂新哨兵且后续析构仍防 ABA。
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rt1.block_on(async {
                 assert!(owner1.matches_current());
@@ -386,6 +434,20 @@ mod tests {
         }));
         assert!(caught.is_err());
         assert!(rt1.block_on(async { owner1.matches_current() }));
+        #[cfg(target_os = "linux")]
+        if let IoOwner::Bound {
+            sentinel_alive: Some(alive),
+            ..
+        } = &owner1
+        {
+            assert!(
+                alive.load(Ordering::Relaxed),
+                "捕获 panic 后继续使用同一 runtime 应重新挂载存活哨兵"
+            );
+        }
         assert!(!rt2.block_on(async { owner1.matches_current() }));
+        drop(rt1);
+        let rt3 = Runtime::new().unwrap();
+        assert!(!rt3.block_on(async { owner1.matches_current() }));
     }
 }

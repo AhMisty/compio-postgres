@@ -18,7 +18,7 @@ Rust 工具链最低版本见 [Cargo 清单](Cargo.toml)。
 
 | 特性 | 默认 | 说明 |
 | --- | --- | --- |
-| `tls` | 是 | 使用 `rustls` + `aws-lc-rs` 提供跨平台无缓冲 TLS 1.3，默认启用纯后量子密钥交换（`MLKEM1024`/`MLKEM768` + 256 位 AEAD）并支持纯 `ML-DSA` 策略 |
+| `tls` | 是 | 使用 `rustls` + `aws-lc-rs` 提供跨平台无缓冲 TLS 1.3，`TlsConfig::from_ca_*` 使用纯后量子密钥交换策略 `PostQuantumKem`（`MLKEM1024`/`MLKEM768` + 256 位 AEAD）并支持纯 `ML-DSA` 策略 |
 | `tls-custom` | 随 `tls` | 引入无默认后端的 `rustls`，由调用方显式注入自定义 `CryptoProvider` |
 | `service` | 是 | 启用 `LocalPool`、`BatchDispatcher` 与 `BatchRing` |
 | `postgres-types` | 否 | 桥接 `postgres-types` 生态 `ToSql` / `FromSql` 与 PG 19 `oid8`/`regdatabase` 离线查找 |
@@ -34,7 +34,7 @@ Rust 工具链最低版本见 [Cargo 清单](Cargo.toml)。
 ```toml
 [dependencies]
 compio = { version = "0.19", default-features = false, features = ["net"] }
-compio-postgres = "0.2"
+compio-postgres = "0.3"
 ```
 
 以下示例从 `PGPASSWORD` 读取本地数据库密码，查询 `users(id, name)` 表。连接与事务可调用同一个查询函数。
@@ -43,8 +43,8 @@ compio-postgres = "0.2"
 use std::net::SocketAddr;
 
 use compio_postgres::{
-    AuthenticationPolicy, Connection, ConnectionOptions, Error, Executor, PreparedStatement, TcpConfig, TcpOptions,
-    types::Parameter,
+    AuthenticationPolicy, Connection, ConnectionOptions, Error, Executor, PreparedStatement,
+    TcpConfig, TcpOptions, types::Parameter,
 };
 
 async fn fetch_user_name(
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = compio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let addr: SocketAddr = "127.0.0.1:5432".parse()?;
-        let config = TcpConfig::plaintext(
+        let config = TcpConfig::new(
             addr,
             "postgres",
             "app",

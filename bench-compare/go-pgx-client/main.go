@@ -5,6 +5,7 @@
 // - pgx-group：直连 pgconn.Pipeline 显式组级共享单 Sync（与 compio-group 同口径）；
 // - pgx-batch：显式单 Sync 批处理（pgx.Batch，与 compio-group 同口径）；
 // - pgxpool：pgxpool.Pool 独占借还连接池（inflight=1，与 compio-pool/deadpool/sqlx-pool 同口径）；
+// - pgx-tx-pipeline：基于 pgconn.Pipeline 的单往返流水线写事务（仅用于独立 tx_pipeline 阶段，与 compio-tx-pipeline 同口径）；
 // - pgx-mux / pgx-mux-drain：每条请求独立 Sync，分别按成员完成或整批排空后补位。
 package main
 
@@ -24,6 +25,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"sort"
 	"strconv"
@@ -64,8 +66,10 @@ var (
 		{9_999_999, 10_000_000},
 		{99_999_999, 100_000_000},
 	}
-	fixedReadParamFormats = []int16{pgx.BinaryFormatCode}
-	fixedReadResultFmts   = []int16{pgx.BinaryFormatCode}
+	fixedReadParamFormats  = []int16{pgx.BinaryFormatCode}
+	fixedReadResultFmts    = []int16{pgx.BinaryFormatCode}
+	fixedWriteParamFormats = []int16{pgx.BinaryFormatCode, pgx.BinaryFormatCode, pgx.BinaryFormatCode}
+	fixedWriteResultFmts   = []int16{pgx.BinaryFormatCode, pgx.BinaryFormatCode}
 )
 
 type runConfig struct {
@@ -95,11 +99,35 @@ func clearAmbientPGEnv() {
 	}
 }
 
+const usageLine = "用法：compare-pgx [-h | --help | <连接数> <每连接在途> <测量秒数> [预热秒数]]；环境变量见 bench-compare/README.md\n"
+
+func checkCLIHelpOrArity(args []string, stdout, stderr io.Writer) (int, bool) {
+	if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+		if _, err := io.WriteString(stdout, usageLine); err != nil {
+			return 1, true
+		}
+		return 0, true
+	}
+	hasHelp := false
+	if len(args) > 1 {
+		for _, arg := range args[1:] {
+			if arg == "-h" || arg == "--help" {
+				hasHelp = true
+				break
+			}
+		}
+	}
+	if len(args) < 4 || len(args) > 5 || hasHelp {
+		_, _ = io.WriteString(stderr, usageLine)
+		return 2, true
+	}
+	return 0, false
+}
+
 func main() {
 	clearAmbientPGEnv()
-	if len(os.Args) < 4 || len(os.Args) > 5 {
-		fmt.Fprintf(os.Stderr, "用法：compare-pgx <连接数> <每连接在途> <测量秒数> [预热秒数]\n")
-		os.Exit(2)
+	if code, handled := checkCLIHelpOrArity(os.Args, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
 	}
 	connections := mustInt(os.Args[1], "连接数")
 	inflight := mustInt(os.Args[2], "每连接在途")
@@ -115,19 +143,18 @@ func main() {
 	workload := envString("CPG_WORKLOAD", "read")
 	clientMode := envString("CPG_CLIENT_MODE", "pgx")
 	if connections > int(^uint(0)>>1)/inflight {
-		fail("在途容量超出范围", fmt.Errorf("参数无效"))
+		failArgs("在途容量超出范围")
 	}
 	workers := envInt("CPG_WORKERS", minInt(2, connections))
 	concurrency := envInt("CPG_CONCURRENCY", connections*inflight)
 	if !supportsMode(clientMode, workload, inflight) || workers > connections ||
 		(workload != "concurrency" && concurrency != connections*inflight) {
-		fmt.Fprintln(os.Stderr, "此客户端无法按选定的负载、深度和任务数运行该模式")
-		os.Exit(2)
+		failArgs("此客户端无法按选定的负载、深度和任务数运行该模式")
 	}
 	minSamples := envUint64("CPG_MIN_SAMPLES", 0)
 	maximumDurationSeconds := uint64((1<<63 - 1) / int64(time.Second))
 	if uint64(seconds) > maximumDurationSeconds || uint64(warmup) > maximumDurationSeconds {
-		fail("运行时间超出范围", fmt.Errorf("单调时长无法表示该参数"))
+		failArgs("运行时间超出范围")
 	}
 	defaultMaxSeconds := 600
 	if uint64(seconds) <= maximumDurationSeconds/4 && seconds*4 > defaultMaxSeconds {
@@ -135,7 +162,7 @@ func main() {
 	}
 	maxSeconds := envInt("CPG_MAX_SECONDS", defaultMaxSeconds)
 	if uint64(maxSeconds) > maximumDurationSeconds {
-		fail("运行时间超出范围", fmt.Errorf("单调时长无法表示该参数"))
+		failArgs("运行时间超出范围")
 	}
 	runtime.GOMAXPROCS(workers)
 
@@ -156,20 +183,22 @@ func main() {
 	flag := os.Getenv("CPG_COPY_IN_SEGMENT")
 	cfg.histogramPath = os.Getenv("CPG_HISTOGRAM_PATH")
 	if (flag != "" && flag != "0" && flag != "1") || (flag == "1") != (cfg.histogramPath != "") {
-		fail("分段直方图配置无效", fmt.Errorf("需同时配置分段模式和输出"))
+		failArgs("分段直方图配置无效")
 	}
 	if flag == "1" {
+		batchRows := uint64(envInt("CPG_COPY_IN_ROWS", 1000))
 		if cfg.workload != "copy_in" || cfg.warmup != 0 || cfg.inflight != 1 ||
 			cfg.concurrency != cfg.connections || cfg.connections%cfg.workers != 0 ||
-			cfg.minSamples == 0 || cfg.minSamples%uint64(cfg.connections) != 0 {
-			fail("分段参数无效", fmt.Errorf("COPY IN 需要零预热和等额任务配额"))
+			cfg.minSamples == 0 || batchRows == 0 || cfg.minSamples%batchRows != 0 ||
+			(cfg.minSamples/batchRows)%uint64(cfg.connections) != 0 {
+			failArgs("分段参数无效")
 		}
 		cfg.seconds = 0
 	}
 
 	if path := os.Getenv("CPG_WRITE_WARMUP_SOCKET"); path != "" {
 		if runtime.GOOS == "windows" || workload != "write" || warmup <= 0 {
-			fail("写入预热核验需要 Unix、write 负载及非零预热时长", nil)
+			failArgs("写入预热核验需要 Unix、write 负载及非零预热时长")
 		}
 		cfg.writeWarmup = &writeWarmup{path: path}
 	}
@@ -203,13 +232,31 @@ func supportsMode(mode, workload string, depth int) bool {
 		return depth == 1 && (workload == "read" || workload == "write" || workload == "tls" || workload == "concurrency")
 	case "pgx-batch", "pgx-group":
 		return depth > 1 && workload == "read"
+	case "pgx-tx-pipeline":
+		return depth == 1 && workload == "write"
 	case "pgx-mux", "pgx-mux-drain":
 		return depth > 1 && workload == "concurrency"
 	}
 	return false
 }
 
-func prepareForWorkload(ctx context.Context, conn *pgx.Conn, workload string) (*pgconn.StatementDescription, error) {
+type preparedSet struct {
+	main   *pgconn.StatementDescription
+	begin  *pgconn.StatementDescription
+	commit *pgconn.StatementDescription
+}
+
+func prepareForWorkload(ctx context.Context, conn *pgx.Conn, workload, clientMode string) (preparedSet, error) {
+	if workload == "tls" {
+		secure, ok := conn.PgConn().Conn().(*tls.Conn)
+		if !ok {
+			return preparedSet{}, fmt.Errorf("TLS 工作负载连接并非 *tls.Conn")
+		}
+		state := secure.ConnectionState()
+		if state.Version != tls.VersionTLS13 || state.CurveID != tls.MLKEM1024 || state.DidResume || len(state.VerifiedChains) == 0 {
+			return preparedSet{}, fmt.Errorf("连接未协商纯后量子 TLS 1.3 (MLKEM1024)")
+		}
+	}
 	var name, sql string
 	switch workload {
 	case "read", "tls", "concurrency":
@@ -217,32 +264,45 @@ func prepareForWorkload(ctx context.Context, conn *pgx.Conn, workload string) (*
 	case "write":
 		name, sql = "bench_write", sqlWrite
 	case "copy_in", "copy_out":
-		return nil, nil
+		return preparedSet{}, nil
 	default:
-		return nil, fmt.Errorf("负载未使用预备语句")
+		return preparedSet{}, fmt.Errorf("负载未使用预备语句")
 	}
 	desc, err := conn.Prepare(ctx, name, sql)
 	if err != nil {
-		return nil, err
+		return preparedSet{}, err
 	}
 	if workload == "write" && (!slices.Equal(desc.ParamOIDs, []uint32{pgtype.Int8OID, pgtype.Int4OID, pgtype.Int4OID}) ||
 		len(desc.Fields) != 2 || desc.Fields[0].Name != "bal" || desc.Fields[0].DataTypeOID != pgtype.Int8OID ||
 		desc.Fields[1].Name != "ver" || desc.Fields[1].DataTypeOID != pgtype.Int4OID) {
-		return nil, fmt.Errorf("写事务的参数或返回列与夹具结构不符")
+		return preparedSet{}, fmt.Errorf("写事务的参数或返回列与夹具结构不符")
 	}
-	return desc, nil
+	set := preparedSet{main: desc}
+	if clientMode == "pgx-tx-pipeline" {
+		beginDesc, err := conn.Prepare(ctx, "bench_begin", "BEGIN")
+		if err != nil {
+			return preparedSet{}, err
+		}
+		commitDesc, err := conn.Prepare(ctx, "bench_commit", "COMMIT")
+		if err != nil {
+			return preparedSet{}, err
+		}
+		set.begin = beginDesc
+		set.commit = commitDesc
+	}
+	return set, nil
 }
 
 func runDirect(ctx context.Context, cfg runConfig) {
 	connCfg := benchConnectConfig(cfg.workload == "tls")
 	conns := make([]*pgx.Conn, 0, cfg.connections)
-	descs := make([]*pgconn.StatementDescription, 0, cfg.connections)
+	descs := make([]preparedSet, 0, cfg.connections)
 	for range cfg.connections {
 		c, err := pgx.ConnectConfig(ctx, connCfg)
 		if err != nil {
 			fail("建连失败", err)
 		}
-		desc, err := prepareForWorkload(ctx, c, cfg.workload)
+		desc, err := prepareForWorkload(ctx, c, cfg.workload, cfg.client)
 		if err != nil {
 			fail("准备本轮语句失败", err)
 		}
@@ -262,7 +322,12 @@ func runDirect(ctx context.Context, cfg runConfig) {
 	copyOutRows := envInt("CPG_COPY_OUT_ROWS", 200000)
 	writeRows := envInt("CPG_WRITE_ROWS", 200000)
 
-	quota := newSharedQuota(cfg.minSamples, cfg.histogramPath != "")
+	quotaTarget := cfg.minSamples
+	if cfg.histogramPath != "" {
+		batchRows := uint64(maxInt(1, envInt("CPG_COPY_IN_ROWS", 1000)))
+		quotaTarget = cfg.minSamples / batchRows
+	}
+	quota := newSharedQuota(quotaTarget, cfg.histogramPath != "")
 	// 高连接数 D=1（如 write C=64）共享 64 字节填充直方图分片，避免 64×208 KiB 常驻内存开销；
 	// 高吞吐流水线与低连接数直连保持每连接无锁直方图，消除高频归并锁竞争。
 	useShards := cfg.inflight == 1 && len(conns) > 16 && cfg.workload != "copy_out"
@@ -287,7 +352,7 @@ func runDirect(ctx context.Context, cfg runConfig) {
 		desc := descs[index]
 		warmDone.Add(1)
 		measDone.Add(1)
-		go func(index int, conn *pgx.Conn, desc *pgconn.StatementDescription) {
+		go func(index int, conn *pgx.Conn, desc preparedSet) {
 			defer measDone.Done()
 			var starts []time.Time
 			if cfg.inflight > 1 {
@@ -377,7 +442,7 @@ func hotPoolConfig(cfg runConfig) (*pgxpool.Config, error) {
 	poolCfg.HealthCheckPeriod = 24 * time.Hour
 	poolCfg.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return false }
 	poolCfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
-		_, err := prepareForWorkload(ctx, c, cfg.workload)
+		_, err := prepareForWorkload(ctx, c, cfg.workload, cfg.client)
 		return err
 	}
 	return poolCfg, nil
@@ -454,8 +519,8 @@ func runPool(ctx context.Context, cfg runConfig) {
 			defer samples.flush(shard)
 			lq := quota.lane()
 			var count, payload uint64
+			started := time.Now()
 			for {
-				started := time.Now()
 				if !lq.shouldContinueAt(started, dl, hardDl, count) {
 					break
 				}
@@ -465,7 +530,9 @@ func runPool(ctx context.Context, cfg runConfig) {
 					results[taskID] = laneResult{err: err}
 					return
 				}
-				samples.record(time.Since(started), shard)
+				finished := time.Now()
+				samples.record(finished.Sub(started), shard)
+				started = finished
 				count++
 				payload += b
 			}
@@ -695,12 +762,12 @@ func runMux(ctx context.Context, cfg runConfig) {
 		if err != nil {
 			fail("建连失败", err)
 		}
-		desc, err := prepareForWorkload(ctx, c, cfg.workload)
+		desc, err := prepareForWorkload(ctx, c, cfg.workload, cfg.client)
 		if err != nil {
 			fail("准备本轮语句失败", err)
 		}
 		conns = append(conns, c)
-		descs = append(descs, desc)
+		descs = append(descs, desc.main)
 	}
 	defer func() {
 		for _, c := range conns {
@@ -777,8 +844,8 @@ func runMux(ctx context.Context, cfg runConfig) {
 			defer samples.flush(shard)
 			lq := quota.lane()
 			var count uint64
+			started := time.Now()
 			for {
-				started := time.Now()
 				if !lq.shouldContinueAt(started, dl, hardDl, count) {
 					break
 				}
@@ -787,7 +854,9 @@ func runMux(ctx context.Context, cfg runConfig) {
 					results[taskID] = laneResult{err: err}
 					return
 				}
-				samples.record(time.Since(started), shard)
+				finished := time.Now()
+				samples.record(finished.Sub(started), shard)
+				started = finished
 				count++
 			}
 			results[taskID] = laneResult{completed: count, payloadBytes: count * 4}
@@ -873,6 +942,9 @@ func benchConnectConfig(useTls bool) *pgx.ConnConfig {
 		if useTls {
 			fail("Unix 域套接字不支持 TLS 工作负载", errors.New("非法传输组合"))
 		}
+		if runtime.GOOS == "windows" {
+			fail("Unix 域套接字仅支持 Unix 平台", errors.New("不支持的平台"))
+		}
 		dir, port, err := parseUnixEndpoint(unixPath)
 		if err != nil {
 			fail("CPG_UNIX_PATH 无效", err)
@@ -900,6 +972,10 @@ func benchConnectConfig(useTls bool) *pgx.ConnConfig {
 		fail("解析数据库端点失败", err)
 	}
 	resolvedTarget := resolvedAddr.String()
+	resolvedIPs := []string{resolvedAddr.IP.String()}
+	config.LookupFunc = func(context.Context, string) ([]string, error) {
+		return resolvedIPs, nil
+	}
 	config.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		conn, err := d.DialContext(ctx, "tcp", resolvedTarget)
@@ -1029,11 +1105,102 @@ func (r *laneRecorder) flush() {
 	}
 }
 
+type writeParamBuf struct {
+	deltaBal [8]byte
+	deltaVer [4]byte
+	id       [4]byte
+	values   [3][]byte
+}
+
+func (b *writeParamBuf) queueWrite(pipeline *pgconn.Pipeline, sd *pgconn.StatementDescription, key int32) {
+	binary.BigEndian.PutUint64(b.deltaBal[:], 1)
+	binary.BigEndian.PutUint32(b.deltaVer[:], 1)
+	binary.BigEndian.PutUint32(b.id[:], uint32(key))
+	b.values[0] = b.deltaBal[:]
+	b.values[1] = b.deltaVer[:]
+	b.values[2] = b.id[:]
+	pipeline.SendQueryStatement(sd, b.values[:], fixedWriteParamFormats, fixedWriteResultFmts)
+}
+
+func readPipelineCommandTag(pipeline *pgconn.Pipeline, expected string) error {
+	res, err := pipeline.GetResults()
+	if err != nil {
+		return fmt.Errorf("读取事务阶段结果失败：%w", err)
+	}
+	rr, ok := res.(*pgconn.ResultReader)
+	if !ok {
+		return fmt.Errorf("期望 ResultReader，实际 %T", res)
+	}
+	tag, err := rr.Close()
+	if err != nil {
+		return fmt.Errorf("关闭事务阶段结果失败：%w", err)
+	}
+	if tag.String() != expected {
+		return fmt.Errorf("事务命令标签不符：%s", tag.String())
+	}
+	return nil
+}
+
+func readPipelineWriteRow(pipeline *pgconn.Pipeline) error {
+	res, err := pipeline.GetResults()
+	if err != nil {
+		return fmt.Errorf("读取流水线写更新结果失败：%w", err)
+	}
+	rr, ok := res.(*pgconn.ResultReader)
+	if !ok {
+		return fmt.Errorf("期望 ResultReader，实际 %T", res)
+	}
+	if !rr.NextRow() {
+		_, closeErr := rr.Close()
+		if closeErr != nil {
+			return fmt.Errorf("写更新读取行失败：%w", closeErr)
+		}
+		return fmt.Errorf("写更新未返回行")
+	}
+	vals := rr.Values()
+	if len(vals) != 2 || len(vals[0]) != 8 || len(vals[1]) != 4 {
+		_, _ = rr.Close()
+		return fmt.Errorf("写更新返回列长度异常")
+	}
+	bal := int64(binary.BigEndian.Uint64(vals[0]))
+	ver := int32(binary.BigEndian.Uint32(vals[1]))
+	if _, err := rr.Close(); err != nil {
+		return fmt.Errorf("关闭写更新 ResultReader 失败：%w", err)
+	}
+	if ver <= 0 || bal != int64(ver) {
+		return fmt.Errorf("更新返回值异常")
+	}
+	return nil
+}
+
+func writePipelinedOnce(ctx context.Context, conn *pgx.Conn, pipeline *pgconn.Pipeline, stmts preparedSet, params *writeParamBuf, key int32) error {
+	pipeline.SendQueryStatement(stmts.begin, nil, nil, nil)
+	params.queueWrite(pipeline, stmts.main, key)
+	pipeline.SendQueryStatement(stmts.commit, nil, nil, nil)
+	pipeline.SendPipelineSync()
+	if err := pipeline.Flush(); err != nil {
+		return fmt.Errorf("发送流水线事务失败：%w", err)
+	}
+	beginErr := readPipelineCommandTag(pipeline, "BEGIN")
+	writeErr := readPipelineWriteRow(pipeline)
+	commitErr := readPipelineCommandTag(pipeline, "COMMIT")
+	syncErr := readPipelineSync(pipeline)
+	firstErr := errors.Join(beginErr, writeErr, commitErr, syncErr)
+	if firstErr != nil {
+		if conn.PgConn().TxStatus() != 'I' {
+			_ = pipeline.Close()
+			_, _ = conn.Exec(ctx, "ROLLBACK")
+		}
+		return firstErr
+	}
+	return nil
+}
+
 func runLane(
 	ctx context.Context,
 	cfg runConfig,
 	conn *pgx.Conn,
-	stmtDesc *pgconn.StatementDescription,
+	stmts preparedSet,
 	laneID int,
 	totalLanes int,
 	writeRows int,
@@ -1045,13 +1212,40 @@ func runLane(
 	rec *laneRecorder,
 	starts []time.Time,
 ) (uint64, uint64, error) {
+	stmtDesc := stmts.main
 	measure := rec.enabled()
 	var completed, payloadBytes uint64
 
 	switch cfg.workload {
 	case "write":
-		for {
+		if cfg.client == "pgx-tx-pipeline" {
+			pipeline := conn.PgConn().StartPipeline(ctx)
+			var params writeParamBuf
 			start := time.Now()
+			for {
+				if !quota.shouldContinueAt(start, deadline, hardDeadline, completed) {
+					break
+				}
+				key := writeKey(laneID, completed, totalLanes, writeRows)
+				if err := writePipelinedOnce(ctx, conn, pipeline, stmts, &params, key); err != nil {
+					_ = pipeline.Close()
+					return completed, payloadBytes, err
+				}
+				completed++
+				payloadBytes += 12
+				finished := time.Now()
+				if measure {
+					rec.record(finished.Sub(start))
+				}
+				start = finished
+			}
+			if err := pipeline.Close(); err != nil {
+				return completed, payloadBytes, fmt.Errorf("关闭事务流水线失败：%w", err)
+			}
+			return completed, payloadBytes, nil
+		}
+		start := time.Now()
+		for {
 			if !quota.shouldContinueAt(start, deadline, hardDeadline, completed) {
 				break
 			}
@@ -1061,15 +1255,17 @@ func runLane(
 			}
 			completed++
 			payloadBytes += 12
+			finished := time.Now()
 			if measure {
-				rec.record(time.Since(start))
+				rec.record(finished.Sub(start))
 			}
+			start = finished
 		}
 	case "copy_in":
 		expectedRows := int64(envInt("CPG_COPY_IN_ROWS", 1000))
 		var reader bytes.Reader
+		start := time.Now()
 		for {
-			start := time.Now()
 			if !quota.shouldContinueAt(start, deadline, hardDeadline, completed) {
 				break
 			}
@@ -1081,11 +1277,13 @@ func runLane(
 			if tag.RowsAffected() != expectedRows {
 				return completed, payloadBytes, fmt.Errorf("COPY IN 服务端确认行数不符")
 			}
-			completed++
+			completed += uint64(expectedRows)
 			payloadBytes += uint64(len(copyInPayload))
+			finished := time.Now()
 			if measure {
-				rec.record(time.Since(start))
+				rec.record(finished.Sub(start))
 			}
+			start = finished
 		}
 	case "copy_out":
 		sql := sqlCopyOut
@@ -1097,18 +1295,19 @@ func runLane(
 		if rec != nil {
 			directHist = rec.direct
 		}
-		sink := countWriter{hist: directHist, measure: measure}
+		sink := countWriter{hist: directHist, measure: measure, lastTs: time.Now()}
 		for {
-			now := time.Now()
-			if !quota.shouldContinueAt(now, deadline, hardDeadline, completed) {
+			if !quota.shouldContinueAt(sink.lastTs, deadline, hardDeadline, completed) {
 				break
 			}
 			sink.n = 0
 			sink.frames = 0
-			sink.lastTs = now
 			_, err := conn.PgConn().CopyTo(ctx, &sink, sql)
 			if err != nil {
 				return completed, payloadBytes, err
+			}
+			if !measure {
+				sink.lastTs = time.Now()
 			}
 			if uint64(sink.n) != expectedBytes || sink.frames != uint64(copyOutRows) {
 				return completed, payloadBytes, fmt.Errorf("COPY OUT 数据帧数量与请求行数不符")
@@ -1120,8 +1319,8 @@ func runLane(
 		if cfg.inflight == 1 {
 			pipeline := conn.PgConn().StartPipeline(ctx)
 			var params readParamBuf
+			start := time.Now()
 			for {
-				start := time.Now()
 				if !quota.shouldContinueAt(start, deadline, hardDeadline, completed) {
 					break
 				}
@@ -1141,9 +1340,11 @@ func runLane(
 				}
 				completed++
 				payloadBytes += 4
+				finished := time.Now()
 				if measure {
-					rec.record(time.Since(start))
+					rec.record(finished.Sub(start))
 				}
+				start = finished
 			}
 			if err := pipeline.Close(); err != nil {
 				return completed, payloadBytes, fmt.Errorf("关闭流水线失败：%w", err)
@@ -1154,11 +1355,19 @@ func runLane(
 		// pgx-batch：高层 pgx.Batch 显式单 Sync 批处理（复用预分配 QueuedQueries 切片）。
 		if cfg.client == "pgx-batch" {
 			batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, 0, cfg.inflight)}
-			for quota.shouldContinue(deadline, hardDeadline, completed) {
+			for {
+				firstTs := time.Now()
+				if !quota.shouldContinueAt(firstTs, deadline, hardDeadline, completed) {
+					break
+				}
 				batch.QueuedQueries = batch.QueuedQueries[:0]
 				for j := range cfg.inflight {
 					if measure {
-						starts[j] = time.Now()
+						if j == 0 {
+							starts[0] = firstTs
+						} else {
+							starts[j] = time.Now()
+						}
 					}
 					batch.Queue("bench_read", wantValue)
 				}
@@ -1195,10 +1404,18 @@ func runLane(
 		if cfg.client == "pgx-group" {
 			pipeline := conn.PgConn().StartPipeline(ctx)
 			var params readParamBuf
-			for quota.shouldContinue(deadline, hardDeadline, completed) {
+			for {
+				firstTs := time.Now()
+				if !quota.shouldContinueAt(firstTs, deadline, hardDeadline, completed) {
+					break
+				}
 				for j := range cfg.inflight {
 					if measure {
-						starts[j] = time.Now()
+						if j == 0 {
+							starts[0] = firstTs
+						} else {
+							starts[j] = time.Now()
+						}
 					}
 					params.queueRead(pipeline, stmtDesc, wantValue)
 				}
@@ -1240,10 +1457,24 @@ func runLane(
 		unsent := 0
 		allowed := true
 
-		refill := func() error {
-			for inFlight < cfg.inflight && quota.shouldContinuePipelined(deadline, hardDeadline, admitted, &allowed) {
+		refill := func(reuseNow time.Time) error {
+			for inFlight < cfg.inflight && allowed {
+				checkQuota := (admitted & pipelineDeadlineMask) == 0
+				var ts time.Time
+				if !reuseNow.IsZero() {
+					ts = reuseNow
+					reuseNow = time.Time{}
+				} else if measure || checkQuota {
+					ts = time.Now()
+				}
+				if checkQuota {
+					allowed = quota.shouldContinueAt(ts, deadline, hardDeadline, admitted)
+					if !allowed {
+						break
+					}
+				}
 				if measure {
-					starts[sendSlot] = time.Now()
+					starts[sendSlot] = ts
 					sendSlot = nextSlot(sendSlot, len(starts))
 				}
 				params.queueRead(pipeline, stmtDesc, wantValue)
@@ -1261,7 +1492,7 @@ func runLane(
 			return nil
 		}
 
-		if err := refill(); err != nil {
+		if err := refill(time.Time{}); err != nil {
 			_ = pipeline.Close()
 			return completed, payloadBytes, err
 		}
@@ -1273,11 +1504,13 @@ func runLane(
 			inFlight--
 			completed++
 			payloadBytes += 4
+			var finished time.Time
 			if measure {
-				rec.record(time.Since(starts[receiveSlot]))
+				finished = time.Now()
+				rec.record(finished.Sub(starts[receiveSlot]))
 				receiveSlot = nextSlot(receiveSlot, len(starts))
 			}
-			if err := refill(); err != nil {
+			if err := refill(finished); err != nil {
 				_ = pipeline.Close()
 				return completed, payloadBytes, err
 			}
@@ -1412,16 +1645,6 @@ func (l *laneQuota) shouldContinueAt(now, deadline, hardDeadline time.Time, comp
 	return true
 }
 
-func (l *laneQuota) shouldContinuePipelined(deadline, hardDeadline time.Time, launched uint64, lastAllowed *bool) bool {
-	if !*lastAllowed {
-		return false
-	}
-	if (launched & pipelineDeadlineMask) == 0 {
-		*lastAllowed = l.shouldContinue(deadline, hardDeadline, launched)
-	}
-	return *lastAllowed
-}
-
 func writeKey(laneID int, iter uint64, totalLanes, rows int) int32 {
 	lanes := maxInt(totalLanes, 1)
 	r := maxInt(rows, lanes)
@@ -1471,7 +1694,15 @@ func subSat(after, before uint64) uint64 {
 }
 
 func emitCSV(cfg runConfig, completed, payloadBytes uint64, merged *latency, before, after processSample, started, finished time.Time) {
-	if admissionStopped.Load() || finished.Sub(started) <= 0 || completed == 0 || merged.total != completed || completed < cfg.minSamples {
+	expectedSamples := completed
+	if cfg.workload == "copy_in" {
+		batchRows := uint64(envInt("CPG_COPY_IN_ROWS", 1000))
+		if batchRows == 0 || completed%batchRows != 0 {
+			fail("测量窗口或完成计数无效", fmt.Errorf("COPY IN 完成行数须为每批行数的整数倍"))
+		}
+		expectedSamples = completed / batchRows
+	}
+	if admissionStopped.Load() || finished.Sub(started) <= 0 || completed == 0 || merged.total != expectedSamples || completed < cfg.minSamples {
 		fail("测量窗口或完成计数无效", fmt.Errorf("直方图计数与有效样本数必须一致并达到门槛"))
 	}
 	if cfg.histogramPath != "" {
@@ -1512,8 +1743,10 @@ func emitCSV(cfg runConfig, completed, payloadBytes uint64, merged *latency, bef
 	if sysCpu < 0 {
 		sysCpu = 0
 	}
-	fmt.Println(csvHeader)
-	fmt.Printf(
+	if _, err := fmt.Println(csvHeader); err != nil {
+		fail("写入 CSV 结果失败", err)
+	}
+	if _, err := fmt.Printf(
 		"%s,%s,%d,%d,%d,%d,%d,%d,%.2f,%.1f,%.1f,%.2f,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.4f,%.4f,%d,%d,%d,%d,%d,%d,%d,%d\n",
 		cfg.workload, cfg.client, cfg.connections, cfg.inflight, cfg.concurrency, cfg.workers,
 		completed, payloadBytes, rate, rxPer, txPer, cores, us,
@@ -1528,7 +1761,9 @@ func emitCSV(cfg runConfig, completed, payloadBytes uint64, merged *latency, bef
 		subSat(after.allocCount, before.allocCount),
 		subSat(after.allocBytes, before.allocBytes),
 		started.UnixMilli(), finished.UnixMilli(), merged.total, finished.Sub(started).Nanoseconds(),
-	)
+	); err != nil {
+		fail("写入 CSV 结果失败", err)
+	}
 }
 
 type latency struct {
@@ -1722,9 +1957,14 @@ func endProcessSample(interfaceName string) processSample {
 }
 
 func heapTotals() (uint64, uint64) {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	return ms.Mallocs, ms.TotalAlloc
+	// 使用无 STW 的 runtime/metrics 计数器，与 heapSampler 口径一致且避免 ReadMemStats 全局暂停。
+	samples := [3]metrics.Sample{
+		{Name: "/gc/heap/allocs:objects"},
+		{Name: "/gc/heap/tiny/allocs:objects"},
+		{Name: "/gc/heap/allocs:bytes"},
+	}
+	metrics.Read(samples[:])
+	return samples[0].Value.Uint64() + samples[1].Value.Uint64(), samples[2].Value.Uint64()
 }
 
 func sampleProcess(interfaceName string) processSample {
@@ -1814,7 +2054,7 @@ func fieldsValue(line string, index int) uint64 {
 }
 
 func defaultInterface() string {
-	if iface := os.Getenv("CPG_INTERFACE"); iface != "" {
+	if iface, ok := os.LookupEnv("CPG_INTERFACE"); ok {
 		return iface
 	}
 	route, err := os.ReadFile("/proc/net/route")
@@ -1829,7 +2069,10 @@ func defaultInterface() string {
 			}
 		}
 	}
-	return "eth0"
+	if runtime.GOOS == "linux" {
+		return "eth0"
+	}
+	return ""
 }
 
 func mustInt(text, label string) int {
@@ -1887,6 +2130,11 @@ func nextSlot(index, capacity int) int {
 		return 0
 	}
 	return index
+}
+
+func failArgs(message string) {
+	fmt.Fprintln(os.Stderr, message)
+	os.Exit(2)
 }
 
 func fail(action string, err error) {

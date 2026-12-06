@@ -15,20 +15,22 @@ use crate::{
     Error, OnError,
     client::{
         boundary::{
-            GroupPhase, PerStmtPhase, ProtocolCore, drain_to_ready, flush_trailing_sends,
-            flush_trailing_sends_with_error,
+            PipelinePhase, ProtocolCore, drain_to_ready, flush_trailing_sends,
+            flush_trailing_sends_with_error, yield_now_on_transport, yield_on_transport,
         },
         query::{CommandTagText, QueryCompletion},
         statement::{PreparedStatement, PreparedStatementStorage, StatementRegistry},
     },
-    config::{QueryLimits, SendPolicy},
+    config::{QueryLimits, SendPolicy, charge_control},
     error::DatabaseError,
-    result::{AllocationPolicy, OwnedBatch, ResultFormats, RowLayout, RowView},
+    result::{AllocationPolicy, OwnedBatch, RowLayout, RowView},
     scheduler::{ExecutionQuantum, ExecutionScheduling},
     transport::{DrainAction, WireTransport, tx_ring::TxRing},
     types::Parameter,
     wire::{
-        BackendMessage, ProtocolError, encode_prepared_bind_execute_staged, encode_sync,
+        BackendMessage, ProtocolError, encode_sync, match_fused_exec_group_member,
+        match_fused_exec_ready, match_fused_one_row_group_member, match_fused_one_row_ready,
+        match_fused_ready_for_query, match_fused_select1_group_member, match_fused_select1_ready,
         parse_backend, parse_command_complete, parse_data_row, parse_ready_for_query,
         parse_single_column_data_row,
     },
@@ -66,7 +68,7 @@ pub struct PipelineOptions {
 }
 
 impl PipelineOptions {
-    /// 面向高吞吐互联网批式读写的显式预设（单条独立 Sync）。
+    /// 面向高吞吐互联网批式读写的显式预设（单条独立 `Sync`，默认选用 [`QueryLimits::short_queries`] 与 [`OnError::DrainToReady`]）。
     #[must_use]
     pub const fn per_statement(
         max_inflight: NonZeroUsize,
@@ -81,7 +83,7 @@ impl PipelineOptions {
         }
     }
 
-    /// 面向原子多语句合并的严格单组预设（整次调用共享唯一一条尾部 Sync，绝不静默拆批）。
+    /// 面向原子多语句合并的严格单组预设（整次调用共享唯一一条尾部 `Sync`，默认选用 [`QueryLimits::short_queries`] 与 [`OnError::DrainToReady`]）。
     #[must_use]
     pub const fn group(max_inflight: NonZeroUsize, scheduling: ExecutionScheduling) -> Self {
         Self {
@@ -93,7 +95,7 @@ impl PipelineOptions {
         }
     }
 
-    /// 面向持续流式高吞吐组批的显式预设（按每组最多 `max_inflight` 条循环发组并复用列布局缓存）。
+    /// 面向持续流式高吞吐组批的显式预设（按每组最多 `max_inflight` 条循环发组并复用列布局缓存，默认选用 [`QueryLimits::short_queries`] 与 [`OnError::DrainToReady`]）。
     #[must_use]
     pub const fn group_stream(max_inflight: NonZeroUsize, scheduling: ExecutionScheduling) -> Self {
         Self {
@@ -240,7 +242,7 @@ impl PipelineStage<'_> {
     ///
     /// 在 `SyncMode::PerStatement` 下若当前 `staging` 剩余空间不足容纳本条，自动先将已暂存请求原子发布到发送环再重试，
     /// 仅在单条请求自身超过 `max_request_len` 时返回 [`Error::Limit`]。
-    #[inline]
+    #[inline(always)]
     pub fn push(
         &mut self,
         statement: &PreparedStatement,
@@ -257,7 +259,6 @@ impl PipelineStage<'_> {
         let layout_idx =
             self.layout_cache
                 .resolve(self.registry, statement, self.layouts, self.max_columns)?;
-        statement.validate_parameters(params)?;
 
         let can_auto_publish =
             self.with_sync && (self.ring.staged_len() > 0 || self.tx.has_committed_tail());
@@ -273,6 +274,7 @@ impl PipelineStage<'_> {
         }
 
         self.ring.push_staged(layout_idx)?;
+        self.layout_cache.observe_pushed(layout_idx);
         self.pushed = true;
         Ok(PipelineSupply::Submitted)
     }
@@ -303,25 +305,51 @@ impl PipelineStage<'_> {
     }
 }
 
+const INLINE_RING_CAP: usize = 64;
+
+#[derive(Debug)]
+enum RingStorage {
+    Inline([u16; INLINE_RING_CAP]),
+    Heap(Box<[u16]>),
+}
+
 /// 紧凑 2 字节/槽三游标定长 2 的幂在途追踪环：`head <= published <= tail`。
 ///
-/// 每槽仅保存 `u16` 布局驻留表下标（无 `Drop`），使 `reset_empty` 与 `discard_staged` 均为 O(1) 指针复位，
-/// 256 个槽的索引共占 512 字节，布局元数据单独复用；掩码直接由 `slots.len().wrapping_sub(1)` 派生以利 LLVM 消除下标边界检查。
+/// `max_inflight <= 64` 时直接使用 `ProtocolCold` 内嵌的 64 槽定长数组（新建连接首次流水线亦零堆分配）；
+/// 更大深度按需一次性升级为 2 的幂堆切片并跨次复用。每槽仅保存 `u16` 布局驻留表下标（无 `Drop`），
+/// 使 `reset_empty` 与 `discard_staged` 均为 O(1) 游标复位。
 #[derive(Debug)]
 pub(crate) struct InflightRing {
-    slots: Box<[u16]>,
+    storage: RingStorage,
     head: usize,
     published: usize,
     tail: usize,
 }
 
 impl InflightRing {
-    pub(crate) fn empty() -> Self {
+    /// 构造默认内联 64 槽容量的在途追踪环（驻留于连接冷态元数据内）。
+    pub(crate) const fn new() -> Self {
         Self {
-            slots: Box::new([]),
+            storage: RingStorage::Inline([0; INLINE_RING_CAP]),
             head: 0,
             published: 0,
             tail: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn slots(&self) -> &[u16] {
+        match &self.storage {
+            RingStorage::Inline(slots) => slots,
+            RingStorage::Heap(slots) => slots,
+        }
+    }
+
+    #[inline(always)]
+    fn slots_mut(&mut self) -> &mut [u16] {
+        match &mut self.storage {
+            RingStorage::Inline(slots) => slots,
+            RingStorage::Heap(slots) => slots,
         }
     }
 
@@ -332,13 +360,17 @@ impl InflightRing {
             .max(2)
             .checked_next_power_of_two()
             .ok_or_else(|| Error::Limit("pipeline max_inflight capacity overflow"))?;
-        if self.slots.len() >= cap {
+        if self.slots().len() >= cap {
+            return Ok(());
+        }
+        if cap <= INLINE_RING_CAP {
+            self.storage = RingStorage::Inline([0; INLINE_RING_CAP]);
             return Ok(());
         }
         let mut vec = Vec::new();
         vec.try_reserve_exact(cap)?;
         vec.resize(cap, 0);
-        self.slots = vec.into_boxed_slice();
+        self.storage = RingStorage::Heap(vec.into_boxed_slice());
         Ok(())
     }
 
@@ -371,15 +403,18 @@ impl InflightRing {
     /// 推入一个私有暂存成员的布局下标（不触碰已发布区）。
     #[inline]
     pub(crate) fn push_staged(&mut self, layout_idx: u16) -> Result<(), Error> {
-        let cap = self.slots.len();
-        if self.total_len() >= cap {
+        let total = self.total_len();
+        let tail = self.tail;
+        let slots = self.slots_mut();
+        let cap = slots.len();
+        if total >= cap {
             return Err(Error::Busy);
         }
-        let idx = self.tail & cap.wrapping_sub(1);
-        if let Some(slot) = self.slots.get_mut(idx) {
+        let idx = tail & cap.wrapping_sub(1);
+        if let Some(slot) = slots.get_mut(idx) {
             *slot = layout_idx;
         }
-        self.tail = self.tail.wrapping_add(1);
+        self.tail = tail.wrapping_add(1);
         Ok(())
     }
 
@@ -405,8 +440,9 @@ impl InflightRing {
         if self.head == self.published {
             return None;
         }
-        let idx = self.head & self.slots.len().wrapping_sub(1);
-        self.slots.get(idx).copied()
+        let slots = self.slots();
+        let idx = self.head & slots.len().wrapping_sub(1);
+        slots.get(idx).copied()
     }
 
     /// O(1) 推进队首游标并标记一个在途成员完成（无需回读布局下标）。
@@ -432,16 +468,97 @@ struct ActiveMember {
     controls: usize,
 }
 
-/// 单次流水线复用的八个已校验命名语句及对应布局索引。注册表代次改变时须重新校验句柄。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ActiveUniform {
+    #[default]
+    Empty,
+    Uniform(u16),
+    Mixed,
+}
+
+#[derive(Clone, Copy)]
+enum UniformResolved<'a> {
+    NoData,
+    Rows(&'a RowLayout, bool),
+}
+
+#[inline(always)]
+fn parse_fused_command_complete(c_payload: &[u8]) -> Option<(CommandTagText, Option<u64>, bool)> {
+    match c_payload {
+        b"SELECT 1\0" => Some((CommandTagText::from_static("SELECT 1"), Some(1), false)),
+        b"UPDATE 1\0" => Some((CommandTagText::from_static("UPDATE 1"), Some(1), false)),
+        b"INSERT 0 1\0" => Some((CommandTagText::from_static("INSERT 0 1"), Some(1), false)),
+        b"DELETE 1\0" => Some((CommandTagText::from_static("DELETE 1"), Some(1), false)),
+        b"SELECT 0\0" => Some((CommandTagText::from_static("SELECT 0"), Some(0), false)),
+        b"UPDATE 0\0" => Some((CommandTagText::from_static("UPDATE 0"), Some(0), false)),
+        b"INSERT 0 0\0" => Some((CommandTagText::from_static("INSERT 0 0"), Some(0), false)),
+        b"DELETE 0\0" => Some((CommandTagText::from_static("DELETE 0"), Some(0), false)),
+        _ => {
+            let cc = parse_command_complete(c_payload).ok()?;
+            let invalidates = cc.static_tag.is_none() && cc.tag.invalidates_statements();
+            Some((
+                CommandTagText::from_static_or_str(cc.static_tag, cc.raw),
+                cc.tag.rows_affected(),
+                invalidates,
+            ))
+        }
+    }
+}
+
+impl ActiveUniform {
+    #[inline(always)]
+    fn observe(&mut self, idx: u16) {
+        *self = match *self {
+            Self::Empty => Self::Uniform(idx),
+            Self::Uniform(prev) if prev == idx => Self::Uniform(prev),
+            Self::Uniform(_) | Self::Mixed => Self::Mixed,
+        };
+    }
+
+    #[inline(always)]
+    fn resolve(self, layouts: &[Option<RowLayout>]) -> Option<(&RowLayout, bool)> {
+        match self {
+            Self::Uniform(idx) if idx != NO_DATA_LAYOUT_IDX => layouts
+                .get(usize::from(idx))
+                .and_then(|entry| entry.as_ref())
+                .map(|l| (l, l.len() == 1)),
+            Self::Uniform(_) | Self::Empty | Self::Mixed => None,
+        }
+    }
+
+    #[inline(always)]
+    fn resolve_member(self, layouts: &[Option<RowLayout>]) -> Option<UniformResolved<'_>> {
+        match self {
+            Self::Uniform(NO_DATA_LAYOUT_IDX) => Some(UniformResolved::NoData),
+            Self::Uniform(idx) => layouts
+                .get(usize::from(idx))
+                .and_then(|entry| entry.as_ref())
+                .map(|l| UniformResolved::Rows(l, l.len() == 1)),
+            Self::Empty | Self::Mixed => None,
+        }
+    }
+}
+
+/// 单次流水线复用的八个已校验命名语句及对应布局索引（槽 0 保持最近命中 MRU 顺序，`<= 96` 字节）。注册表代次改变时须重新校验句柄。
 #[derive(Default)]
 struct LayoutCache {
     stmt_ids: [u64; 8],
     registry_gen: u64,
     layout_indices: [u16; 8],
+    active_uniform: ActiveUniform,
     next_evict: u8,
 }
 
 impl LayoutCache {
+    #[inline(always)]
+    fn observe_pushed(&mut self, idx: u16) {
+        self.active_uniform.observe(idx);
+    }
+
+    #[inline(always)]
+    fn reset_active_uniform(&mut self) {
+        self.active_uniform = ActiveUniform::Empty;
+    }
     #[inline(always)]
     fn resolve(
         &mut self,
@@ -461,26 +578,27 @@ impl LayoutCache {
                 if id0 == stmt.id {
                     return Ok(l0);
                 }
-                if id1 == stmt.id {
-                    return Ok(l1);
-                }
-                if id2 == stmt.id {
-                    return Ok(l2);
-                }
-                if id3 == stmt.id {
-                    return Ok(l3);
-                }
-                if id4 == stmt.id {
-                    return Ok(l4);
-                }
-                if id5 == stmt.id {
-                    return Ok(l5);
-                }
-                if id6 == stmt.id {
-                    return Ok(l6);
-                }
-                if id7 == stmt.id {
-                    return Ok(l7);
+                let hit = if id1 == stmt.id {
+                    Some((1_usize, l1))
+                } else if id2 == stmt.id {
+                    Some((2, l2))
+                } else if id3 == stmt.id {
+                    Some((3, l3))
+                } else if id4 == stmt.id {
+                    Some((4, l4))
+                } else if id5 == stmt.id {
+                    Some((5, l5))
+                } else if id6 == stmt.id {
+                    Some((6, l6))
+                } else if id7 == stmt.id {
+                    Some((7, l7))
+                } else {
+                    None
+                };
+                if let Some((slot, idx)) = hit {
+                    self.stmt_ids.swap(0, slot);
+                    self.layout_indices.swap(0, slot);
+                    return Ok(idx);
                 }
             } else {
                 self.stmt_ids = [0; 8];
@@ -488,27 +606,34 @@ impl LayoutCache {
             }
             stmt.check_column_limit(max_columns)?;
             registry.check_owner(stmt)?;
-            let expected = stmt.has_rows().then_some(&stmt.layout);
-            let budget = registry.limits.max_layout_hint_slots;
-            let idx = if let Some(slot) =
-                usize::try_from(stmt.slot_idx).ok().filter(|&s| s < budget)
-            {
-                if let Some(&hint) = registry.layout_hints.get(slot)
-                    && layouts
-                        .get(usize::from(hint))
-                        .is_some_and(|entry| same_description(entry.as_ref(), expected))
-                {
-                    hint
-                } else {
-                    let before = layouts.len();
-                    let idx = intern_layout(layouts, expected)?;
-                    if before >= self.stmt_ids.len() && before == layouts.len() {
-                        remember_layout_hint(&mut registry.layout_hints, slot, idx, before, budget);
+            let idx = if let Some(expected) = stmt.has_rows().then_some(&stmt.layout) {
+                let budget = registry.limits.max_layout_hint_slots;
+                if let Some(slot) = usize::try_from(stmt.slot_idx).ok().filter(|&s| s < budget) {
+                    if let Some(&hint) = registry.layout_hints.get(slot)
+                        && layouts
+                            .get(usize::from(hint))
+                            .is_some_and(|entry| same_description(entry.as_ref(), Some(expected)))
+                    {
+                        hint
+                    } else {
+                        let before = layouts.len();
+                        let idx = intern_layout(layouts, Some(expected))?;
+                        if before >= self.stmt_ids.len() && before == layouts.len() {
+                            remember_layout_hint(
+                                &mut registry.layout_hints,
+                                slot,
+                                idx,
+                                before,
+                                budget,
+                            );
+                        }
+                        idx
                     }
-                    idx
+                } else {
+                    intern_layout(layouts, Some(expected))?
                 }
             } else {
-                intern_layout(layouts, expected)?
+                NO_DATA_LAYOUT_IDX
             };
             let evict = usize::from(self.next_evict & 7);
             if let (Some(id_slot), Some(layout_slot)) = (
@@ -517,6 +642,10 @@ impl LayoutCache {
             ) {
                 *id_slot = stmt.id;
                 *layout_slot = idx;
+            }
+            if evict != 0 {
+                self.stmt_ids.swap(0, evict);
+                self.layout_indices.swap(0, evict);
             }
             self.next_evict = self.next_evict.wrapping_add(1);
             return Ok(idx);
@@ -568,22 +697,35 @@ fn same_description(a: Option<&RowLayout>, b: Option<&RowLayout>) -> bool {
     }
 }
 
-/// `NoData` 在布局表中占独立条目；空 `RowDescription` 仍能描述合法的零列行。
+const NO_DATA_LAYOUT_IDX: u16 = u16::MAX;
+
+/// `NoData` 直接使用免分配哨兵下标 [`NO_DATA_LAYOUT_IDX`]；空 `RowDescription` 仍占独立驻留项以描述合法零列行。
 fn intern_layout(
     layouts: &mut Vec<Option<RowLayout>>,
     layout: Option<&RowLayout>,
 ) -> Result<u16, Error> {
+    let Some(layout) = layout else {
+        return Ok(NO_DATA_LAYOUT_IDX);
+    };
     if let Some(pos) = layouts
         .iter()
-        .position(|existing| same_description(existing.as_ref(), layout))
+        .position(|existing| same_description(existing.as_ref(), Some(layout)))
     {
         return u16::try_from(pos)
-            .map_err(|_| Error::Limit("too many distinct statement layouts in pipeline"));
+            .ok()
+            .filter(|&i| i < NO_DATA_LAYOUT_IDX)
+            .ok_or(Error::Limit(
+                "too many distinct statement layouts in pipeline",
+            ));
     }
     let idx = u16::try_from(layouts.len())
-        .map_err(|_| Error::Limit("too many distinct statement layouts in pipeline"))?;
-    layouts.try_reserve(1)?;
-    layouts.push(layout.cloned());
+        .ok()
+        .filter(|&i| i < NO_DATA_LAYOUT_IDX)
+        .ok_or(Error::Limit(
+            "too many distinct statement layouts in pipeline",
+        ))?;
+    layouts.try_reserve(if layouts.is_empty() { 8 } else { 1 })?;
+    layouts.push(Some(layout.clone()));
     Ok(idx)
 }
 
@@ -593,9 +735,17 @@ fn intern_layout(
 /// 使请求拉取、行回调与成员完成回调直接共享同一 `&mut self` 状态。
 pub(crate) trait PipelineVisitor {
     fn supply(&mut self, stage: &mut PipelineStage<'_>) -> Result<PipelineSupply, Error>;
-    #[inline]
+    #[inline(always)]
+    fn yields_for_external_supply(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn has_pending_supply(&self) -> bool {
+        true
+    }
+    #[inline(always)]
     fn on_publish_staged(&mut self, _count: usize) {}
-    #[inline]
+    #[inline(always)]
     fn on_discard_staged(&mut self, _count: usize) {}
     fn on_row(&mut self, item_idx: usize, row: RowView<'_>) -> Result<PipelineControl, Error>;
     fn on_member_done(
@@ -617,17 +767,17 @@ where
     R: FnMut(usize, RowView<'_>) -> Result<PipelineControl, Error>,
     C: FnMut(usize, PipelineMemberEvent) -> Result<PipelineControl, Error>,
 {
-    #[inline]
+    #[inline(always)]
     fn supply(&mut self, stage: &mut PipelineStage<'_>) -> Result<PipelineSupply, Error> {
         (self.source)(stage)
     }
 
-    #[inline]
+    #[inline(always)]
     fn on_row(&mut self, item_idx: usize, row: RowView<'_>) -> Result<PipelineControl, Error> {
         (self.on_row)(item_idx, row)
     }
 
-    #[inline]
+    #[inline(always)]
     fn on_member_done(
         &mut self,
         item_idx: usize,
@@ -646,42 +796,158 @@ pub(crate) async fn execute_pipeline_collect<const MANAGED: bool, T: WireTranspo
     options: PipelineOptions,
     max_result_bytes_per_member: usize,
 ) -> Result<Vec<PipelineItemOutcome>, Error> {
+    let mut outcomes = Vec::new();
+    execute_pipeline_collect_into::<MANAGED, _>(
+        transport,
+        core,
+        registry,
+        requests,
+        options,
+        max_result_bytes_per_member,
+        &mut outcomes,
+    )
+    .await?;
+    Ok(outcomes)
+}
+
+/// 将固定切片中的请求通过统一流水线引擎执行并收集进调用方复用的 `out`（原地复用已有 [`OwnedBatch`] 缓冲，稳态零堆分配）。
+pub(crate) async fn execute_pipeline_collect_into<const MANAGED: bool, T: WireTransport>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    registry: &mut StatementRegistry,
+    requests: &[PipelineRequest<'_>],
+    options: PipelineOptions,
+    max_result_bytes_per_member: usize,
+    out: &mut Vec<PipelineItemOutcome>,
+) -> Result<(), Error> {
     transport.as_transport().check_owner()?;
-    if core.broken || core.discard_only || transport.as_transport().is_broken() {
-        return Err(Error::Broken);
-    }
-    if core.has_pending_exchange() {
-        return Err(Error::Busy);
-    }
-    options.member_limits.validate()?;
-    let Some(request_count) = NonZeroUsize::new(requests.len()) else {
-        return Ok(Vec::new());
+    let request_count = NonZeroUsize::new(requests.len());
+    // 固定切片可提前确定实际需要的最大深度，流式未知长度仍使用调用方给出的上限。
+    let capped_options = PipelineOptions {
+        max_inflight: match request_count {
+            Some(count) => options.max_inflight.min(count),
+            None => NonZeroUsize::MIN,
+        },
+        ..options
     };
+    let preflight = (|| -> Result<(), Error> {
+        if core.broken || core.discard_only || transport.as_transport().is_broken() {
+            return Err(Error::Broken);
+        }
+        if core.has_pending_exchange() {
+            return Err(Error::Busy);
+        }
+        capped_options.validate()
+    })();
+    if let Err(err) = preflight {
+        out.clear();
+        return Err(err);
+    }
+    if request_count.is_none() {
+        out.clear();
+        return Ok(());
+    }
     if options.sync == SyncMode::Group && requests.len() > options.max_inflight.get() {
+        out.clear();
         return Err(Error::InvalidInput(
             "SyncMode::Group request count exceeds max_inflight (use larger max_inflight or SyncMode::GroupStream)",
         ));
     }
-    // 固定切片可提前确定实际需要的最大深度，流式未知长度仍使用调用方给出的上限。
-    let options = PipelineOptions {
-        max_inflight: options.max_inflight.min(request_count),
-        ..options
-    };
-    options.validate()?;
+    let options = capped_options;
+    if requests.len() > out.len()
+        && let Err(err) = out.try_reserve(requests.len() - out.len())
+    {
+        out.clear();
+        return Err(Error::Allocation(err));
+    }
 
-    let mut outcomes: Vec<PipelineItemOutcome> = Vec::new();
-    outcomes.try_reserve_exact(requests.len())?;
-
-    struct CollectVisitor<'req, 'b> {
+    struct CollectVisitor<'req, 'b, 'out> {
         requests: &'req [PipelineRequest<'b>],
         next_idx: usize,
         max_result_bytes_per_member: usize,
         active_batch: Option<OwnedBatch>,
-        outcomes: Vec<PipelineItemOutcome>,
+        scan_cursor: usize,
+        park_cursor: usize,
+        written: usize,
+        out: &'out mut Vec<PipelineItemOutcome>,
     }
 
-    impl PipelineVisitor for CollectVisitor<'_, '_> {
+    impl CollectVisitor<'_, '_, '_> {
         #[inline]
+        fn recycle_or_new_batch(&mut self) -> Result<OwnedBatch, Error> {
+            if self.scan_cursor < self.written {
+                self.scan_cursor = self.written;
+            }
+            while self.scan_cursor < self.out.len() {
+                let idx = self.scan_cursor;
+                self.scan_cursor += 1;
+                if let Some(slot) = self.out.get_mut(idx)
+                    && matches!(slot, PipelineItemOutcome::Success { .. })
+                    && let PipelineItemOutcome::Success { mut rows, .. } =
+                        std::mem::replace(slot, PipelineItemOutcome::Skipped)
+                {
+                    if idx < self.park_cursor {
+                        self.park_cursor = idx;
+                    }
+                    rows.reconfigure_for_reuse(self.max_result_bytes_per_member)?;
+                    return Ok(rows);
+                }
+            }
+            Ok(OwnedBatch::new(
+                self.max_result_bytes_per_member,
+                AllocationPolicy::Grow,
+            ))
+        }
+
+        #[inline]
+        fn park_batch(&mut self, write_idx: usize, rows: OwnedBatch) {
+            let placeholder_completion = QueryCompletion {
+                tag: None,
+                rows_affected: None,
+                rows_returned: 0,
+            };
+            let min_park = write_idx.saturating_add(1);
+            if self.park_cursor < min_park {
+                self.park_cursor = min_park;
+            }
+            let scan_end = self.out.len().min(self.requests.len());
+            while self.park_cursor < scan_end {
+                let idx = self.park_cursor;
+                self.park_cursor += 1;
+                if let Some(slot) = self.out.get_mut(idx)
+                    && !matches!(slot, PipelineItemOutcome::Success { .. })
+                {
+                    *slot = PipelineItemOutcome::Success {
+                        rows,
+                        completion: placeholder_completion,
+                    };
+                    if idx < self.scan_cursor {
+                        self.scan_cursor = idx;
+                    }
+                    return;
+                }
+            }
+            if self.out.len() < self.requests.len() {
+                let idx = self.out.len();
+                self.out.push(PipelineItemOutcome::Success {
+                    rows,
+                    completion: placeholder_completion,
+                });
+                self.park_cursor = self.out.len();
+                if idx < self.scan_cursor {
+                    self.scan_cursor = idx;
+                }
+            }
+        }
+    }
+
+    impl PipelineVisitor for CollectVisitor<'_, '_, '_> {
+        #[inline(always)]
+        fn has_pending_supply(&self) -> bool {
+            self.next_idx < self.requests.len()
+        }
+
+        #[inline(always)]
         fn supply(&mut self, stage: &mut PipelineStage<'_>) -> Result<PipelineSupply, Error> {
             if let Some(req) = self.requests.get(self.next_idx) {
                 self.next_idx = self.next_idx.saturating_add(1);
@@ -691,29 +957,30 @@ pub(crate) async fn execute_pipeline_collect<const MANAGED: bool, T: WireTranspo
             }
         }
 
-        #[inline]
+        #[inline(always)]
         fn on_row(&mut self, _: usize, row: RowView<'_>) -> Result<PipelineControl, Error> {
             // 行和完成事件按成员顺序到达，当前成员独占这一批结果。
-            let batch = self.active_batch.get_or_insert_with(|| {
-                let mut batch =
-                    OwnedBatch::new(self.max_result_bytes_per_member, AllocationPolicy::Grow);
-                batch.set_layout(row.layout().clone());
-                batch
-            });
-            batch.push_row_view(row)?;
+            if self.active_batch.is_none() {
+                let mut batch = self.recycle_or_new_batch()?;
+                batch.set_layout_if_changed(row.layout());
+                self.active_batch = Some(batch);
+            }
+            if let Some(batch) = self.active_batch.as_mut() {
+                batch.push_row_view(row)?;
+            }
             Ok(PipelineControl::Continue)
         }
 
-        #[inline]
+        #[inline(always)]
         fn on_member_done(
             &mut self,
             item_idx: usize,
             result: PipelineMemberEvent,
         ) -> Result<PipelineControl, Error> {
-            let active_batch = self.active_batch.take();
+            let mut unused_active = self.active_batch.take();
             let outcome = match result {
                 PipelineMemberEvent::Completed(completion) => {
-                    let rows = if let Some(batch) = active_batch {
+                    let rows = if let Some(batch) = unused_active.take() {
                         batch
                     } else {
                         // 服务端不为零行结果发送 DataRow，使用预备语句已协商的列定义。
@@ -721,11 +988,8 @@ pub(crate) async fn execute_pipeline_collect<const MANAGED: bool, T: WireTranspo
                             .requests
                             .get(item_idx)
                             .ok_or_else(|| Error::InvalidInput("unknown pipeline result index"))?;
-                        let mut batch = OwnedBatch::new(
-                            self.max_result_bytes_per_member,
-                            AllocationPolicy::Grow,
-                        );
-                        batch.set_layout(request.statement.layout().clone());
+                        let mut batch = self.recycle_or_new_batch()?;
+                        batch.set_layout_if_changed(request.statement.layout());
                         batch
                     };
                     PipelineItemOutcome::Success { rows, completion }
@@ -733,24 +997,53 @@ pub(crate) async fn execute_pipeline_collect<const MANAGED: bool, T: WireTranspo
                 PipelineMemberEvent::DatabaseError(err) => PipelineItemOutcome::DatabaseError(err),
                 PipelineMemberEvent::Skipped => PipelineItemOutcome::Skipped,
             };
-            // execute_pipeline_visitor 严格按 FIFO 0..N 交付成员完成事件，直接顺序追加免除二次分配与搬移。
-            self.outcomes.push(outcome);
+            // execute_pipeline_visitor 严格按 FIFO 0..N 交付成员完成事件，被非 Success 覆盖出的旧批次顺延暂存至尾部空闲槽供后续成员零分配复用。
+            let write_idx = self.written;
+            if let Some(slot) = self.out.get_mut(write_idx) {
+                if let PipelineItemOutcome::Success { rows, .. } = std::mem::replace(slot, outcome)
+                {
+                    self.park_batch(write_idx, rows);
+                }
+                if self.scan_cursor <= write_idx {
+                    self.scan_cursor = write_idx + 1;
+                }
+            } else {
+                self.out.push(outcome);
+                self.scan_cursor = self.out.len();
+            }
+            if let Some(rows) = unused_active {
+                self.park_batch(write_idx, rows);
+            }
+            self.written = write_idx.saturating_add(1);
             Ok(PipelineControl::Continue)
         }
     }
 
-    let mut visitor = CollectVisitor {
-        requests,
-        next_idx: 0,
-        max_result_bytes_per_member,
-        active_batch: None,
-        outcomes,
-    };
-
-    execute_pipeline_visitor::<MANAGED, _, _>(transport, core, registry, options, &mut visitor)
+    let mut out_guard = DropGuard::new(out, Vec::clear);
+    let written = {
+        let mut visitor = CollectVisitor {
+            requests,
+            next_idx: 0,
+            max_result_bytes_per_member,
+            active_batch: None,
+            scan_cursor: 0,
+            park_cursor: 0,
+            written: 0,
+            out: &mut out_guard,
+        };
+        execute_pipeline_visitor_checked::<MANAGED, _, _>(
+            transport,
+            core,
+            registry,
+            options,
+            &mut visitor,
+        )
         .await?;
-
-    Ok(visitor.outcomes)
+        visitor.written
+    };
+    let out = DropGuard::dismiss(out_guard);
+    out.truncate(written);
+    Ok(())
 }
 
 /// 窗口流水线单项完成事件（行到达与项结束分离，支持零拷贝流式消费与即时唤醒）。
@@ -809,73 +1102,98 @@ where
         return Err(Error::Busy);
     }
     options.validate()?;
+    execute_pipeline_visitor_checked::<MANAGED, _, _>(transport, core, registry, options, visitor)
+        .await
+}
 
+pub(super) async fn execute_pipeline_visitor_checked<const MANAGED: bool, T, V>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    registry: &mut StatementRegistry,
+    options: PipelineOptions,
+    visitor: &mut V,
+) -> Result<(), Error>
+where
+    T: WireTransport,
+    V: PipelineVisitor,
+{
     core.sync_statements(registry);
     let max_inflight = options.max_inflight.get();
-    let (ring, layouts) = core.take_pipeline_caches(registry.generation());
+    if max_inflight >= INLINE_RING_CAP {
+        transport.as_transport_mut().promote_rx_window();
+    }
+    let caches = core.take_pipeline_caches(registry.generation());
 
-    let mut state_guard = DropGuard::new(
-        (transport, core, ring, layouts),
-        |(transport, core, ring, layouts)| {
-            transport.as_transport_mut().discard_staged();
-            core.restore_pipeline_caches(ring, layouts);
-        },
-    );
+    let mut state_guard = DropGuard::new((transport, core, caches), |(transport, core, caches)| {
+        transport.as_transport_mut().discard_staged();
+        if core.remaining_boundaries > 0 && !core.broken && !core.discard_only {
+            if options.on_error == OnError::Discard {
+                core.mark_discard_only();
+            } else {
+                let remaining_members = caches
+                    .ring
+                    .inflight_len()
+                    .max(core.remaining_boundaries)
+                    .max(1);
+                core.record_recovery_limits(scaled_pipeline_drain_limits(
+                    options.member_limits,
+                    remaining_members,
+                ));
+            }
+        } else if core.remaining_boundaries == 0 {
+            core.clear_recovery_limits();
+        }
+        core.restore_pipeline_caches(caches);
+    });
 
-    let (transport_ref, core_ref, ring_ref, layouts_ref) = &mut *state_guard;
-    let res = match ring_ref.ensure_capacity(max_inflight) {
-        Ok(()) => match options.sync {
-            SyncMode::PerStatement => {
-                run_per_statement_window_inner::<MANAGED, _, _>(
-                    *transport_ref,
-                    core_ref,
-                    registry,
-                    ring_ref,
-                    layouts_ref,
-                    options,
-                    visitor,
-                )
-                .await
+    let (transport_ref, core_ref, caches_ref) = &mut *state_guard;
+    let res = match caches_ref.ring.ensure_capacity(max_inflight) {
+        Ok(()) => {
+            let caches_inner = caches_ref.as_mut();
+            match options.sync {
+                SyncMode::PerStatement => {
+                    run_per_statement_window_inner::<MANAGED, _, _>(
+                        *transport_ref,
+                        core_ref,
+                        registry,
+                        &mut caches_inner.ring,
+                        &mut caches_inner.layouts,
+                        options,
+                        visitor,
+                    )
+                    .await
+                }
+                SyncMode::Group => {
+                    run_group_window_inner::<MANAGED, false, _, _>(
+                        *transport_ref,
+                        core_ref,
+                        registry,
+                        &mut caches_inner.ring,
+                        &mut caches_inner.layouts,
+                        options,
+                        visitor,
+                    )
+                    .await
+                }
+                SyncMode::GroupStream => {
+                    run_group_window_inner::<MANAGED, true, _, _>(
+                        *transport_ref,
+                        core_ref,
+                        registry,
+                        &mut caches_inner.ring,
+                        &mut caches_inner.layouts,
+                        options,
+                        visitor,
+                    )
+                    .await
+                }
             }
-            SyncMode::Group => {
-                run_group_window_inner::<MANAGED, false, _, _>(
-                    *transport_ref,
-                    core_ref,
-                    registry,
-                    ring_ref,
-                    layouts_ref,
-                    options,
-                    visitor,
-                )
-                .await
-            }
-            SyncMode::GroupStream => {
-                run_group_window_inner::<MANAGED, true, _, _>(
-                    *transport_ref,
-                    core_ref,
-                    registry,
-                    ring_ref,
-                    layouts_ref,
-                    options,
-                    visitor,
-                )
-                .await
-            }
-        },
+        }
         Err(err) => Err(err),
     };
 
     drop(state_guard);
     res
-}
-
-#[inline(always)]
-fn charge_control(limit: usize, controls: &mut usize) -> Option<Error> {
-    if *controls >= limit {
-        return Some(Error::Limit(crate::config::CONTROL_LIMIT));
-    }
-    *controls += 1;
-    None
 }
 
 enum PerStmtDrainStop {
@@ -997,7 +1315,7 @@ where
         // 已发布的成员仍属本次在途请求，未发布的暂存不能越过事务结束边界。
         if MANAGED && core.transaction_ended && ring.staged_len() > 0 {
             discard_staged_with_visitor(transport, ring, visitor);
-            return Err(Box::pin(abort_pipeline(
+            return Err(abort_pipeline(
                 transport,
                 core,
                 ring,
@@ -1005,7 +1323,7 @@ where
                 member_limits,
                 on_error,
                 &mut quantum,
-            ))
+            )
             .await);
         }
         let max_inflight = max_inflight.min(usize::MAX - head_index);
@@ -1027,71 +1345,97 @@ where
                     break;
                 }
                 let transaction_ended = MANAGED && unwind_guard.transaction_ended;
-                let mut stage = PipelineStage {
-                    tx: transport.as_transport_mut().tx_mut(),
-                    ring,
-                    registry,
-                    layouts,
-                    layout_cache: &mut layout_cache,
-                    max_columns: member_limits.max_columns,
-                    encode_limit: max_req,
-                    with_sync: true,
-                    pushed: false,
-                    auto_published: 0,
-                    transaction_ended,
-                };
-                let res = visitor.supply(&mut stage);
-                let auto_published = stage.auto_published;
-                let pushed = stage.pushed;
-                let supply = match res {
-                    Ok(PipelineSupply::Submitted) if !pushed => Err(Error::InvalidInput(
-                        "pipeline source returned Submitted without calling PipelineStage::push",
-                    )),
-                    Ok(PipelineSupply::Pending | PipelineSupply::Exhausted) if pushed => {
-                        Err(Error::InvalidInput(
-                            "pipeline source called PipelineStage::push but did not return Submitted",
-                        ))
-                    }
-                    other => other,
-                };
-                if auto_published > 0 {
-                    published_in_turn = true;
-                    unwind_guard.published_query_cycles(auto_published);
-                    visitor.on_publish_staged(auto_published);
-                }
-                match supply {
-                    Ok(PipelineSupply::Submitted) => {
-                        if (ring.staged_len() >= coalesce_target
-                            || (record_coalesce
-                                && transport.as_transport().tx_staged_bytes() >= 16 * 1024))
-                            && (transport.as_transport().has_ready_slot()
-                                || transport.as_transport().has_committed_tail())
-                        {
-                            match publish_per_statement_staged(transport, &mut unwind_guard, ring) {
-                                Ok(published) => {
-                                    if published > 0 {
-                                        published_in_turn = true;
-                                        visitor.on_publish_staged(published);
-                                    }
+                let mut auto_published_batch = 0_usize;
+                let mut need_publish_batch = false;
+                {
+                    let mut stage = PipelineStage {
+                        tx: transport.as_transport_mut().tx_mut(),
+                        ring,
+                        registry,
+                        layouts,
+                        layout_cache: &mut layout_cache,
+                        max_columns: member_limits.max_columns,
+                        encode_limit: max_req,
+                        with_sync: true,
+                        pushed: false,
+                        auto_published: 0,
+                        transaction_ended,
+                    };
+                    while stage.ring.total_len() < max_inflight {
+                        stage.pushed = false;
+                        stage.auto_published = 0;
+                        let res = visitor.supply(&mut stage);
+                        let auto_published = stage.auto_published;
+                        let pushed = stage.pushed;
+                        let supply = match res {
+                            Ok(PipelineSupply::Submitted) if !pushed => Err(Error::InvalidInput(
+                                "pipeline source returned Submitted without calling PipelineStage::push",
+                            )),
+                            Ok(PipelineSupply::Pending | PipelineSupply::Exhausted) if pushed => {
+                                Err(Error::InvalidInput(
+                                    "pipeline source called PipelineStage::push but did not return Submitted",
+                                ))
+                            }
+                            other => other,
+                        };
+                        if auto_published > 0 {
+                            auto_published_batch =
+                                auto_published_batch.saturating_add(auto_published);
+                        }
+                        match supply {
+                            Ok(PipelineSupply::Submitted) => {
+                                if auto_published > 0 {
+                                    break;
                                 }
-                                Err(err) => {
-                                    err_out = Some(err);
+                                if stage.ring.staged_len() >= coalesce_target
+                                    || (record_coalesce && stage.tx.staged_len() >= 16 * 1024)
+                                {
+                                    need_publish_batch = true;
                                     break;
                                 }
                             }
+                            Ok(PipelineSupply::Pending) => {
+                                source_paused = true;
+                                break;
+                            }
+                            Ok(PipelineSupply::Exhausted) => {
+                                source_exhausted = true;
+                                break;
+                            }
+                            Err(err) => {
+                                err_out = Some(err);
+                                break;
+                            }
                         }
                     }
-                    Ok(PipelineSupply::Pending) => {
-                        source_paused = true;
-                        break;
+                }
+                if auto_published_batch > 0 {
+                    published_in_turn = true;
+                    let was_idle = unwind_guard.remaining_boundaries == 0;
+                    unwind_guard.published_query_cycles(auto_published_batch);
+                    if was_idle {
+                        transport.as_transport_mut().clear_optimistic_recv();
                     }
-                    Ok(PipelineSupply::Exhausted) => {
-                        source_exhausted = true;
-                        break;
-                    }
-                    Err(err) => {
-                        err_out = Some(err);
-                        break;
+                    visitor.on_publish_staged(auto_published_batch);
+                }
+                if err_out.is_some() {
+                    break;
+                }
+                if need_publish_batch
+                    && (transport.as_transport().has_ready_slot()
+                        || transport.as_transport().has_committed_tail())
+                {
+                    match publish_per_statement_staged(transport, &mut unwind_guard, ring) {
+                        Ok(published) => {
+                            if published > 0 {
+                                published_in_turn = true;
+                                visitor.on_publish_staged(published);
+                            }
+                        }
+                        Err(err) => {
+                            err_out = Some(err);
+                            break;
+                        }
                     }
                 }
             }
@@ -1100,7 +1444,7 @@ where
         };
         if let Some(err) = supply_err {
             discard_staged_with_visitor(transport, ring, visitor);
-            return Err(Box::pin(abort_pipeline(
+            return Err(abort_pipeline(
                 transport,
                 core,
                 ring,
@@ -1108,7 +1452,7 @@ where
                 member_limits,
                 on_error,
                 &mut quantum,
-            ))
+            )
             .await);
         }
 
@@ -1122,6 +1466,7 @@ where
             let tls_record_full =
                 record_coalesce && transport.as_transport().tx_staged_bytes() >= 16 * 1024;
             if is_cooperative
+                && visitor.yields_for_external_supply()
                 && delivered_since_yield > 0
                 && source_paused
                 && !source_exhausted
@@ -1130,6 +1475,8 @@ where
                 && !tls_record_full
                 && (ring.inflight_len() > 0 || ring.staged_len() == 0)
             {
+                // 外部异步供给者在凑满合并批（delivered_since_yield >= coalesce_target）或接收缓冲已空时让出事件循环，
+                // 使刚被唤醒的调用方协程立即补充请求，避免连接在途深度耗尽至零产生往返空泡。
                 let should_yield =
                     if ring.inflight_len() == 0 || delivered_since_yield >= coalesce_target {
                         true
@@ -1156,9 +1503,10 @@ where
                     }
                     delivered_since_yield = 0;
                     source_paused = false;
-                    quantum
-                        .yield_now_on_worker(transport.as_transport().owner())
-                        .await?;
+                    if let Err(err) = yield_now_on_transport(&mut quantum, transport, core).await {
+                        discard_staged_with_visitor(transport, ring, visitor);
+                        return Err(err);
+                    }
                     continue;
                 }
             }
@@ -1221,29 +1569,50 @@ where
                 break;
             }
             // 发送环满导致尚未发布：先刷发后继续循环发布。
-            transport
+            if let Err(err) = transport
                 .as_transport_mut()
                 .flush_sends_after_owner_check()
-                .await?;
+                .await
+            {
+                discard_staged_with_visitor(transport, ring, visitor);
+                core.mark_broken();
+                return Err(err);
+            }
             continue;
         }
 
         // 等待并驱动至少一个服务端帧，随后在内层紧凑同步循环中连续排空缓冲内就绪帧。
         if quantum.is_exhausted() {
+            if published_in_turn
+                && let Err(err) = transport.as_transport_mut().drive_sends_once().await
+            {
+                discard_staged_with_visitor(transport, ring, visitor);
+                core.mark_broken();
+                return Err(err);
+            }
             delivered_since_yield = 0;
-            quantum
-                .yield_on_worker(transport.as_transport().owner())
-                .await?;
+            if let Err(err) = yield_on_transport(&mut quantum, transport, core).await {
+                discard_staged_with_visitor(transport, ring, visitor);
+                return Err(err);
+            }
             // 协作让渡期间同 worker 上其他任务可能已入队新请求；若窗口仍有空位，立即回外层补满深度再收帧。
             if !source_exhausted && !admission_stopped && ring.total_len() < max_inflight {
                 source_paused = false;
                 continue;
             }
         }
-        let suspended = transport
+        let suspended = match transport
             .as_transport_mut()
             .next_frame_after_owner_check()
-            .await?;
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                discard_staged_with_visitor(transport, ring, visitor);
+                core.mark_broken();
+                return Err(err);
+            }
+        };
         quantum.refill_if(suspended);
         if suspended {
             // I/O 挂起期间同 worker 上其他任务可能已推入新请求，解除暂空标记立即续拉。
@@ -1251,287 +1620,599 @@ where
             source_paused = false;
         }
 
-        let uniform_layout: Option<(&RowLayout, bool)> = if layouts.len() == 1 {
-            layouts
-                .first()
-                .and_then(|entry| entry.as_ref())
-                .map(|l| (l, l.len() == 1))
-        } else {
-            None
-        };
+        let uniform_layout: Option<(&RowLayout, bool)> =
+            layout_cache.active_uniform.resolve(layouts);
+        let uniform_member = layout_cache.active_uniform.resolve_member(layouts);
 
         let mut drained_members = 0_usize;
         while ring.inflight_len() > 0 && !quantum.is_exhausted() {
             let mut stop = PerStmtDrainStop::None;
-            // 将 16 变体协议相位、剩余边界数与协作额度快照至寄存器局部量，消除每帧通过 DropGuard 访存。
+            // 将 16 变体协议相位、剩余边界数与协作字节额度快照至寄存器局部量，消除每帧通过 DropGuard 访存。
             let mut phase_opt = core.per_stmt_phase();
             let mut remaining_boundaries = core.remaining_boundaries;
-            let mut coop_remaining = quantum.cooperative_remaining();
+            let mut coop_bytes = quantum.remaining_bytes();
             let drain_res = {
                 let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
-                let mut cached_layout: Option<(&RowLayout, bool)> = None;
-                let res = transport.as_transport_mut().drain_buffered_frames(|frame| {
-                    let tag = frame.tag;
-                    let quantum_exhausted = if let Some(rem) = coop_remaining.as_mut() {
-                        let units = crate::scheduler::byte_work_units(
-                            frame.payload.len().saturating_add(5),
-                        );
-                        *rem = rem.saturating_sub(units);
-                        *rem == 0
-                    } else {
-                        false
-                    };
+                let mut fused_stopped = false;
+                if phase_opt == Some(PipelinePhase::Bind)
+                    && remaining_boundaries > 0
+                    && active.rows_returned == 0
+                    && active.controls == 0
+                    && active.db_error.is_none()
+                    && active.static_tag.is_none()
+                    && active.dynamic_tag.is_none()
+                    && active.rows_affected.is_none()
+                    && member_limits.max_control_messages >= 2
+                {
+                    let fast_res = transport.as_transport_mut().drain_unread_prefix(
+                        |unread, max_frame_len| {
+                            let max_frame_payload = max_frame_len.saturating_sub(5);
+                            let max_row_payload =
+                                max_frame_payload.min(member_limits.max_row_bytes);
+                            let mut cursor = unread;
+                            let mut total_consumed = 0_usize;
+                            #[cfg(feature = "diagnostics")]
+                            let mut frames_count = 0_usize;
+                            let mut stop_now = false;
+                            while ring.inflight_len() > 0 && remaining_boundaries > 0 {
+                                let member_kind = if let Some(u) = uniform_member {
+                                    u
+                                } else {
+                                    let Some(layout_idx) = ring.front_inflight() else {
+                                        break;
+                                    };
+                                    if layout_idx == NO_DATA_LAYOUT_IDX {
+                                        UniformResolved::NoData
+                                    } else {
+                                        let Some(Some(l)) = layouts.get(usize::from(layout_idx))
+                                        else {
+                                            break;
+                                        };
+                                        UniformResolved::Rows(l, l.len() == 1)
+                                    }
+                                };
 
-                    match (tag, phase_opt) {
-                        (b'D', Some(PerStmtPhase::Execute | PerStmtPhase::Inactive)) => {
-                            let (layout, is_single_col) = if let Some(u) = uniform_layout {
-                                u
-                            } else if let Some(c) = cached_layout {
-                                c
-                            } else {
-                                let Some(layout_idx) = ring.front_inflight() else {
-                                    stop = PerStmtDrainStop::Broken(Error::protocol(
-                                        ProtocolError::InvalidField(
-                                            "received DataRow with empty inflight ring",
-                                        ),
-                                    ));
-                                    return DrainAction::KeepAndStop;
-                                };
-                                let Some(Some(l)) = layouts.get(usize::from(layout_idx)) else {
-                                    stop = PerStmtDrainStop::Broken(Error::protocol(
-                                        ProtocolError::InvalidField(
-                                            "DataRow without pipeline RowDescription",
-                                        ),
-                                    ));
-                                    return DrainAction::KeepAndStop;
-                                };
-                                let pair = (l, l.len() == 1);
-                                cached_layout = Some(pair);
-                                pair
-                            };
-                            let parsed_row = if is_single_col {
-                                parse_single_column_data_row(frame.payload)
-                            } else {
-                                parse_data_row(frame.payload).and_then(|r| {
-                                    if r.len() == layout.len() {
-                                        Ok(r)
-                                    } else {
-                                        Err(ProtocolError::InvalidField(
-                                            "pipeline DataRow column count mismatch",
-                                        ))
-                                    }
-                                })
-                            };
-                            match parsed_row {
-                                Err(err) => {
-                                    stop = PerStmtDrainStop::Broken(Error::protocol(err));
-                                    return DrainAction::ConsumeAndStop;
+                                let (status, step_len, completion, member_frames) =
+                                    match member_kind {
+                                        UniformResolved::Rows(layout, is_single_col) => {
+                                            let one_row_match = if member_limits.max_rows >= 1 {
+                                                if let Some((d_payload, st, sl)) =
+                                                    match_fused_select1_ready(
+                                                        cursor,
+                                                        max_row_payload,
+                                                    )
+                                                {
+                                                    Some((d_payload, None, st, sl))
+                                                } else if let Some((d_payload, c_payload, st, sl)) =
+                                                    match_fused_one_row_ready(
+                                                        cursor,
+                                                        max_row_payload,
+                                                        max_frame_payload,
+                                                    )
+                                                {
+                                                    Some((d_payload, Some(c_payload), st, sl))
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            };
+
+                                            if let Some((d_payload, opt_c_payload, st, sl)) =
+                                                one_row_match
+                                            {
+                                                if sl > coop_bytes {
+                                                    break;
+                                                }
+                                                let data_row = if is_single_col {
+                                                    let Ok(r) =
+                                                        parse_single_column_data_row(d_payload)
+                                                    else {
+                                                        break;
+                                                    };
+                                                    r
+                                                } else {
+                                                    let Ok(r) = parse_data_row(d_payload) else {
+                                                        break;
+                                                    };
+                                                    if r.len() != layout.len() {
+                                                        break;
+                                                    }
+                                                    r
+                                                };
+                                                let parsed_cc =
+                                                    if let Some(c_payload) = opt_c_payload {
+                                                        let Some(parsed) =
+                                                            parse_fused_command_complete(c_payload)
+                                                        else {
+                                                            break;
+                                                        };
+                                                        Some(parsed)
+                                                    } else {
+                                                        None
+                                                    };
+                                                match visitor.on_row(
+                                                    head_index,
+                                                    RowView::new(layout, data_row),
+                                                ) {
+                                                    Ok(PipelineControl::Continue) => {}
+                                                    Ok(PipelineControl::StopAdmission)
+                                                        if !admission_stopped =>
+                                                    {
+                                                        let prefix_len = 10 + d_payload.len();
+                                                        if coop_bytes != usize::MAX {
+                                                            coop_bytes = coop_bytes
+                                                                .saturating_sub(prefix_len);
+                                                        }
+                                                        total_consumed += prefix_len;
+                                                        #[cfg(feature = "diagnostics")]
+                                                        {
+                                                            frames_count += 2;
+                                                        }
+                                                        phase_opt = Some(PipelinePhase::Execute);
+                                                        active.controls = 1;
+                                                        active.rows_returned = 1;
+                                                        active.row_bytes = d_payload.len();
+                                                        stop = PerStmtDrainStop::StopAdmission;
+                                                        stop_now = true;
+                                                        break;
+                                                    }
+                                                    Ok(PipelineControl::StopAdmission) => {}
+                                                    Err(err) => {
+                                                        let prefix_len = 10 + d_payload.len();
+                                                        if coop_bytes != usize::MAX {
+                                                            coop_bytes = coop_bytes
+                                                                .saturating_sub(prefix_len);
+                                                        }
+                                                        total_consumed += prefix_len;
+                                                        #[cfg(feature = "diagnostics")]
+                                                        {
+                                                            frames_count += 2;
+                                                        }
+                                                        phase_opt = Some(PipelinePhase::Execute);
+                                                        active.controls = 1;
+                                                        active.rows_returned = 1;
+                                                        active.row_bytes = d_payload.len();
+                                                        stop = PerStmtDrainStop::LocalErr(err);
+                                                        stop_now = true;
+                                                        break;
+                                                    }
+                                                }
+                                                let (tag, rows_affected) =
+                                                    if let Some((tag, affected, invalidates)) =
+                                                        parsed_cc
+                                                    {
+                                                        if invalidates {
+                                                            registry.clear_all();
+                                                        }
+                                                        (Some(tag), affected)
+                                                    } else {
+                                                        (
+                                                            Some(CommandTagText::from_static(
+                                                                "SELECT 1",
+                                                            )),
+                                                            Some(1),
+                                                        )
+                                                    };
+                                                (
+                                                    st,
+                                                    sl,
+                                                    QueryCompletion {
+                                                        tag,
+                                                        rows_affected,
+                                                        rows_returned: 1,
+                                                    },
+                                                    4_usize,
+                                                )
+                                            } else if let Some((c_payload, st, sl)) =
+                                                match_fused_exec_ready(cursor, max_frame_payload)
+                                            {
+                                                if sl > coop_bytes {
+                                                    break;
+                                                }
+                                                let Some((tag, rows_affected, invalidates)) =
+                                                    parse_fused_command_complete(c_payload)
+                                                else {
+                                                    break;
+                                                };
+                                                if invalidates {
+                                                    registry.clear_all();
+                                                }
+                                                (
+                                                    st,
+                                                    sl,
+                                                    QueryCompletion {
+                                                        tag: Some(tag),
+                                                        rows_affected,
+                                                        rows_returned: 0,
+                                                    },
+                                                    3_usize,
+                                                )
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        UniformResolved::NoData => {
+                                            let Some((c_payload, st, sl)) =
+                                                match_fused_exec_ready(cursor, max_frame_payload)
+                                            else {
+                                                break;
+                                            };
+                                            if sl > coop_bytes {
+                                                break;
+                                            }
+                                            let Some((tag, rows_affected, invalidates)) =
+                                                parse_fused_command_complete(c_payload)
+                                            else {
+                                                break;
+                                            };
+                                            if invalidates {
+                                                registry.clear_all();
+                                            }
+                                            (
+                                                st,
+                                                sl,
+                                                QueryCompletion {
+                                                    tag: Some(tag),
+                                                    rows_affected,
+                                                    rows_returned: 0,
+                                                },
+                                                3_usize,
+                                            )
+                                        }
+                                    };
+
+                                if coop_bytes != usize::MAX {
+                                    coop_bytes -= step_len;
                                 }
-                                Ok(data_row) => {
-                                    active.rows_returned = active.rows_returned.saturating_add(1);
-                                    active.row_bytes =
-                                        active.row_bytes.saturating_add(frame.payload.len());
-                                    if active.rows_returned > member_limits.max_rows {
-                                        stop = PerStmtDrainStop::LocalErr(Error::Limit(
-                                            "pipeline member exceeded max_rows",
-                                        ));
-                                        return DrainAction::ConsumeAndStop;
+                                total_consumed += step_len;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += member_frames;
+                                }
+                                let _ = member_frames;
+                                cursor = cursor.get(step_len..).unwrap_or_default();
+                                core_guard.observe_ready(status);
+                                remaining_boundaries -= 1;
+                                phase_opt = if remaining_boundaries > 0 {
+                                    Some(PipelinePhase::Bind)
+                                } else {
+                                    Some(PipelinePhase::Inactive)
+                                };
+                                let _ = ring.advance_head();
+                                source_paused = false;
+                                delivered_since_yield = delivered_since_yield.saturating_add(1);
+                                drained_members = drained_members.saturating_add(1);
+                                let item_idx = head_index;
+                                head_index = head_index.saturating_add(1);
+                                let event = PipelineMemberEvent::Completed(completion);
+                                match visitor.on_member_done(item_idx, event) {
+                                    Ok(PipelineControl::Continue) => {
+                                        if ring.inflight_len() == 0
+                                            || coop_bytes == 0
+                                            || (drained_members >= coalesce_target
+                                                && !source_exhausted
+                                                && !admission_stopped
+                                                && visitor.has_pending_supply())
+                                        {
+                                            stop_now = true;
+                                            break;
+                                        }
                                     }
-                                    if active.row_bytes > member_limits.max_row_bytes {
-                                        stop = PerStmtDrainStop::LocalErr(Error::Limit(
-                                            "pipeline member exceeded max_row_bytes",
-                                        ));
-                                        return DrainAction::ConsumeAndStop;
-                                    }
-                                    match visitor.on_row(head_index, RowView::new(layout, data_row))
-                                    {
-                                        Ok(PipelineControl::Continue) => {}
-                                        Ok(PipelineControl::StopAdmission) => {
+                                    Ok(PipelineControl::StopAdmission) => {
+                                        if !admission_stopped {
                                             stop = PerStmtDrainStop::StopAdmission;
-                                            return DrainAction::ConsumeAndStop;
+                                            stop_now = true;
+                                            break;
                                         }
-                                        Err(err) => {
-                                            stop = PerStmtDrainStop::LocalErr(err);
-                                            return DrainAction::ConsumeAndStop;
+                                        if ring.inflight_len() == 0 || coop_bytes == 0 {
+                                            stop_now = true;
+                                            break;
                                         }
+                                    }
+                                    Err(err) => {
+                                        stop = PerStmtDrainStop::LocalErr(err);
+                                        stop_now = true;
+                                        break;
                                     }
                                 }
                             }
-                            if quantum_exhausted {
-                                DrainAction::ConsumeAndStop
-                            } else {
-                                DrainAction::Continue
+                            #[cfg(feature = "diagnostics")]
+                            if frames_count > 0 {
+                                crate::diagnostics::frames(frames_count);
                             }
-                        }
-                        (b'2', Some(PerStmtPhase::Bind | PerStmtPhase::Inactive)) => {
-                            if phase_opt == Some(PerStmtPhase::Bind) {
-                                phase_opt = Some(PerStmtPhase::Execute);
-                            }
-                            if !frame.payload.is_empty() {
-                                stop = PerStmtDrainStop::Broken(Error::protocol(
-                                    ProtocolError::TrailingBytes("BindComplete"),
-                                ));
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            if let Some(err) = charge_control(
-                                member_limits.max_control_messages,
-                                &mut active.controls,
-                            ) {
-                                stop = PerStmtDrainStop::LocalErr(err);
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            if quantum_exhausted {
-                                DrainAction::ConsumeAndStop
-                            } else {
-                                DrainAction::Continue
-                            }
-                        }
-                        (b'C', Some(PerStmtPhase::Execute | PerStmtPhase::Inactive)) => {
-                            if phase_opt == Some(PerStmtPhase::Execute) {
-                                phase_opt = Some(PerStmtPhase::Ready);
-                            }
-                            match parse_command_complete(frame.payload) {
-                                Err(err) => {
-                                    stop = PerStmtDrainStop::Broken(Error::protocol(err));
-                                    return DrainAction::ConsumeAndStop;
-                                }
-                                Ok(cc) => {
-                                    if let Some(s) = cc.static_tag {
-                                        active.static_tag = Some(s);
-                                        if active.dynamic_tag.is_some() {
-                                            active.dynamic_tag = None;
-                                        }
-                                    } else {
-                                        if cc.tag.invalidates_statements() {
-                                            registry.clear_all();
-                                        }
-                                        active.static_tag = None;
-                                        active.dynamic_tag =
-                                            Some(CommandTagText::from_static_or_str(None, cc.raw));
-                                    }
-                                    active.rows_affected = cc.tag.rows_affected();
-                                }
-                            }
-                            if let Some(err) = charge_control(
-                                member_limits.max_control_messages,
-                                &mut active.controls,
-                            ) {
-                                stop = PerStmtDrainStop::LocalErr(err);
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            if quantum_exhausted {
-                                DrainAction::ConsumeAndStop
-                            } else {
-                                DrainAction::Continue
-                            }
-                        }
-                        (b'Z', Some(PerStmtPhase::Ready | PerStmtPhase::Inactive)) => {
-                            if phase_opt == Some(PerStmtPhase::Ready) {
-                                phase_opt = if remaining_boundaries > 1 {
-                                    Some(PerStmtPhase::Bind)
-                                } else {
-                                    Some(PerStmtPhase::Inactive)
-                                };
-                            }
-                            let status = match parse_ready_for_query(frame.payload) {
-                                Err(err) => {
-                                    stop = PerStmtDrainStop::Broken(Error::protocol(err));
-                                    return DrainAction::ConsumeAndStop;
-                                }
-                                Ok(status) => status,
-                            };
-                            core_guard.observe_ready(status);
-                            remaining_boundaries = remaining_boundaries.saturating_sub(1);
-                            if !ring.advance_head() {
-                                stop = PerStmtDrainStop::Broken(Error::protocol(
-                                    ProtocolError::InvalidField(
-                                        "unexpected ReadyForQuery with empty inflight ring",
-                                    ),
-                                ));
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            cached_layout = None;
-                            source_paused = false;
-                            delivered_since_yield = delivered_since_yield.saturating_add(1);
-                            drained_members = drained_members.saturating_add(1);
-                            let item_idx = head_index;
-                            head_index = head_index.saturating_add(1);
-                            let rows_returned = active.rows_returned;
-                            active.rows_returned = 0;
-                            active.row_bytes = 0;
-                            active.controls = 0;
-                            let event = if let Some(dbe) = active.db_error.take() {
-                                active.static_tag = None;
-                                if active.dynamic_tag.is_some() {
-                                    active.dynamic_tag = None;
-                                }
-                                active.rows_affected = None;
-                                PipelineMemberEvent::DatabaseError(dbe)
-                            } else {
-                                let tag = if let Some(s) = active.static_tag.take() {
-                                    Some(CommandTagText::from_static(s))
-                                } else {
-                                    active.dynamic_tag.take()
-                                };
-                                PipelineMemberEvent::Completed(QueryCompletion {
-                                    tag,
-                                    rows_affected: active.rows_affected.take(),
-                                    rows_returned,
-                                })
-                            };
-                            match visitor.on_member_done(item_idx, event) {
-                                Ok(PipelineControl::Continue) => {
-                                    if ring.inflight_len() == 0
-                                        || quantum_exhausted
-                                        || (drained_members >= coalesce_target
-                                            && !source_exhausted
-                                            && !admission_stopped)
-                                    {
-                                        DrainAction::ConsumeAndStop
-                                    } else {
-                                        DrainAction::Continue
-                                    }
-                                }
-                                Ok(PipelineControl::StopAdmission) => {
-                                    stop = PerStmtDrainStop::StopAdmission;
-                                    DrainAction::ConsumeAndStop
-                                }
-                                Err(err) => {
-                                    stop = PerStmtDrainStop::LocalErr(err);
-                                    DrainAction::ConsumeAndStop
-                                }
-                            }
-                        }
-                        _ => {
+                            (total_consumed, stop_now)
+                        },
+                    );
+                    match fast_res {
+                        Ok(stopped) => fused_stopped = stopped,
+                        Err(err) => {
                             if let Some(phase) = phase_opt {
                                 core_guard.set_per_stmt_phase(phase);
                             }
                             core_guard.remaining_boundaries = remaining_boundaries;
-                            if !core_guard.advance_query_response(tag) {
-                                stop = PerStmtDrainStop::Broken(
-                                    core_guard.unexpected_query_response(),
-                                );
-                                return DrainAction::KeepAndStop;
-                            }
-                            phase_opt = core_guard.per_stmt_phase();
-                            let cold_stop = handle_cold_per_statement_frame(
-                                &mut core_guard,
-                                frame,
-                                &mut active,
-                                member_limits.max_control_messages,
-                            );
-                            if !matches!(cold_stop, PerStmtDrainStop::None) {
-                                stop = cold_stop;
-                                return DrainAction::ConsumeAndStop;
-                            }
-                            if quantum_exhausted {
-                                DrainAction::ConsumeAndStop
-                            } else {
-                                DrainAction::Continue
-                            }
+                            let _ = DropGuard::dismiss(core_guard);
+                            quantum.set_remaining_bytes(coop_bytes);
+                            discard_staged_with_visitor(transport, ring, visitor);
+                            core.mark_broken();
+                            return Err(err);
                         }
                     }
-                });
+                }
+                let mut cached_layout: Option<(&RowLayout, bool)> = None;
+                let res = if fused_stopped || !transport.as_transport().has_buffered_rx() {
+                    Ok(())
+                } else {
+                    transport.as_transport_mut().drain_buffered_frames(|frame| {
+                        let tag = frame.tag;
+                        let quantum_exhausted = crate::scheduler::spend_buffered_frame(
+                            &mut coop_bytes,
+                            frame.payload.len(),
+                        );
+
+                        match (tag, phase_opt) {
+                            (b'D', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) => {
+                                let (layout, is_single_col) = if let Some(u) = uniform_layout {
+                                    u
+                                } else if let Some(c) = cached_layout {
+                                    c
+                                } else {
+                                    let Some(layout_idx) = ring.front_inflight() else {
+                                        stop = PerStmtDrainStop::Broken(Error::protocol(
+                                            ProtocolError::InvalidField(
+                                                "received DataRow with empty inflight ring",
+                                            ),
+                                        ));
+                                        return DrainAction::KeepAndStop;
+                                    };
+                                    let Some(Some(l)) = layouts.get(usize::from(layout_idx)) else {
+                                        stop = PerStmtDrainStop::Broken(Error::protocol(
+                                            ProtocolError::InvalidField(
+                                                "DataRow without pipeline RowDescription",
+                                            ),
+                                        ));
+                                        return DrainAction::KeepAndStop;
+                                    };
+                                    let pair = (l, l.len() == 1);
+                                    cached_layout = Some(pair);
+                                    pair
+                                };
+                                let parsed_row = if is_single_col {
+                                    parse_single_column_data_row(frame.payload)
+                                } else {
+                                    parse_data_row(frame.payload).and_then(|r| {
+                                        if r.len() == layout.len() {
+                                            Ok(r)
+                                        } else {
+                                            Err(ProtocolError::InvalidField(
+                                                "pipeline DataRow column count mismatch",
+                                            ))
+                                        }
+                                    })
+                                };
+                                match parsed_row {
+                                    Err(err) => {
+                                        stop = PerStmtDrainStop::Broken(Error::protocol(err));
+                                        return DrainAction::ConsumeAndStop;
+                                    }
+                                    Ok(data_row) => {
+                                        active.rows_returned =
+                                            active.rows_returned.saturating_add(1);
+                                        active.row_bytes =
+                                            active.row_bytes.saturating_add(frame.payload.len());
+                                        if active.rows_returned > member_limits.max_rows {
+                                            stop = PerStmtDrainStop::LocalErr(Error::Limit(
+                                                "pipeline member exceeded max_rows",
+                                            ));
+                                            return DrainAction::ConsumeAndStop;
+                                        }
+                                        if active.row_bytes > member_limits.max_row_bytes {
+                                            stop = PerStmtDrainStop::LocalErr(Error::Limit(
+                                                "pipeline member exceeded max_row_bytes",
+                                            ));
+                                            return DrainAction::ConsumeAndStop;
+                                        }
+                                        match visitor
+                                            .on_row(head_index, RowView::new(layout, data_row))
+                                        {
+                                            Ok(PipelineControl::Continue) => {}
+                                            Ok(PipelineControl::StopAdmission) => {
+                                                if !admission_stopped {
+                                                    stop = PerStmtDrainStop::StopAdmission;
+                                                    return DrainAction::ConsumeAndStop;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                stop = PerStmtDrainStop::LocalErr(err);
+                                                return DrainAction::ConsumeAndStop;
+                                            }
+                                        }
+                                    }
+                                }
+                                if quantum_exhausted {
+                                    DrainAction::ConsumeAndStop
+                                } else {
+                                    DrainAction::Continue
+                                }
+                            }
+                            (b'2', Some(PipelinePhase::Bind | PipelinePhase::Inactive)) => {
+                                if phase_opt == Some(PipelinePhase::Bind) {
+                                    phase_opt = Some(PipelinePhase::Execute);
+                                }
+                                if !frame.payload.is_empty() {
+                                    stop = PerStmtDrainStop::Broken(Error::protocol(
+                                        ProtocolError::TrailingBytes("BindComplete"),
+                                    ));
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                                if let Some(err) = charge_control(
+                                    member_limits.max_control_messages,
+                                    &mut active.controls,
+                                ) {
+                                    stop = PerStmtDrainStop::LocalErr(err);
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                                if quantum_exhausted {
+                                    DrainAction::ConsumeAndStop
+                                } else {
+                                    DrainAction::Continue
+                                }
+                            }
+                            (b'C', Some(PipelinePhase::Execute | PipelinePhase::Inactive)) => {
+                                if phase_opt == Some(PipelinePhase::Execute) {
+                                    phase_opt = Some(PipelinePhase::Ready);
+                                }
+                                match parse_command_complete(frame.payload) {
+                                    Err(err) => {
+                                        stop = PerStmtDrainStop::Broken(Error::protocol(err));
+                                        return DrainAction::ConsumeAndStop;
+                                    }
+                                    Ok(cc) => {
+                                        if let Some(s) = cc.static_tag {
+                                            active.static_tag = Some(s);
+                                            if active.dynamic_tag.is_some() {
+                                                active.dynamic_tag = None;
+                                            }
+                                        } else {
+                                            if cc.tag.invalidates_statements() {
+                                                registry.clear_all();
+                                            }
+                                            active.static_tag = None;
+                                            active.dynamic_tag = Some(
+                                                CommandTagText::from_static_or_str(None, cc.raw),
+                                            );
+                                        }
+                                        active.rows_affected = cc.tag.rows_affected();
+                                    }
+                                }
+                                if let Some(err) = charge_control(
+                                    member_limits.max_control_messages,
+                                    &mut active.controls,
+                                ) {
+                                    stop = PerStmtDrainStop::LocalErr(err);
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                                if quantum_exhausted {
+                                    DrainAction::ConsumeAndStop
+                                } else {
+                                    DrainAction::Continue
+                                }
+                            }
+                            (b'Z', Some(PipelinePhase::Ready | PipelinePhase::Inactive)) => {
+                                if phase_opt == Some(PipelinePhase::Ready) {
+                                    phase_opt = if remaining_boundaries > 1 {
+                                        Some(PipelinePhase::Bind)
+                                    } else {
+                                        Some(PipelinePhase::Inactive)
+                                    };
+                                }
+                                let status = match parse_ready_for_query(frame.payload) {
+                                    Err(err) => {
+                                        stop = PerStmtDrainStop::Broken(Error::protocol(err));
+                                        return DrainAction::ConsumeAndStop;
+                                    }
+                                    Ok(status) => status,
+                                };
+                                core_guard.observe_ready(status);
+                                remaining_boundaries = remaining_boundaries.saturating_sub(1);
+                                if !ring.advance_head() {
+                                    stop = PerStmtDrainStop::Broken(Error::protocol(
+                                        ProtocolError::InvalidField(
+                                            "unexpected ReadyForQuery with empty inflight ring",
+                                        ),
+                                    ));
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                                cached_layout = None;
+                                source_paused = false;
+                                delivered_since_yield = delivered_since_yield.saturating_add(1);
+                                drained_members = drained_members.saturating_add(1);
+                                let item_idx = head_index;
+                                head_index = head_index.saturating_add(1);
+                                let rows_returned = active.rows_returned;
+                                active.rows_returned = 0;
+                                active.row_bytes = 0;
+                                active.controls = 0;
+                                let event = if let Some(dbe) = active.db_error.take() {
+                                    active.static_tag = None;
+                                    if active.dynamic_tag.is_some() {
+                                        active.dynamic_tag = None;
+                                    }
+                                    active.rows_affected = None;
+                                    PipelineMemberEvent::DatabaseError(dbe)
+                                } else {
+                                    let tag = if let Some(s) = active.static_tag.take() {
+                                        Some(CommandTagText::from_static(s))
+                                    } else {
+                                        active.dynamic_tag.take()
+                                    };
+                                    PipelineMemberEvent::Completed(QueryCompletion {
+                                        tag,
+                                        rows_affected: active.rows_affected.take(),
+                                        rows_returned,
+                                    })
+                                };
+                                match visitor.on_member_done(item_idx, event) {
+                                    Ok(PipelineControl::Continue) => {
+                                        if ring.inflight_len() == 0
+                                            || quantum_exhausted
+                                            || (drained_members >= coalesce_target
+                                                && !source_exhausted
+                                                && !admission_stopped
+                                                && visitor.has_pending_supply())
+                                        {
+                                            DrainAction::ConsumeAndStop
+                                        } else {
+                                            DrainAction::Continue
+                                        }
+                                    }
+                                    Ok(PipelineControl::StopAdmission) => {
+                                        if !admission_stopped {
+                                            stop = PerStmtDrainStop::StopAdmission;
+                                            DrainAction::ConsumeAndStop
+                                        } else if ring.inflight_len() == 0 || quantum_exhausted {
+                                            DrainAction::ConsumeAndStop
+                                        } else {
+                                            DrainAction::Continue
+                                        }
+                                    }
+                                    Err(err) => {
+                                        stop = PerStmtDrainStop::LocalErr(err);
+                                        DrainAction::ConsumeAndStop
+                                    }
+                                }
+                            }
+                            _ => {
+                                if let Some(phase) = phase_opt {
+                                    core_guard.set_per_stmt_phase(phase);
+                                }
+                                core_guard.remaining_boundaries = remaining_boundaries;
+                                if !core_guard.advance_query_response(tag) {
+                                    stop = PerStmtDrainStop::Broken(
+                                        core_guard.unexpected_query_response(),
+                                    );
+                                    return DrainAction::KeepAndStop;
+                                }
+                                phase_opt = core_guard.per_stmt_phase();
+                                let cold_stop = handle_cold_per_statement_frame(
+                                    &mut core_guard,
+                                    frame,
+                                    &mut active,
+                                    member_limits.max_control_messages,
+                                );
+                                if !matches!(cold_stop, PerStmtDrainStop::None) {
+                                    stop = cold_stop;
+                                    return DrainAction::ConsumeAndStop;
+                                }
+                                if quantum_exhausted {
+                                    DrainAction::ConsumeAndStop
+                                } else {
+                                    DrainAction::Continue
+                                }
+                            }
+                        }
+                    })
+                };
                 if let Some(phase) = phase_opt {
                     core_guard.set_per_stmt_phase(phase);
                 }
@@ -1539,9 +2220,7 @@ where
                 let _ = DropGuard::dismiss(core_guard);
                 res
             };
-            if let Some(rem) = coop_remaining {
-                quantum.set_cooperative_remaining(rem);
-            }
+            quantum.set_remaining_bytes(coop_bytes);
             if let Err(err) = drain_res {
                 discard_staged_with_visitor(transport, ring, visitor);
                 core.mark_broken();
@@ -1567,7 +2246,7 @@ where
                 }
                 PerStmtDrainStop::LocalErr(err) => {
                     discard_staged_with_visitor(transport, ring, visitor);
-                    return Err(Box::pin(abort_pipeline(
+                    return Err(abort_pipeline(
                         transport,
                         core,
                         ring,
@@ -1575,7 +2254,7 @@ where
                         member_limits,
                         on_error,
                         &mut quantum,
-                    ))
+                    )
                     .await);
                 }
             }
@@ -1624,6 +2303,7 @@ where
     while !admission_stopped && !source_exhausted && head_index < usize::MAX {
         let max_group = max_group.min(usize::MAX - head_index);
         transport.as_transport_mut().discard_staged();
+        layout_cache.reset_active_uniform();
 
         let mut source_paused = false;
         let group_supply_err: Option<Error> = {
@@ -1684,11 +2364,14 @@ where
         }
 
         if ring.staged_len() == 0 {
-            if is_cooperative && delivered_since_yield && source_paused && !source_exhausted {
+            if is_cooperative
+                && visitor.yields_for_external_supply()
+                && delivered_since_yield
+                && source_paused
+                && !source_exhausted
+            {
                 delivered_since_yield = false;
-                quantum
-                    .yield_now_on_worker(transport.as_transport().owner())
-                    .await?;
+                yield_now_on_transport(&mut quantum, transport, core).await?;
                 continue;
             }
             if source_exhausted || source_paused {
@@ -1698,7 +2381,11 @@ where
         }
 
         // 追加整组唯一的一条 Sync 报文并原子发布。
-        if let Err(err) = encode_sync(transport.as_transport_mut().stage_mut(), max_req) {
+        let sync_res = {
+            let (stage, read_offset) = transport.as_transport_mut().stage_with_read_offset();
+            encode_sync(stage, read_offset.saturating_add(max_req))
+        };
+        if let Err(err) = sync_res {
             discard_staged_with_visitor(transport, ring, visitor);
             return Err(flush_trailing_sends_with_error(transport, core, err).await);
         }
@@ -1706,6 +2393,7 @@ where
             discard_staged_with_visitor(transport, ring, visitor);
             return Err(flush_trailing_sends_with_error(transport, core, err).await);
         }
+        transport.as_transport_mut().clear_optimistic_recv();
         let newly_published = ring.publish_all_staged();
         core.published_query_group(newly_published);
         if newly_published > 0 {
@@ -1720,26 +2408,26 @@ where
         let mut group_failed = false;
         let mut sync_error = None;
 
-        let uniform_layout: Option<(&RowLayout, bool)> = if layouts.len() == 1 {
-            layouts
-                .first()
-                .and_then(|entry| entry.as_ref())
-                .map(|l| (l, l.len() == 1))
-        } else {
-            None
-        };
+        let uniform_layout: Option<(&RowLayout, bool)> =
+            layout_cache.active_uniform.resolve(layouts);
+        let uniform_member = layout_cache.active_uniform.resolve_member(layouts);
 
         while core.remaining_boundaries > 0 {
             if quantum.is_exhausted() {
+                if transport.as_transport().has_tx_unsent()
+                    && let Err(err) = transport.as_transport_mut().drive_sends_once().await
+                {
+                    core.mark_broken();
+                    return Err(err);
+                }
                 delivered_since_yield = false;
-                quantum
-                    .yield_on_worker(transport.as_transport().owner())
-                    .await?;
+                yield_on_transport(&mut quantum, transport, core).await?;
             }
             let suspended = transport
                 .as_transport_mut()
                 .next_frame_after_owner_check()
-                .await?;
+                .await
+                .inspect_err(|_| core.mark_broken())?;
             quantum.refill_if(suspended);
             if suspended {
                 delivered_since_yield = false;
@@ -1753,26 +2441,308 @@ where
             }
 
             let mut stop = GroupDrainStop::None;
-            // 将组相位、剩余成员数、剩余边界与协作额度快照至寄存器局部量。
+            // 将组相位、剩余成员数、剩余边界与协作字节额度快照至寄存器局部量。
             let mut phase_opt = core.group_phase();
             let mut remaining_boundaries = core.remaining_boundaries;
-            let mut coop_remaining = quantum.cooperative_remaining();
+            let mut coop_bytes = quantum.remaining_bytes();
             let drain_res = {
                 let mut core_guard = DropGuard::new(&mut *core, ProtocolCore::mark_broken);
+                let mut fused_stopped = false;
+                if let Some((PipelinePhase::Bind, mut group_rem)) = phase_opt
+                    && group_rem >= 1
+                    && remaining_boundaries > 0
+                    && active_rows_returned == 0
+                    && controls == 0
+                    && !group_failed
+                    && sync_error.is_none()
+                    && member_limits.max_control_messages >= 2
+                {
+                    let fast_res = transport.as_transport_mut().drain_unread_prefix(
+                        |unread, max_frame_len| {
+                            let max_frame_payload = max_frame_len.saturating_sub(5);
+                            let max_row_payload =
+                                max_frame_payload.min(member_limits.max_row_bytes);
+                            let mut cursor = unread;
+                            let mut total_consumed = 0_usize;
+                            #[cfg(feature = "diagnostics")]
+                            let mut frames_count = 0_usize;
+                            let mut stop_now = false;
+                            while group_rem >= 1 && ring.inflight_len() > 0 {
+                                let member_kind = if let Some(u) = uniform_member {
+                                    u
+                                } else {
+                                    let Some(layout_idx) = ring.front_inflight() else {
+                                        break;
+                                    };
+                                    if layout_idx == NO_DATA_LAYOUT_IDX {
+                                        UniformResolved::NoData
+                                    } else {
+                                        let Some(Some(l)) = layouts.get(usize::from(layout_idx))
+                                        else {
+                                            break;
+                                        };
+                                        UniformResolved::Rows(l, l.len() == 1)
+                                    }
+                                };
+
+                                let (step_len, completion, member_frames) = match member_kind {
+                                    UniformResolved::Rows(layout, is_single_col) => {
+                                        let one_row_match = if member_limits.max_rows >= 1 {
+                                            if let Some((d_payload, sl)) =
+                                                match_fused_select1_group_member(
+                                                    cursor,
+                                                    max_row_payload,
+                                                )
+                                            {
+                                                Some((d_payload, None, sl))
+                                            } else if let Some((d_payload, c_payload, sl)) =
+                                                match_fused_one_row_group_member(
+                                                    cursor,
+                                                    max_row_payload,
+                                                    max_frame_payload,
+                                                )
+                                            {
+                                                Some((d_payload, Some(c_payload), sl))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        };
+
+                                        if let Some((d_payload, opt_c_payload, sl)) = one_row_match
+                                        {
+                                            if sl > coop_bytes {
+                                                break;
+                                            }
+                                            let data_row = if is_single_col {
+                                                let Ok(r) = parse_single_column_data_row(d_payload)
+                                                else {
+                                                    break;
+                                                };
+                                                r
+                                            } else {
+                                                let Ok(r) = parse_data_row(d_payload) else {
+                                                    break;
+                                                };
+                                                if r.len() != layout.len() {
+                                                    break;
+                                                }
+                                                r
+                                            };
+                                            let parsed_cc = if let Some(c_payload) = opt_c_payload {
+                                                let Some(parsed) =
+                                                    parse_fused_command_complete(c_payload)
+                                                else {
+                                                    break;
+                                                };
+                                                Some(parsed)
+                                            } else {
+                                                None
+                                            };
+                                            match visitor
+                                                .on_row(head_index, RowView::new(layout, data_row))
+                                            {
+                                                Ok(PipelineControl::Continue) => {}
+                                                Ok(PipelineControl::StopAdmission) => {
+                                                    admission_stopped = true;
+                                                }
+                                                Err(err) => {
+                                                    let prefix_len = 10 + d_payload.len();
+                                                    if coop_bytes != usize::MAX {
+                                                        coop_bytes =
+                                                            coop_bytes.saturating_sub(prefix_len);
+                                                    }
+                                                    total_consumed += prefix_len;
+                                                    #[cfg(feature = "diagnostics")]
+                                                    {
+                                                        frames_count += 2;
+                                                    }
+                                                    phase_opt =
+                                                        Some((PipelinePhase::Execute, group_rem));
+                                                    controls = 1;
+                                                    active_rows_returned = 1;
+                                                    active_row_bytes = d_payload.len();
+                                                    stop = GroupDrainStop::LocalErr(err);
+                                                    stop_now = true;
+                                                    break;
+                                                }
+                                            }
+                                            let (tag, rows_affected) =
+                                                if let Some((tag, affected, invalidates)) =
+                                                    parsed_cc
+                                                {
+                                                    if invalidates {
+                                                        registry.clear_all();
+                                                    }
+                                                    (Some(tag), affected)
+                                                } else {
+                                                    (
+                                                        Some(CommandTagText::from_static(
+                                                            "SELECT 1",
+                                                        )),
+                                                        Some(1),
+                                                    )
+                                                };
+                                            (
+                                                sl,
+                                                QueryCompletion {
+                                                    tag,
+                                                    rows_affected,
+                                                    rows_returned: 1,
+                                                },
+                                                3_usize,
+                                            )
+                                        } else if let Some((c_payload, sl)) =
+                                            match_fused_exec_group_member(cursor, max_frame_payload)
+                                        {
+                                            if sl > coop_bytes {
+                                                break;
+                                            }
+                                            let Some((tag, rows_affected, invalidates)) =
+                                                parse_fused_command_complete(c_payload)
+                                            else {
+                                                break;
+                                            };
+                                            if invalidates {
+                                                registry.clear_all();
+                                            }
+                                            (
+                                                sl,
+                                                QueryCompletion {
+                                                    tag: Some(tag),
+                                                    rows_affected,
+                                                    rows_returned: 0,
+                                                },
+                                                2_usize,
+                                            )
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    UniformResolved::NoData => {
+                                        let Some((c_payload, sl)) = match_fused_exec_group_member(
+                                            cursor,
+                                            max_frame_payload,
+                                        ) else {
+                                            break;
+                                        };
+                                        if sl > coop_bytes {
+                                            break;
+                                        }
+                                        let Some((tag, rows_affected, invalidates)) =
+                                            parse_fused_command_complete(c_payload)
+                                        else {
+                                            break;
+                                        };
+                                        if invalidates {
+                                            registry.clear_all();
+                                        }
+                                        (
+                                            sl,
+                                            QueryCompletion {
+                                                tag: Some(tag),
+                                                rows_affected,
+                                                rows_returned: 0,
+                                            },
+                                            2_usize,
+                                        )
+                                    }
+                                };
+
+                                if coop_bytes != usize::MAX {
+                                    coop_bytes -= step_len;
+                                }
+                                total_consumed += step_len;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += member_frames;
+                                }
+                                let _ = member_frames;
+                                cursor = cursor.get(step_len..).unwrap_or_default();
+                                group_rem -= 1;
+                                phase_opt = if group_rem > 0 {
+                                    Some((PipelinePhase::Bind, group_rem))
+                                } else {
+                                    Some((PipelinePhase::Ready, 0))
+                                };
+                                let _ = ring.advance_head();
+                                let item_idx = head_index;
+                                head_index = head_index.saturating_add(1);
+                                delivered_since_yield = true;
+                                let event = PipelineMemberEvent::Completed(completion);
+                                match visitor.on_member_done(item_idx, event) {
+                                    Ok(PipelineControl::Continue) => {}
+                                    Ok(PipelineControl::StopAdmission) => {
+                                        admission_stopped = true;
+                                    }
+                                    Err(err) => {
+                                        stop = GroupDrainStop::LocalErr(err);
+                                        stop_now = true;
+                                        break;
+                                    }
+                                }
+                                if coop_bytes == 0 {
+                                    stop_now = true;
+                                    break;
+                                }
+                            }
+                            if !stop_now
+                                && phase_opt == Some((PipelinePhase::Ready, 0))
+                                && ring.inflight_len() == 0
+                                && remaining_boundaries > 0
+                                && coop_bytes >= 6
+                                && let Some(status) = match_fused_ready_for_query(cursor)
+                            {
+                                if coop_bytes != usize::MAX {
+                                    coop_bytes -= 6;
+                                }
+                                total_consumed += 6;
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    frames_count += 1;
+                                }
+                                core_guard.observe_ready(status);
+                                remaining_boundaries = remaining_boundaries.saturating_sub(1);
+                                phase_opt = if remaining_boundaries > 0 {
+                                    Some((PipelinePhase::Bind, 1))
+                                } else {
+                                    Some((PipelinePhase::Inactive, 0))
+                                };
+                                stop_now = true;
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            if frames_count > 0 {
+                                crate::diagnostics::frames(frames_count);
+                            }
+                            (total_consumed, stop_now)
+                        },
+                    );
+                    match fast_res {
+                        Ok(stopped) => fused_stopped = stopped,
+                        Err(err) => {
+                            if let Some((phase, n)) = phase_opt {
+                                core_guard.set_group_phase(phase, n);
+                            }
+                            core_guard.remaining_boundaries = remaining_boundaries;
+                            let _ = DropGuard::dismiss(core_guard);
+                            quantum.set_remaining_bytes(coop_bytes);
+                            core.mark_broken();
+                            return Err(err);
+                        }
+                    }
+                }
                 let mut cached_layout: Option<(&RowLayout, bool)> = None;
-                let res = transport.as_transport_mut().drain_buffered_frames(|frame| {
+                let res = if fused_stopped || !transport.as_transport().has_buffered_rx() {
+                    Ok(())
+                } else {
+                    transport.as_transport_mut().drain_buffered_frames(|frame| {
                     let tag = frame.tag;
-                    let quantum_exhausted = if let Some(rem) = coop_remaining.as_mut() {
-                        let units =
-                            crate::scheduler::byte_work_units(frame.payload.len().saturating_add(5));
-                        *rem = rem.saturating_sub(units);
-                        *rem == 0
-                    } else {
-                        false
-                    };
+                    let quantum_exhausted =
+                        crate::scheduler::spend_buffered_frame(&mut coop_bytes, frame.payload.len());
 
                     match (tag, phase_opt) {
-                        (b'D', Some((GroupPhase::Execute | GroupPhase::Inactive, _))) => {
+                        (b'D', Some((PipelinePhase::Execute | PipelinePhase::Inactive, _))) => {
                             let (layout, is_single_col) = if let Some(u) = uniform_layout {
                                 u
                             } else if let Some(c) = cached_layout {
@@ -1851,9 +2821,9 @@ where
                                 DrainAction::Continue
                             }
                         }
-                        (b'2', Some((GroupPhase::Bind | GroupPhase::Inactive, n))) => {
-                            if let Some((GroupPhase::Bind, _)) = phase_opt {
-                                phase_opt = Some((GroupPhase::Execute, n));
+                        (b'2', Some((PipelinePhase::Bind | PipelinePhase::Inactive, n))) => {
+                            if let Some((PipelinePhase::Bind, _)) = phase_opt {
+                                phase_opt = Some((PipelinePhase::Execute, n));
                             }
                             if !frame.payload.is_empty() {
                                 stop = GroupDrainStop::Broken(Error::protocol(
@@ -1873,11 +2843,11 @@ where
                                 DrainAction::Continue
                             }
                         }
-                        (b'C', Some((GroupPhase::Execute, n))) if n >= 1 => {
+                        (b'C', Some((PipelinePhase::Execute, n))) if n >= 1 => {
                             phase_opt = if n > 1 {
-                                Some((GroupPhase::Bind, n - 1))
+                                Some((PipelinePhase::Bind, n - 1))
                             } else {
-                                Some((GroupPhase::Ready, 0))
+                                Some((PipelinePhase::Ready, 0))
                             };
                             let cc = match parse_command_complete(frame.payload) {
                                 Err(err) => {
@@ -1935,12 +2905,12 @@ where
                                 DrainAction::Continue
                             }
                         }
-                        (b'Z', Some((GroupPhase::Ready | GroupPhase::Inactive, _))) => {
-                            if let Some((GroupPhase::Ready, _)) = phase_opt {
+                        (b'Z', Some((PipelinePhase::Ready | PipelinePhase::Inactive, _))) => {
+                            if let Some((PipelinePhase::Ready, _)) = phase_opt {
                                 phase_opt = if remaining_boundaries > 1 {
-                                    Some((GroupPhase::Bind, 1))
+                                    Some((PipelinePhase::Bind, 1))
                                 } else {
-                                    Some((GroupPhase::Inactive, 0))
+                                    Some((PipelinePhase::Inactive, 0))
                                 };
                             }
                             let status = match parse_ready_for_query(frame.payload) {
@@ -2133,8 +3103,9 @@ where
                                 },
                             }
                         }
-                    }
-                });
+                        }
+                    })
+                };
                 if let Some((phase, n)) = phase_opt {
                     core_guard.set_group_phase(phase, n);
                 }
@@ -2142,9 +3113,7 @@ where
                 let _ = DropGuard::dismiss(core_guard);
                 res
             };
-            if let Some(rem) = coop_remaining {
-                quantum.set_cooperative_remaining(rem);
-            }
+            quantum.set_remaining_bytes(coop_bytes);
             if let Err(err) = drain_res {
                 core.mark_broken();
                 return Err(err);
@@ -2158,7 +3127,7 @@ where
                 }
                 GroupDrainStop::Immediate(err) => return Err(err),
                 GroupDrainStop::LocalErr(err) => {
-                    return Err(Box::pin(abort_pipeline(
+                    return Err(abort_pipeline(
                         transport,
                         core,
                         ring,
@@ -2166,7 +3135,7 @@ where
                         member_limits,
                         on_error,
                         &mut quantum,
-                    ))
+                    )
                     .await);
                 }
             }
@@ -2182,7 +3151,7 @@ where
     flush_trailing_sends(transport, core, None).await
 }
 
-#[inline]
+#[inline(always)]
 fn encode_pipeline_request(
     tx: &mut TxRing,
     statement: &PreparedStatement,
@@ -2191,23 +3160,19 @@ fn encode_pipeline_request(
     max_req: usize,
     allow_buffer_full: bool,
 ) -> Result<bool, Error> {
-    let formats: &ResultFormats = &statement.result_formats;
-    let read_offset = tx.tail_read_offset();
-    let buf = tx.stage_mut();
-    let before = buf.len();
-    let res = encode_prepared_bind_execute_staged(
+    let (buf, read_offset) = tx.stage_with_read_offset();
+    let budget = if allow_buffer_full {
+        max_req
+    } else {
+        read_offset.saturating_add(max_req)
+    };
+    statement.validate_and_encode_staged(
         buf,
         allow_buffer_full.then_some(read_offset),
-        &statement.name,
         params,
-        formats,
         with_sync,
-        max_req,
-    );
-    if res.is_err() {
-        buf.truncate(before);
-    }
-    res
+        budget,
+    )
 }
 
 #[inline]
@@ -2221,13 +3186,33 @@ fn publish_per_statement_staged<T: WireTransport>(
     }
     match transport.as_transport_mut().commit_staged() {
         Ok(_) => {
+            let was_idle = core.remaining_boundaries == 0;
             let newly_published = ring.publish_all_staged();
             core.published_query_cycles(newly_published);
+            if was_idle {
+                transport.as_transport_mut().clear_optimistic_recv();
+            }
             Ok(newly_published)
         }
         Err(Error::Busy) => Ok(0),
         Err(err) => Err(err),
     }
+}
+
+#[inline]
+fn scaled_pipeline_drain_limits(
+    member_limits: QueryLimits,
+    remaining_members: usize,
+) -> QueryLimits {
+    let mut drain_limits = member_limits;
+    drain_limits.max_rows = member_limits.max_rows.saturating_mul(remaining_members);
+    drain_limits.max_row_bytes = member_limits
+        .max_row_bytes
+        .saturating_mul(remaining_members);
+    drain_limits.max_control_messages = member_limits
+        .max_control_messages
+        .saturating_mul(remaining_members);
+    drain_limits
 }
 
 #[cold]
@@ -2245,34 +3230,55 @@ async fn abort_pipeline<T: WireTransport>(
     transport.as_transport_mut().discard_staged();
 
     if core.remaining_boundaries == 0 {
-        return primary;
+        if !transport.as_transport().has_unsent() {
+            return primary;
+        }
+        return Box::pin(flush_trailing_sends_with_error(transport, core, primary)).await;
     }
     match on_error {
-        OnError::DrainToReady => {
+        OnError::RecoverExplicitly => {
             let remaining_members = ring.inflight_len().max(core.remaining_boundaries).max(1);
-            let mut drain_limits = member_limits;
-            drain_limits.max_rows = member_limits.max_rows.saturating_mul(remaining_members);
-            drain_limits.max_row_bytes = member_limits
-                .max_row_bytes
-                .saturating_mul(remaining_members);
-            drain_limits.max_control_messages = member_limits
-                .max_control_messages
-                .saturating_mul(remaining_members);
-            match drain_to_ready(transport, core, drain_limits, quantum).await {
-                Ok(()) => primary,
-                Err(cleanup) => {
-                    core.mark_discard_only();
-                    Error::Cleanup {
-                        primary: Box::new(primary),
-                        cleanup: Box::new(cleanup),
-                    }
-                }
-            }
+            core.record_recovery_limits(scaled_pipeline_drain_limits(
+                member_limits,
+                remaining_members,
+            ));
+            primary
         }
-        OnError::RecoverExplicitly => primary,
         OnError::Discard => {
             core.mark_discard_only();
             primary
+        }
+        OnError::DrainToReady => {
+            let remaining_members = ring.inflight_len().max(core.remaining_boundaries).max(1);
+            let drain_limits = scaled_pipeline_drain_limits(member_limits, remaining_members);
+            Box::pin(abort_pipeline_drain(
+                transport,
+                core,
+                primary,
+                drain_limits,
+                quantum,
+            ))
+            .await
+        }
+    }
+}
+
+#[cold]
+async fn abort_pipeline_drain<T: WireTransport>(
+    transport: &mut T,
+    core: &mut ProtocolCore,
+    primary: Error,
+    drain_limits: QueryLimits,
+    quantum: &mut ExecutionQuantum,
+) -> Error {
+    match drain_to_ready(transport, core, drain_limits, quantum).await {
+        Ok(()) => flush_trailing_sends_with_error(transport, core, primary).await,
+        Err(cleanup) => {
+            core.mark_discard_only();
+            Error::Cleanup {
+                primary: Box::new(primary),
+                cleanup: Box::new(cleanup),
+            }
         }
     }
 }
@@ -2281,12 +3287,12 @@ async fn abort_pipeline<T: WireTransport>(
 #[expect(clippy::unwrap_used, reason = "单元测试允许使用 unwrap 校验断言")]
 mod tests {
     use super::*;
-    use crate::{config::StatementLimits, wire::StatementName};
+    use crate::{ResultFormats, config::StatementLimits, wire::StatementName};
 
     fn make_named_stmt(reg: &mut StatementRegistry) -> PreparedStatement {
         let id = reg.allocate_id().unwrap();
         let slot_idx = reg.register(id, 32).unwrap();
-        PreparedStatement {
+        PreparedStatement::build(crate::client::statement::PreparedStatementParts {
             conn_id: reg.conn_id,
             id,
             slot_idx,
@@ -2297,12 +3303,14 @@ mod tests {
             has_rows: false,
             result_formats: ResultFormats::BINARY,
             metadata_bytes: 32,
-        }
+        })
+        .unwrap()
     }
 
     fn make_distinct_stmt(reg: &mut StatementRegistry) -> PreparedStatement {
-        let mut stmt = make_named_stmt(reg);
-        stmt.layout = RowLayout::from_columns(vec![crate::result::Column {
+        let id = reg.allocate_id().unwrap();
+        let slot_idx = reg.register(id, 32).unwrap();
+        let layout = RowLayout::from_columns(vec![crate::result::Column {
             name: "v".into(),
             table_oid: 0,
             column_attr: 0,
@@ -2311,8 +3319,19 @@ mod tests {
             type_modifier: -1,
             format: crate::types::Format::Binary,
         }]);
-        stmt.has_rows = true;
-        stmt
+        PreparedStatement::build(crate::client::statement::PreparedStatementParts {
+            conn_id: reg.conn_id,
+            id,
+            slot_idx,
+            name: StatementName::numbered(id),
+            storage: PreparedStatementStorage::Named,
+            param_oids: crate::client::statement::ParamOids::EMPTY,
+            layout,
+            has_rows: true,
+            result_formats: ResultFormats::BINARY,
+            metadata_bytes: 32,
+        })
+        .unwrap()
     }
 
     #[test]
@@ -2465,22 +3484,23 @@ mod tests {
     #[test]
     fn layout_cache_holds_eight_alternating_statements_and_invalidates_on_generation() {
         assert!(size_of::<LayoutCache>() <= 96);
-        assert_eq!(size_of::<StatementName>(), 26);
+        assert_eq!(size_of::<StatementName>(), 22);
         let mut reg = StatementRegistry::new(7, StatementLimits::standard());
         let stmts: Vec<PreparedStatement> = (0..9).map(|_| make_named_stmt(&mut reg)).collect();
         let mut cache = LayoutCache::default();
         let mut layouts = Vec::new();
 
-        // 8 条不同语句交替解析应全部命中 8 槽内联缓存（next_evict 维持在 8 不再增长）。
+        // 8 条不同无行语句交替解析应全部命中 8 槽内联缓存且零布局表堆分配。
         for round in 0..3 {
             for (idx, stmt) in stmts.iter().take(8).enumerate() {
                 let layout_idx = cache.resolve(&mut reg, stmt, &mut layouts, 16).unwrap();
                 assert_eq!(
-                    layout_idx, 0,
-                    "第 {round} 轮第 {idx} 条语句应复用同一空布局"
+                    layout_idx, NO_DATA_LAYOUT_IDX,
+                    "第 {round} 轮第 {idx} 条语句应直接映射至免分配 NoData 哨兵"
                 );
             }
         }
+        assert_eq!(layouts.capacity(), 0);
         assert_eq!(cache.next_evict, 8);
 
         // 第 9 条语句触发环形替换。

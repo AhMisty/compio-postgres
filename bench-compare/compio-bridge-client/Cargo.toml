@@ -1,0 +1,24 @@
+[package]
+name = "compare-compio-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "compio 应用协程经有界通道桥接后台 tokio-postgres 运行时的对照客户端，不随 crate 发布"
+
+[features]
+alloc-stats = ["bench-common/alloc-stats"]
+
+[dependencies]
+bench-common = { workspace = true, features = ["pqc-tls"] }
+compio = { workspace = true, features = ["runtime"] }
+futures-util = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio-postgres = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+compio = { workspace = true, features = ["io-uring"] }
+
+[lints]
+workspace = true

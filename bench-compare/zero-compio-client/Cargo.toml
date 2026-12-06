@@ -1,0 +1,23 @@
+[package]
+name = "compare-zero-compio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "zero-postgres (compio 后端) 对照基准客户端，不随 crate 发布"
+
+[features]
+alloc-stats = ["bench-common/alloc-stats"]
+tls = ["bench-common/pqc-tls", "dep:rustls", "zero-postgres/compio-tls"]
+
+[dependencies]
+bench-common = { workspace = true }
+compio = { workspace = true, features = ["runtime", "time"] }
+rustls = { workspace = true, optional = true }
+zero-postgres = { workspace = true, features = ["compio"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+compio = { workspace = true, features = ["io-uring"] }
+
+[lints]
+workspace = true

@@ -33,7 +33,8 @@ HERE = Path(__file__).resolve().parent
 PHASE_KEYS = ("CONFIGS", "ROUNDS", "SECONDS", "WARMUP", "CONNECTIONS", "WORKERS", "MIN_SAMPLES")
 ENV_KEYS = ("MIN_SAMPLES", "MAX_SECONDS", "COPY_IN_ROWS", "COPY_OUT_ROWS", "COPY_IN_SEGMENT_BATCHES", "WRITE_ROWS")
 OPTIONAL_ENV_KEYS = ("CPG_UNIX_PATH", "CPG_DB_CPUS")
-FIXTURE_ROWS = {"copy_in": "COPY_IN_ROWS", "copy_out": "COPY_OUT_ROWS", "write": "WRITE_ROWS"}
+FIXTURE_ROWS = {"copy_in": "COPY_IN_ROWS", "copy_out": "COPY_OUT_ROWS", "write": "WRITE_ROWS", "tx_pipeline": "WRITE_ROWS"}
+MAX_BUDGET_MINUTES = 600
 HEADER = re.compile(r"=== 阶段 (\w+) \(workload=(\w+) rounds=(\d+) sec=(\d+)s conns=(\d+) workers=(\d+) cpus=([\d,-]+) min_samples=(\d+|auto)\)")
 UNIT = re.compile(r"DRY_RUN：CPG_CLIENT_MODE=([a-z0-9-]+) CPG_CONCURRENCY=(\d+) taskset -c [\d,-]+ .+ (\d+) (\d+) (\d+) (\d+)$")
 
@@ -113,7 +114,8 @@ def plan_rounds(plan):
 def environment(plan, binaries):
     excluded = control_names() | {"PHASES", "PHASE", "ORDER_SEED", "CLIENT_CPUS", "ROUNDS", "ALLOC_TIMESERIES",
                                   "OUT_DIR", "BIN_DIR", "DRY_RUN", "CPG_HISTOGRAM_PATH", "CPG_HEAP_TRACE_PATH",
-                                  "CPG_COPY_IN_SEGMENT", "CPG_RECEIVE_MULTI", "CPG_PILOT_DB_CONDITIONS"}
+                                  "CPG_COPY_IN_SEGMENT", "CPG_RECEIVE_MULTI", "CPG_PILOT_DB_CONDITIONS",
+                                  "CPG_CAPTURE_PING"}
     env = {k: v for k, v in os.environ.items() if k not in excluded}
     env.update(plan["overrides"], PHASES=",".join(plan["phases"]), ORDER_SEED=plan["seed"], ROUNDS=str(plan_rounds(plan)),
                CLIENT_CPUS=plan["cpus"], ALLOC_TIMESERIES=str(int(plan["mode"] == "allocations")),
@@ -197,9 +199,18 @@ def dry_schedule(plan, binary, settings=None):
 
 def apply_choices(plan, binary, files):
     """读入独立 pilot 的选择，不接收其观测。按新的实际 K 分组后重新生成反序轮次。"""
+    import pilot
+
     by_phase = {}
     choices = {}
     overrides = dict(plan["overrides"])
+    expected_pilot_method = pilot.method()
+    expected_transport = "unix" if overrides.get("CPG_UNIX_PATH", "").strip() else "tcp"
+    plan_db_cpus = (
+        topology.cpu_list(overrides["CPG_DB_CPUS"])
+        if expected_transport == "unix" and overrides.get("CPG_DB_CPUS", "").strip()
+        else None
+    )
     for file in files:
         with file.open("rb") as source:
             contents = source.read()
@@ -210,8 +221,25 @@ def apply_choices(plan, binary, files):
         require(choice.get("source_sha256") == plan["source"] and choice.get("method_sha256") == plan["method"]
                 and re.fullmatch(r"[a-f0-9]{64}", choice.get("pilot_plan_sha256", "")),
                 "pilot 选择属于不同源码、正式方法或缺少独立的 pilot 计划摘要")
+        if "pilot_method_sha256" in choice or choice["format"] == 2:
+            require(choice.get("pilot_method_sha256") == expected_pilot_method, "pilot 选择的短测方法摘要不符")
         if "cpus" in choice:
             require(choice["cpus"] == plan["cpus"], "pilot 与正式测量使用不同的客户端 CPU")
+        if "transport" in choice:
+            require(choice["transport"] in ("tcp", "unix") and choice["transport"] == expected_transport,
+                    "pilot 选择与正式计划属于不同传输赛道")
+            raw_choice_db_cpus = choice.get("db_cpus")
+            if expected_transport == "unix":
+                require(isinstance(raw_choice_db_cpus, str) and bool(raw_choice_db_cpus.strip())
+                        and plan_db_cpus is not None,
+                        "同机 Unix 域套接字选择缺少数据库 CPU 集合")
+                try:
+                    choice_db_cpus = topology.cpu_list(raw_choice_db_cpus.strip())
+                except ValueError as error:
+                    raise ValueError("pilot 选择中的数据库 CPU 列表无效") from error
+                require(choice_db_cpus == plan_db_cpus, "pilot 选择与正式计划的同机数据库 CPU 集合不一致")
+            else:
+                require(raw_choice_db_cpus in (None, ""), "TCP 赛道的选择不应携带同机数据库 CPU 集合")
         if "mode" in choice:
             require(choice["mode"] in {"native", plan["mode"]}, "选择文件来自其他构建模式")
             if choice["mode"] == "allocations":
@@ -222,11 +250,13 @@ def apply_choices(plan, binary, files):
             if choice.get("mode", "native") == plan["mode"] and "build" in plan:
                 require(choice["build_sha256"] == plan["build"], f"pilot 与正式 {plan['mode']} 二进制不同")
         conditions = {}
+        if "pilot_method_sha256" in choice:
+            conditions["pilot_method_sha256"] = choice["pilot_method_sha256"]
         if choice["format"] == 2:
             require(choice.get("cpus") == plan["cpus"] and choice.get("mode") in {"native", plan["mode"]}, "pilot 缺少客户端核或构建模式")
             for key in ("db_conditions_sha256", "db_observation_target", "pilot_evidence_sha256", "build_sha256"):
                 require(re.fullmatch(r"[a-f0-9]{64}", choice.get(key, "")), "pilot 环境、证据或构建摘要无效")
-            conditions = {key: choice[key] for key in ("db_conditions_sha256", "db_observation_target", "pilot_evidence_sha256")}
+            conditions.update({key: choice[key] for key in ("db_conditions_sha256", "db_observation_target", "pilot_evidence_sha256")})
             setting = FIXTURE_ROWS.get(phase)
             rows = choice.get("workload_settings")
             require(isinstance(rows, dict) and rows.keys() == ({setting} if setting else set()), "pilot 夹具参数与阶段不符")
@@ -279,9 +309,29 @@ def apply_choices(plan, binary, files):
     plan["overrides"] = overrides
 
 
-def budget_steps(plan, files, minutes, reserve):
-    """用同构建短测的较慢轮预估单元成本，为同一工作负载的可比组冻结共同样本数。"""
-    require(minutes > 0 and 0 <= reserve < 100, "预算分钟数或预留百分比无效")
+def is_high_throughput_tail_step(step):
+    """判定是否属于须冲刺 N >= 10^8 极深分位的高吞吐数据路径。"""
+    phase, depth = step["phase"], step["depth"]
+    return (
+        (phase in ("read", "group_batch", "tls") and depth >= 64)
+        or (phase == "concurrency" and depth > 1)
+        or phase in ("tx_pipeline", "copy_in", "copy_out")
+    )
+
+
+def budget_steps(
+    plan,
+    files,
+    minutes,
+    reserve,
+    max_samples=summarize.FULL_TAIL_SAMPLES,
+    quota_policy="group",
+):
+    """用同构建短测的较慢轮预估单元成本，按 group（同组等额）或 tiered（高吞吐冲刺 10^8 + 同组等时长）冻结样本数。"""
+    require(0 < minutes <= MAX_BUDGET_MINUTES and 0 <= reserve < 100,
+            f"预算分钟数须在 1..={MAX_BUDGET_MINUTES} 之间且预留百分比须在 0..100 之间")
+    require(max_samples >= summarize.MIN_SAMPLES, "预算单轮样本上限不得低于准入门槛")
+    require(quota_policy in ("group", "tiered"), "配额策略须为 group 或 tiered")
     records = {choice["phase"]: choice for choice in map(read_json, files)}
     require(set(records) == set(plan["phases"]), "预算需要所有阶段的选参和本模式短测")
     require(
@@ -304,9 +354,11 @@ def budget_steps(plan, files, minutes, reserve):
         require(active > 0 and rate > 0 and setup >= 0 and warmup >= 0, "短测速率和准备时长无效")
         segment = 1
         if step["phase"] == "copy_in":
-            segment = int(plan["overrides"].get("COPY_IN_SEGMENT_BATCHES", 10000))
-            require(timing.get("segment_batches") == timing.get("warmup_batches") == segment,
+            segment_batches = int(plan["overrides"].get("COPY_IN_SEGMENT_BATCHES", 10000))
+            copy_in_rows = int(plan["overrides"].get("COPY_IN_ROWS", 1000))
+            require(timing.get("segment_batches") == timing.get("warmup_batches") == segment_batches,
                     "COPY 估时要求短测和正式测量使用等长的预热段和计时段")
+            segment = segment_batches * copy_in_rows
         else:
             setup += max(0, step["warmup"] - warmup)
         # 除去预热、清理及段间维护后，还须满足正式窗口的最短有效业务时长。
@@ -314,11 +366,78 @@ def budget_steps(plan, files, minutes, reserve):
         key = (step["phase"], step["depth"], step["concurrency"] if step["phase"] == "concurrency" else 0)
         groups[key].append((step, rate, setup, segment, minimum))
 
+    if quota_policy == "tiered":
+        def step_quota(step, rate, segment, minimum, extra, high_tp_cap_s):
+            if plan["mode"] == "allocations":
+                return (minimum + segment - 1) // segment * segment
+            if is_high_throughput_tail_step(step):
+                full_target = (max_samples + segment - 1) // segment * segment
+                if high_tp_cap_s > 0 and full_target / rate <= high_tp_cap_s:
+                    return max(full_target, (minimum + segment - 1) // segment * segment)
+            window_quota = max(summarize.MIN_SAMPLES, math.floor(rate * extra / segment) * segment)
+            target = min(max_samples, window_quota)
+            return max(target, (minimum + segment - 1) // segment * segment)
+
+        def forecast_tiered(extra, high_tp_cap_s, freeze=False):
+            by_phase = defaultdict(float)
+            for entries in groups.values():
+                # 串行可比组共享同组可达到的等时长样本，无人工低上限；高吞吐路径对可按时跑完 10^8 的适配器优先锁定 >= 10^8。
+                is_high = is_high_throughput_tail_step(entries[0][0])
+                if plan["mode"] != "allocations" and not is_high:
+                    group_quota = min(
+                        max_samples,
+                        min(
+                            max(summarize.MIN_SAMPLES, math.floor(rate * extra / segment) * segment)
+                            for _, rate, _, segment, _ in entries
+                        ),
+                    )
+                    for step, rate, setup, segment, minimum in entries:
+                        count = (max(group_quota, minimum) + segment - 1) // segment * segment
+                        by_phase[step["phase"]] += setup + count / rate
+                        if freeze:
+                            step["minimum"] = group_quota
+                else:
+                    for step, rate, setup, segment, minimum in entries:
+                        quota = step_quota(step, rate, segment, minimum, extra, high_tp_cap_s)
+                        by_phase[step["phase"]] += setup + quota / rate
+                        if freeze:
+                            step["minimum"] = quota
+            return by_phase
+
+        base = sum(forecast_tiered(0.0, 0.0).values())
+        require(base <= usable_seconds,
+                f"全部预热、重置及最短测量窗口预计至少 {base / 60:.1f} 分钟，可用 {usable_seconds / 60:.1f} 分钟")
+        if plan["mode"] == "allocations":
+            by_phase = forecast_tiered(0.0, 0.0, freeze=True)
+            estimate = sum(by_phase.values())
+            return dict(minutes=minutes, reserve_percent=reserve, max_samples=max_samples,
+                        quota_policy=quota_policy, estimated_seconds=round(estimate, 1),
+                        by_phase_seconds={k: round(v, 1) for k, v in by_phase.items()})
+
+        best_cap_s = 0.0
+        for candidate_cap in (300.0, 240.0, 180.0, 150.0, 120.0, 90.0, 60.0, 45.0, 30.0, 20.0):
+            if sum(forecast_tiered(0.0, candidate_cap).values()) <= usable_seconds:
+                best_cap_s = candidate_cap
+                break
+        low, high = 0.0, usable_seconds
+        for _ in range(40):
+            middle = (low + high) / 2
+            if sum(forecast_tiered(middle, best_cap_s).values()) <= usable_seconds:
+                low = middle
+            else:
+                high = middle
+        by_phase = forecast_tiered(low, best_cap_s, freeze=True)
+        estimate = sum(by_phase.values())
+        return dict(minutes=minutes, reserve_percent=reserve, max_samples=max_samples,
+                    quota_policy=quota_policy, high_throughput_cap_seconds=best_cap_s,
+                    estimated_seconds=round(estimate, 1),
+                    by_phase_seconds={k: round(v, 1) for k, v in by_phase.items()})
+
     def forecast(extra, freeze=False):
         by_phase = defaultdict(float)
         for entries in groups.values():
             # 给每个可比组同样的额外采样时长，以较慢客户端可完成的数量确定组内共同配额。
-            quota = min(summarize.FULL_TAIL_SAMPLES, min(
+            quota = min(max_samples, min(
                 max(summarize.MIN_SAMPLES, math.floor(rate * extra / segment) * segment)
                 for _, rate, _, segment, _ in entries))
             for step, rate, setup, segment, minimum in entries:
@@ -340,7 +459,8 @@ def budget_steps(plan, files, minutes, reserve):
             high = middle
     by_phase = forecast(low, freeze=True)
     estimate = sum(by_phase.values())
-    return dict(minutes=minutes, reserve_percent=reserve, estimated_seconds=round(estimate, 1),
+    return dict(minutes=minutes, reserve_percent=reserve, max_samples=max_samples,
+                quota_policy=quota_policy, estimated_seconds=round(estimate, 1),
                 by_phase_seconds={k: round(v, 1) for k, v in by_phase.items()})
 
 
@@ -371,7 +491,17 @@ def init(args):
             except ValueError:
                 valid = False
         elif key == "CPG_DB_CPUS":
-            valid = bool(re.fullmatch(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*", value))
+            try:
+                db_cpus = topology.cpu_list(value)
+            except ValueError:
+                valid = False
+            else:
+                valid = bool(db_cpus)
+                if valid:
+                    require(
+                        set(pair).isdisjoint(db_cpus) and len(db_cpus) >= len(pair) * 2,
+                        "同机 Unix 域套接字的客户端与数据库 CPU 重叠或数据库核数不足客户端的 2 倍",
+                    )
         elif key.endswith("_CONFIGS"):
             valid = bool(re.fullmatch(r"[a-z0-9,:-]+", value))
         elif key == "MIN_SAMPLES" or key.endswith("_MIN_SAMPLES"):
@@ -394,7 +524,9 @@ def init(args):
         apply_choices(plan, binary, args.choices)
     require(not args.hard_deadline or args.budget_minutes is not None, "硬期限需要明确的墙钟预算")
     if args.budget_minutes is not None:
-        plan["budget"] = budget_steps(plan, args.choices, args.budget_minutes, args.reserve_percent)
+        plan["budget"] = budget_steps(
+            plan, args.choices, args.budget_minutes, args.reserve_percent, args.max_samples, args.quota_policy
+        )
         plan["budget"]["hard_deadline"] = args.hard_deadline
     if args.dry_run:
         return {"units": len(plan["steps"]), "budget": plan.get("budget"), "by_phase": dict(Counter(s["phase"] for s in plan["steps"])),
@@ -562,6 +694,8 @@ def run_unit(root, work, binary, retry):
         env.update({f"{prefix(phase)}_{key}": str(value) for key, value in configuration.items()})
         env.update(PHASES=phase, DRY_RUN="0", OUT_DIR=(path / "run").as_posix(),
                    ORDER_SEED=plan["seed"], MIN_SAMPLES=str(step["minimum"]))
+        if step["index"] > 1:
+            env["CPG_CAPTURE_PING"] = "0"
         require(not plan["require_paired"] or env.get("CPG_DIAG_CLIENT_CGROUP"), "配对诊断计划缺少专用客户端 cgroup")
         deadline_ms = None
         if plan.get("budget", {}).get("hard_deadline"):
@@ -732,12 +866,9 @@ def verify_unit(stores, plan, receipt):
     return path
 
 
-def assemble(root, phase, stores, destination):
-    plan, identity, receipts, _, _ = state(root)
-    steps = [s for s in plan["steps"] if s["phase"] == phase]
-    data = [r for r in receipts if r["phase"] == phase]
-    require(steps and len(steps) == len(data), "阶段尚未全部签收")
-    require(not destination.exists(), "请指定全新的汇总目录")
+def _assemble_phase(p, steps, data, stores, plan, out):
+    from campaign_derived import write_diagnostics
+
     groups = defaultdict(list)
     paths = {}
     for step, r in zip(steps, data, strict=True):
@@ -746,56 +877,120 @@ def assemble(root, phase, stores, destination):
         entry = r["entry"] | {"round": r["round"], "campaign_index": r["index"]}
         key = (entry["workload"], entry["client"], int(entry["inflight"]), int(entry["concurrency"]))
         groups[key].append(entry)
+    with (out / f"all-{p}.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=summarize.CSV_HEADER)
+        writer.writeheader()
+        writer.writerows(r["row"] for r in data)
+    summaries = summarize.summarize_groups(groups)
+    summarize.write_summary(summaries, out / f"summary-{p}.csv", p, int(data[0]["settings"]["COPY_OUT_ROWS"]),
+                            copy_in_rows=int(data[0]["settings"]["COPY_IN_ROWS"]))
+    warnings = ["至少一轮触及数据库 CPU 预算阈值，详见 db_saturated 列。"] if any(s["db_saturated"] for s in summaries) else []
+    summarize.write_tables(summaries, warnings, "逐单元使用各自实测时钟锚点", out / f"tables-{p}.md", p)
+
+    client_rank = {c: i for i, c in enumerate(summarize.CLIENT_ORDER)}
+
+    def representative():
+        for _, entries in sorted(
+            groups.items(),
+            key=lambda item: (
+                item[0][0],
+                client_rank.get(item[0][1], len(summarize.CLIENT_ORDER)),
+                item[0][2],
+                item[0][3],
+            ),
+        ):
+            chosen = sorted(entries, key=lambda e: e["rate"])[len(entries) // 2]
+            with campaign_bundle.member(paths[chosen["campaign_index"]], "resources/timeseries.csv") as handle:
+                text = io.TextIOWrapper(handle, encoding="utf-8", newline="")
+                for row in csv.DictReader(text):
+                    yield row | {"round": chosen["round"]}
+
+    summarize.write_timeseries(representative(), out / f"timeseries-{p}.csv")
+    write_diagnostics(data, paths, p, out)
+    return paths
+
+
+def _write_ledger_tables(data, out, suffix):
+    with (out / f"execution-order{suffix}.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["index", "round", "spec", "connections", "workers", "inflight", "concurrency",
+                         "started_unix_ms", "finished_unix_ms", "ticket", "bundle_sha256", "archive_bytes",
+                         "prior_attempts", "process_termination", "exit_code"])
+        for r in data:
+            row = r["row"]
+            exit_info = r["process_exit"] or {}
+            writer.writerow([r["index"], r["round"], r["spec"], row["connections"], row["workers"],
+                             row["inflight"], row["concurrency"], row["started_unix_ms"], row["finished_unix_ms"],
+                             r["ticket"], r["bundle_sha256"], r["bundle_bytes"], len(r["prior_attempts"]),
+                             exit_info.get("termination", "exit_receipt_unavailable"), exit_info.get("code")])
+    with (out / f"prior-attempts{suffix}.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["index", "round", "spec", "ticket", "state", "observed_ms", "reason", "exit_code", "termination"])
+        for r in data:
+            for attempt in r["prior_attempts"]:
+                exit_info = attempt["exit"] or {}
+                writer.writerow([r["index"], r["round"], r["spec"], attempt["ticket"], attempt["status"],
+                                 attempt["observed_ms"], attempt.get("reason"), exit_info.get("code"), exit_info.get("termination")])
+
+
+def assemble(root, phase, stores, destination):
+    plan, identity, receipts, _, _ = state(root)
+    if phase is not None:
+        steps = [s for s in plan["steps"] if s["phase"] == phase]
+        data = [r for r in receipts if r["phase"] == phase]
+        require(steps and len(steps) == len(data), "阶段尚未全部签收")
+        selected_phases = [phase]
+        phase_batches = [(phase, steps, data)]
+    else:
+        selected_phases = []
+        phase_batches = []
+        for p in plan["phases"]:
+            p_steps = [s for s in plan["steps"] if s["phase"] == p]
+            p_data = [r for r in receipts if r["phase"] == p]
+            if p_steps and len(p_steps) == len(p_data):
+                selected_phases.append(p)
+                phase_batches.append((p, p_steps, p_data))
+        require(selected_phases, "尚无已完整签收的阶段可供归并")
+    require(not destination.exists(), "请指定全新的汇总目录")
+    all_data = [r for _, _, p_data in phase_batches for r in p_data]
+    require(all(r["conditions"] == all_data[0]["conditions"] for r in all_data), "跨阶段运行条件不一致")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         out = Path(temp) / "results"
         out.mkdir()
-        with (out / f"all-{phase}.csv").open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=summarize.CSV_HEADER)
-            writer.writeheader()
-            writer.writerows(r["row"] for r in data)
-        summaries = summarize.summarize_groups(groups)
-        summarize.write_summary(summaries, out / f"summary-{phase}.csv", phase, int(data[0]["settings"]["COPY_OUT_ROWS"]))
-        warnings = ["至少一轮触及数据库 CPU 预算阈值，详见 db_saturated 列。"] if any(s["db_saturated"] for s in summaries) else []
-        summarize.write_tables(summaries, warnings, "逐单元使用各自实测时钟锚点", out / f"tables-{phase}.md", phase)
-
-        def representative():
-            for entries in groups.values():
-                chosen = sorted(entries, key=lambda e:e["rate"])[len(entries) // 2]
-                with campaign_bundle.member(paths[chosen["campaign_index"]], "resources/timeseries.csv") as handle:
-                    text = io.TextIOWrapper(handle, encoding="utf-8", newline="")
-                    for row in csv.DictReader(text):
-                        yield row | {"round": chosen["round"]}
-        summarize.write_timeseries(representative(), out / f"timeseries-{phase}.csv")
-        from campaign_derived import write_diagnostics
-        write_diagnostics(data, paths, phase, out)
-        with (out / "execution-order.csv").open("w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["index", "round", "spec", "connections", "workers", "inflight", "concurrency",
-                             "started_unix_ms", "finished_unix_ms", "ticket", "bundle_sha256", "archive_bytes",
-                             "prior_attempts", "process_termination", "exit_code"])
-            for r in data:
-                row = r["row"]
-                exit_info = r["process_exit"] or {}
-                writer.writerow([r["index"], r["round"], r["spec"], row["connections"], row["workers"],
-                                 row["inflight"], row["concurrency"], row["started_unix_ms"], row["finished_unix_ms"],
-                                 r["ticket"], r["bundle_sha256"], r["bundle_bytes"], len(r["prior_attempts"]),
-                                 exit_info.get("termination", "exit_receipt_unavailable"), exit_info.get("code")])
-        with (out / "prior-attempts.csv").open("w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["index", "round", "spec", "ticket", "state", "observed_ms", "reason", "exit_code", "termination"])
-            for r in data:
-                for attempt in r["prior_attempts"]:
-                    exit_info = attempt["exit"] or {}
-                    writer.writerow([r["index"], r["round"], r["spec"], attempt["ticket"], attempt["status"],
-                                     attempt["observed_ms"], attempt.get("reason"), exit_info.get("code"), exit_info.get("termination")])
-        atomic_json(out / "campaign.json", dict(format=1, plan_sha256=identity, campaign=plan["campaign"], phase=phase,
-                                               source=plan["source"], method=plan["method"], build=plan["build"],
-                                               mode=plan["mode"], units=len(data), conditions=data[0]["conditions"],
-                                               choice_source=plan.get("choices", {}).get(phase), last_receipt_sha256=digest(data[-1])))
+        first_bundle = None
+        for p, p_steps, p_data in phase_batches:
+            paths = _assemble_phase(p, p_steps, p_data, stores, plan, out)
+            if first_bundle is None:
+                first_bundle = paths[p_data[0]["index"]]
+            _write_ledger_tables(p_data, out, "" if phase is not None else f"-{p}")
+        with campaign_bundle.member(first_bundle, "run/build-info.json") as stream:
+            build_data = json.load(stream)
+        build_info.validate_info(build_data)
+        require(digest(build_data) == plan["build"] and build_data["mode"] == plan["mode"]
+                and build_data["source_sha256"] == plan["source"], "包内构建清单与计划不符")
+        atomic_json(out / "build-info.json", build_data)
+        campaign_meta = dict(
+            format=1, plan_sha256=identity, campaign=plan["campaign"],
+            source=plan["source"], method=plan["method"], build=plan["build"],
+            mode=plan["mode"], transport="unix" if "CPG_UNIX_PATH" in plan["overrides"] else "tcp",
+            units=len(all_data), conditions=all_data[0]["conditions"],
+            last_receipt_sha256=digest(all_data[-1]),
+        )
+        if phase is not None:
+            campaign_meta["phase"] = phase
+            campaign_meta["choice_source"] = plan.get("choices", {}).get(phase)
+        else:
+            campaign_meta["phases"] = selected_phases
+            campaign_meta["choice_sources"] = {
+                p: plan["choices"][p] for p in selected_phases if p in plan.get("choices", {})
+            }
+        atomic_json(out / "campaign.json", campaign_meta)
         campaign_bundle.publish_directory(out, destination)
         campaign_bundle.sync_directory(destination.parent)
-    return dict(status="assembled", phase=phase, units=len(data), output=str(destination))
+    if phase is not None:
+        return dict(status="assembled", phase=phase, units=len(all_data), output=str(destination))
+    return dict(status="assembled", phases=selected_phases, units=len(all_data), output=str(destination))
 
 
 def rebuild(root, stores, campaign_id, expected_plan, expected_tip, recover_tail=False):
@@ -909,7 +1104,9 @@ def main(argv=None):
             cmd.add_argument("--dry-run", action="store_true", help="只验证和列举实际单元，不建计划或读取二进制")
             cmd.add_argument("--expected-source", help="要求匹配的完整源码 SHA-256")
             cmd.add_argument("--expected-method", help="要求匹配的完整方法 SHA-256")
-            cmd.add_argument("--budget-minutes", type=int, help="本构建模式全部正式单元共享的墙钟目标（分钟）")
+            cmd.add_argument("--budget-minutes", type=int, help=f"本构建模式全部正式单元共享的墙钟目标（分钟，上限 {MAX_BUDGET_MINUTES}）")
+            cmd.add_argument("--max-samples", type=int, default=summarize.FULL_TAIL_SAMPLES, help="预算自动选样时的单轮样本上限")
+            cmd.add_argument("--quota-policy", choices=["group", "tiered"], default="tiered", help="预算样本分配策略：tiered（默认，高吞吐冲刺 10^8）或 group（同组等额）")
             cmd.add_argument("--hard-deadline", action="store_true", help="预算到期时停止发压，保留未完成轮次的状态")
             cmd.add_argument("--reserve-percent", type=int, default=20, help="为封存、探针与波动预留的预算百分比")
             cmd.add_argument("--choices", type=Path, action="append", default=[], help="该阶段预先冻结的逐配置 pilot 选择，可重复")
@@ -933,7 +1130,7 @@ def main(argv=None):
         if name in ("assemble", "restore"):
             cmd.add_argument("--output", type=Path, required=True, help="还原或归并输出目录")
         if name == "assemble":
-            cmd.add_argument("--phase", choices=tuning.PHASES, required=True, help="要归并的基准阶段名")
+            cmd.add_argument("--phase", choices=tuning.PHASES, help="要归并的基准阶段名；省略时归并全部已签收完成的阶段")
         if name == "rebuild":
             cmd.add_argument("--campaign-id", required=True, help="计划唯一标识")
             cmd.add_argument("--plan-sha256", required=True, help="冻结计划 SHA-256")

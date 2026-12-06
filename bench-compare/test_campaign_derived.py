@@ -55,7 +55,7 @@ class CampaignDerivedTests(unittest.TestCase):
             files.append(("resources/" + p.name, p))
         if not files:
             p = work / "fixture"
-            p.write_text("fixture")
+            p.write_text("fixture", encoding="utf-8")
             files.append(("run/fixture", p))
         path = self.root / f"{r['index']}.tar.gz"
         campaign_bundle.pack(path, {"index":r["index"]}, files)
@@ -145,13 +145,14 @@ class CampaignDerivedTests(unittest.TestCase):
     def test_group_batch_and_explicit_task_count_use_their_own_identity(self):
         for index, phase, workload, spec, tasks in [
                 (9,"group_batch","read","compio-group:8",16),
+                (10,"tx_pipeline","write","compio-tx-pipeline:1",2),
                 (11,"concurrency","concurrency","tokio-mux:8:64",64)]:
             r = receipt(index, 2, client=spec.split(":")[0], mode="native", paired=False, detail=False)
             r.update(phase=phase, spec=spec)
             for source in (r["entry"], r["row"]):
-                source.update(workload=workload, inflight="8", concurrency=str(tasks))
+                source.update(workload=workload, inflight=spec.split(":")[1], concurrency=str(tasks))
             derived.write_diagnostics([r], {index:self.bundle(r,{})}, phase, self.out)
-            with (self.out / f"diagnostics-coverage-{phase}.csv").open() as f:
+            with (self.out / f"diagnostics-coverage-{phase}.csv").open(encoding="utf-8", newline="") as f:
                 self.assertEqual(next(csv.DictReader(f))["spec"], spec)
 
 

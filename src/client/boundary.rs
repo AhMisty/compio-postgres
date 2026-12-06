@@ -21,6 +21,7 @@ use crate::{
 };
 
 /// 连接当前是否可安全复用的权威三态判定。
+#[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReuseState {
     /// 协议处于完整空闲边界（无未消费响应、无未发字节、无活跃事务/子对象），可直接复用。
@@ -72,6 +73,10 @@ enum QueryResponse {
     PrepareParameters,
     PrepareLayout,
     PrepareReady,
+    PrepareLayoutThenClose,
+    PrepareReadyThenClose,
+    CopyBind,
+    CopyExecute,
     Copy(CopyResponse),
     Bind(usize),
     Execute(usize),
@@ -82,22 +87,31 @@ enum QueryResponse {
     Ready,
 }
 
-/// 单语句流水线热排空循环的 1 字节紧凑寄存器相位。
+/// 预备查询与流水线热排空循环共享的 1 字节紧凑寄存器相位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PerStmtPhase {
+pub(super) enum PipelinePhase {
     Bind,
     Execute,
     Ready,
     Inactive,
 }
 
-/// 组流水线热排空循环的 1 字节紧凑寄存器相位。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GroupPhase {
-    Bind,
-    Execute,
-    Ready,
-    Inactive,
+/// 连接内复用的流水线在途追踪环与列布局驻留表（独立装箱，借出与归还仅移动 8 字节指针）。
+#[derive(Debug)]
+pub(super) struct PipelineCaches {
+    pub(super) ring: InflightRing,
+    pub(super) layouts: Vec<Option<RowLayout>>,
+    generation: u64,
+}
+
+impl PipelineCaches {
+    const fn new() -> Self {
+        Self {
+            ring: InflightRing::new(),
+            layouts: Vec::new(),
+            generation: 0,
+        }
+    }
 }
 
 /// 连接冷态协议元数据（建连时一次性装箱，使热路径 [`ProtocolCore`] 核心字段紧致落入单个缓存行）。
@@ -105,15 +119,12 @@ pub(super) enum GroupPhase {
 struct ProtocolCold {
     server_info: ServerInfo,
     parameter_budget: ParameterBudget,
-    management_control_limit: usize,
     notifications: VecDeque<Notification>,
     notification_policy: NotificationPolicy,
-    /// 连接内复用的 2 字节/槽定长流水线在途追踪环，消除每次 `pipeline_window` 的堆分配。
-    pipeline_ring: InflightRing,
-    /// 连接内复用的流水线列布局驻留表，避免逐条请求与跨次流水线重复克隆 `RowLayout` 原子引用计数。
-    pipeline_layouts: Vec<Option<RowLayout>>,
-    /// 与 [`Self::pipeline_layouts`] 绑定的注册表代次，代次变化时自动失效重建。
-    pipeline_layouts_generation: u64,
+    /// 连接内复用的流水线在途追踪环与列布局驻留表（建连时一次性装箱，避免跨 Future 搬移大结构体）。
+    pipeline_caches: Option<Box<PipelineCaches>>,
+    /// `OnError::RecoverExplicitly` 挂起或自定义限额流提前丢弃时保留的排空限额下界。
+    recovery_limits: Option<QueryLimits>,
 }
 
 /// 跨查询/流水线/事务/COPY 共享的连接核心协议状态（严格控制在单个 64 字节缓存行内）。
@@ -130,6 +141,7 @@ pub(crate) struct ProtocolCore {
     pub(crate) discard_only: bool,
     /// 在没有注册表借用的响应排空或游标操作中收到了服务端清空全部语句的确认。
     pub(super) statements_invalidated: bool,
+    has_recovery_limits: bool,
     cold: Box<ProtocolCold>,
 }
 
@@ -154,48 +166,40 @@ impl ProtocolCore {
             broken: false,
             discard_only: false,
             statements_invalidated: false,
+            has_recovery_limits: false,
             cold: Box::new(ProtocolCold {
                 server_info,
                 parameter_budget,
-                management_control_limit: options.query_limits.max_control_messages,
                 notifications: VecDeque::new(),
                 notification_policy: options.notification_policy,
-                pipeline_ring: InflightRing::empty(),
-                pipeline_layouts: Vec::new(),
-                pipeline_layouts_generation: 0,
+                pipeline_caches: Some(Box::new(PipelineCaches::new())),
+                recovery_limits: None,
             }),
         }
     }
 
     #[inline]
-    pub(super) fn take_pipeline_caches(
-        &mut self,
-        current_gen: u64,
-    ) -> (InflightRing, Vec<Option<RowLayout>>) {
-        let cold = &mut *self.cold;
-        let ring = std::mem::replace(&mut cold.pipeline_ring, InflightRing::empty());
-        let mut layouts = std::mem::take(&mut cold.pipeline_layouts);
-        if cold.pipeline_layouts_generation != current_gen || layouts.len() > 64 {
-            layouts.clear();
-            cold.pipeline_layouts_generation = current_gen;
+    pub(super) fn take_pipeline_caches(&mut self, current_gen: u64) -> Box<PipelineCaches> {
+        let mut caches = self
+            .cold
+            .pipeline_caches
+            .take()
+            .unwrap_or_else(|| Box::new(PipelineCaches::new()));
+        if caches.generation != current_gen || caches.layouts.len() > 64 {
+            caches.layouts.clear();
+            caches.generation = current_gen;
         }
-        (ring, layouts)
+        caches
     }
 
     #[inline]
-    pub(super) fn restore_pipeline_caches(
-        &mut self,
-        mut ring: InflightRing,
-        mut layouts: Vec<Option<RowLayout>>,
-    ) {
-        ring.reset_empty();
-        let cold = &mut *self.cold;
-        if layouts.len() > 64 {
-            layouts.clear();
-            cold.pipeline_layouts_generation = 0;
+    pub(super) fn restore_pipeline_caches(&mut self, mut caches: Box<PipelineCaches>) {
+        caches.ring.reset_empty();
+        if caches.layouts.len() > 64 {
+            caches.layouts.clear();
+            caches.generation = 0;
         }
-        cold.pipeline_ring = ring;
-        cold.pipeline_layouts = layouts;
+        self.cold.pipeline_caches = Some(caches);
     }
 
     #[inline]
@@ -211,6 +215,11 @@ impl ProtocolCore {
     #[inline]
     pub(crate) fn notifications_mut(&mut self) -> &mut VecDeque<Notification> {
         &mut self.cold.notifications
+    }
+
+    #[inline]
+    pub(super) fn set_initial_notifications(&mut self, notifications: VecDeque<Notification>) {
+        self.cold.notifications = notifications;
     }
 
     #[inline]
@@ -235,6 +244,12 @@ impl ProtocolCore {
     }
 
     #[inline]
+    pub(super) fn published_prepared_copy(&mut self) {
+        self.remaining_boundaries = 1;
+        self.query_response = QueryResponse::CopyBind;
+    }
+
+    #[inline]
     pub(super) fn published_query_cycles(&mut self, count: usize) {
         if self.remaining_boundaries == 0 {
             self.query_response = QueryResponse::Bind(1);
@@ -248,6 +263,12 @@ impl ProtocolCore {
         self.query_response = QueryResponse::Bind(members);
     }
 
+    #[inline]
+    pub(super) fn published_transaction_pipeline(&mut self, body_members: usize) {
+        self.remaining_boundaries = 1;
+        self.query_response = QueryResponse::Bind(body_members.saturating_add(2));
+    }
+
     pub(super) fn submitted_prepares(&mut self, count: usize) {
         self.remaining_boundaries = count;
         self.query_response = QueryResponse::PrepareParse;
@@ -256,6 +277,18 @@ impl ProtocolCore {
     pub(super) fn submitted_closes(&mut self, count: usize) {
         self.remaining_boundaries = 1;
         self.query_response = QueryResponse::Close(count);
+    }
+
+    pub(super) fn submitted_prepare_cleanup_close(&mut self) {
+        if self.remaining_boundaries == 0 {
+            self.submitted_closes(1);
+        } else {
+            self.remaining_boundaries = self.remaining_boundaries.saturating_add(1);
+            self.query_response = match self.query_response {
+                QueryResponse::PrepareLayout => QueryResponse::PrepareLayoutThenClose,
+                _ => QueryResponse::PrepareReadyThenClose,
+            };
+        }
     }
 
     pub(super) fn submitted_portal_cleanup(&mut self, server_rejected: bool) {
@@ -269,58 +302,103 @@ impl ProtocolCore {
         };
     }
 
-    /// 将 `QueryResponse` 快照为单语句流水线 1 字节紧凑相位，供 `drain_buffered_frames` 在寄存器内单跳推进。
+    /// 将 `QueryResponse` 快照为单语句 1 字节紧凑相位，供 `drain_buffered_frames` 在寄存器内单跳推进。
     #[inline(always)]
-    pub(super) fn per_stmt_phase(&self) -> Option<PerStmtPhase> {
+    pub(super) fn per_stmt_phase(&self) -> Option<PipelinePhase> {
         match self.query_response {
-            QueryResponse::Bind(1) => Some(PerStmtPhase::Bind),
-            QueryResponse::Execute(1) => Some(PerStmtPhase::Execute),
-            QueryResponse::Ready => Some(PerStmtPhase::Ready),
-            QueryResponse::Inactive => Some(PerStmtPhase::Inactive),
+            QueryResponse::Bind(1) => Some(PipelinePhase::Bind),
+            QueryResponse::Execute(1) => Some(PipelinePhase::Execute),
+            QueryResponse::Ready => Some(PipelinePhase::Ready),
+            QueryResponse::Inactive => Some(PipelinePhase::Inactive),
             _ => None,
         }
     }
 
-    /// 将寄存器内推进后的单语句流水线相位一次性回写至 `ProtocolCore`。
+    /// 将寄存器内推进后的单语句相位一次性回写至 `ProtocolCore`。
     #[inline(always)]
-    pub(super) fn set_per_stmt_phase(&mut self, phase: PerStmtPhase) {
+    pub(super) fn set_per_stmt_phase(&mut self, phase: PipelinePhase) {
         self.query_response = match phase {
-            PerStmtPhase::Bind => QueryResponse::Bind(1),
-            PerStmtPhase::Execute => QueryResponse::Execute(1),
-            PerStmtPhase::Ready => QueryResponse::Ready,
-            PerStmtPhase::Inactive => QueryResponse::Inactive,
+            PipelinePhase::Bind => QueryResponse::Bind(1),
+            PipelinePhase::Execute => QueryResponse::Execute(1),
+            PipelinePhase::Ready => QueryResponse::Ready,
+            PipelinePhase::Inactive => QueryResponse::Inactive,
+        };
+    }
+
+    /// 将单条预备命令的 `QueryResponse`（含 `BindNoData` / `ExecuteNoData`）快照为 1 字节紧凑相位。
+    #[inline(always)]
+    pub(super) const fn single_exec_phase(&self) -> Option<PipelinePhase> {
+        match self.query_response {
+            QueryResponse::Bind(1) | QueryResponse::BindNoData => Some(PipelinePhase::Bind),
+            QueryResponse::Execute(1) | QueryResponse::ExecuteNoData => {
+                Some(PipelinePhase::Execute)
+            }
+            QueryResponse::Ready => Some(PipelinePhase::Ready),
+            QueryResponse::Inactive => Some(PipelinePhase::Inactive),
+            _ => None,
+        }
+    }
+
+    /// 将单条预备命令在寄存器内推进后的相位按 `has_rows` 回写至 `ProtocolCore`。
+    #[inline(always)]
+    pub(super) fn set_single_exec_phase(&mut self, phase: PipelinePhase, has_rows: bool) {
+        self.query_response = match (phase, has_rows) {
+            (PipelinePhase::Bind, true) => QueryResponse::Bind(1),
+            (PipelinePhase::Bind, false) => QueryResponse::BindNoData,
+            (PipelinePhase::Execute, true) => QueryResponse::Execute(1),
+            (PipelinePhase::Execute, false) => QueryResponse::ExecuteNoData,
+            (PipelinePhase::Ready, _) => QueryResponse::Ready,
+            (PipelinePhase::Inactive, _) => QueryResponse::Inactive,
         };
     }
 
     /// 将 `QueryResponse` 快照为组流水线 1 字节紧凑相位与剩余成员数。
     #[inline(always)]
-    pub(super) fn group_phase(&self) -> Option<(GroupPhase, usize)> {
+    pub(super) fn group_phase(&self) -> Option<(PipelinePhase, usize)> {
         match self.query_response {
-            QueryResponse::Bind(n) => Some((GroupPhase::Bind, n)),
-            QueryResponse::Execute(n) => Some((GroupPhase::Execute, n)),
-            QueryResponse::Ready => Some((GroupPhase::Ready, 0)),
-            QueryResponse::Inactive => Some((GroupPhase::Inactive, 0)),
+            QueryResponse::Bind(n) => Some((PipelinePhase::Bind, n)),
+            QueryResponse::Execute(n) => Some((PipelinePhase::Execute, n)),
+            QueryResponse::Ready => Some((PipelinePhase::Ready, 0)),
+            QueryResponse::Inactive => Some((PipelinePhase::Inactive, 0)),
             _ => None,
         }
     }
 
     /// 将寄存器内推进后的组流水线相位与剩余成员数一次性回写至 `ProtocolCore`。
     #[inline(always)]
-    pub(super) fn set_group_phase(&mut self, phase: GroupPhase, remaining_members: usize) {
+    pub(super) fn set_group_phase(&mut self, phase: PipelinePhase, remaining_members: usize) {
         self.query_response = match phase {
-            GroupPhase::Bind => QueryResponse::Bind(remaining_members),
-            GroupPhase::Execute => QueryResponse::Execute(remaining_members),
-            GroupPhase::Ready => QueryResponse::Ready,
-            GroupPhase::Inactive => QueryResponse::Inactive,
+            PipelinePhase::Bind => QueryResponse::Bind(remaining_members),
+            PipelinePhase::Execute => QueryResponse::Execute(remaining_members),
+            PipelinePhase::Ready => QueryResponse::Ready,
+            PipelinePhase::Inactive => QueryResponse::Inactive,
         };
+    }
+
+    /// 当前简单查询状态机是否允许直接融合消费 `CommandComplete` + `ReadyForQuery`。
+    #[inline(always)]
+    pub(super) const fn can_fuse_simple_command_ready(&self) -> bool {
+        matches!(
+            self.query_response,
+            QueryResponse::SimpleStart | QueryResponse::SimpleBetween | QueryResponse::Inactive
+        )
+    }
+
+    /// 完成简单查询 `CommandComplete` + `ReadyForQuery` 融合推进并复位边界状态。
+    #[inline(always)]
+    pub(super) fn finish_fused_simple_ready(&mut self, status: TransactionStatus) {
+        self.query_response = QueryResponse::Inactive;
+        self.remaining_boundaries = 0;
+        self.observe_ready(status);
     }
 
     /// 校验并推进查询应答顺序状态机；返回 `true` 表示合法，`false` 表示顺序违反协议。
     #[inline(always)]
     pub(super) fn advance_query_response(&mut self, tag: u8) -> bool {
         use QueryResponse::{
-            Bind, Close, Execute, Inactive, PortalData, PrepareLayout, PrepareParameters,
-            PrepareParse, PrepareReady, Ready, SimpleBetween, SimpleRows, SimpleStart,
+            Bind, Close, Execute, Inactive, PortalData, PrepareLayout, PrepareLayoutThenClose,
+            PrepareParameters, PrepareParse, PrepareReady, PrepareReadyThenClose, Ready,
+            SimpleBetween, SimpleRows, SimpleStart,
         };
         self.query_response = match (self.query_response, tag) {
             (Inactive, _)
@@ -341,8 +419,13 @@ impl ProtocolCore {
             }
             (PrepareReady, b'Z') if self.remaining_boundaries > 1 => PrepareParse,
             (PrepareReady, b'Z') => Inactive,
+            (PrepareLayoutThenClose, b'T' | b'n')
+            | (PrepareLayoutThenClose | PrepareReadyThenClose, b'E') => PrepareReadyThenClose,
+            (PrepareReadyThenClose, b'Z') => Close(1),
             // 交给 COPY 入口确认方向，再安装本交换的应答阶段。
-            (SimpleStart, b'G' | b'H') => Inactive,
+            (SimpleStart | QueryResponse::CopyExecute, b'G' | b'H') => Inactive,
+            (QueryResponse::CopyBind, b'2') => QueryResponse::CopyExecute,
+            (QueryResponse::CopyExecute, b'C' | b'I') => Ready,
             (QueryResponse::BindNoData, b'2') => QueryResponse::ExecuteNoData,
             (QueryResponse::ExecuteNoData, b'C' | b'I') => Ready,
             (Bind(n), b'2') => Execute(n),
@@ -387,35 +470,33 @@ impl ProtocolCore {
         }
     }
 
-    /// 管理命令越限后不能继续依赖对象创建、订阅或取消的结果，直接结束该连接的可复用生命周期。
-    ///
-    /// 首条非致命 `ErrorResponse`（`!had_nonfatal_error`）不计入控制预算，避免满额后丢失数据库诊断；
-    /// 重复错误帧及 `CopyFail` 预期错误应答（传 `had_nonfatal_error = true`）仍受预算约束。
-    pub(super) fn charge_management(
-        &mut self,
-        controls: &mut usize,
-        tag: u8,
-        had_nonfatal_error: bool,
-    ) -> Result<(), Error> {
-        self.charge_control_limit(
-            self.cold.management_control_limit,
-            controls,
-            tag,
-            had_nonfatal_error,
-        )
+    /// 记录在途未排空交换所需的恢复排空限额下界（按各维度最大值合并）。
+    #[cold]
+    pub(crate) fn record_recovery_limits(&mut self, limits: QueryLimits) {
+        self.has_recovery_limits = true;
+        self.cold.recovery_limits = Some(match self.cold.recovery_limits {
+            Some(existing) => merge_query_limits(existing, limits),
+            None => limits,
+        });
     }
 
-    /// 构造默认管理命令控制上限对应的排空上下文。
+    /// 计算恢复排空实际生效的限额（合并调用方基准限额与挂起操作记录的排空限额）。
     #[inline]
-    pub(super) fn management_drain(
-        &self,
-        spent: usize,
-        seen_nonfatal_error: bool,
-    ) -> ManagementDrain {
-        ManagementDrain {
-            limit: self.cold.management_control_limit,
-            spent,
-            seen_nonfatal_error,
+    pub(crate) fn effective_recovery_limits(&self, base: QueryLimits) -> QueryLimits {
+        if self.has_recovery_limits
+            && let Some(saved) = self.cold.recovery_limits
+        {
+            return merge_query_limits(base, saved);
+        }
+        base
+    }
+
+    /// 排空完成回到协议空闲或连接退役时清除挂起的恢复排空限额。
+    #[inline(always)]
+    pub(crate) fn clear_recovery_limits(&mut self) {
+        if self.has_recovery_limits {
+            self.has_recovery_limits = false;
+            self.cold.recovery_limits = None;
         }
     }
 
@@ -439,10 +520,14 @@ impl ProtocolCore {
 
     /// 空闲边界裁剪协议状态机内部复用缓冲（流水线在途环、列布局驻留表与空通知队列）。
     pub(super) fn trim_caches(&mut self) {
+        self.has_recovery_limits = false;
         let cold = &mut *self.cold;
-        cold.pipeline_ring = InflightRing::empty();
-        cold.pipeline_layouts = Vec::new();
-        cold.pipeline_layouts_generation = 0;
+        cold.recovery_limits = None;
+        if let Some(caches) = cold.pipeline_caches.as_mut() {
+            caches.ring = InflightRing::new();
+            caches.layouts = Vec::new();
+            caches.generation = 0;
+        }
         if cold.notifications.is_empty() {
             cold.notifications = VecDeque::new();
         } else {
@@ -452,6 +537,22 @@ impl ProtocolCore {
 
     pub(super) fn expect_copy_response(&mut self, phase: CopyResponse) {
         self.query_response = QueryResponse::Copy(phase);
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_expecting_copy_command(&self) -> bool {
+        matches!(
+            self.query_response,
+            QueryResponse::Copy(CopyResponse::Command)
+        )
+    }
+
+    /// 完成 COPY 尾部控制帧与 `ReadyForQuery` 融合推进并复位边界状态。
+    #[inline(always)]
+    pub(super) fn finish_fused_copy_ready(&mut self, status: TransactionStatus) {
+        self.query_response = QueryResponse::Inactive;
+        self.remaining_boundaries = 0;
+        self.observe_ready(status);
     }
 
     #[inline]
@@ -513,6 +614,15 @@ impl ProtocolCore {
         }
     }
 
+    /// 标记一条简单查询已提交到发送环（同步失效未命名预备语句并进入 `SimpleStart` 响应阶段）。
+    #[inline]
+    pub(super) fn published_simple_query(&mut self, registry: &mut StatementRegistry) {
+        self.sync_statements(registry);
+        registry.invalidate_unnamed();
+        self.remaining_boundaries = 1;
+        self.query_response = QueryResponse::SimpleStart;
+    }
+
     /// PostgreSQL 收到任何简单查询都会丢弃未命名预备语句，提交请求时同步失效本地句柄。
     pub(super) fn submit_simple_query<D: ByteDriver>(
         &mut self,
@@ -520,14 +630,20 @@ impl ProtocolCore {
         registry: &mut StatementRegistry,
         sql: &str,
     ) -> Result<(), Error> {
-        let max_req = transport.max_request_len();
         transport.discard_staged();
-        encode_simple_query(transport.stage_mut(), sql, max_req)?;
-        let _ = transport.commit_staged()?;
-        self.sync_statements(registry);
-        registry.invalidate_unnamed();
-        self.remaining_boundaries = 1;
-        self.query_response = QueryResponse::SimpleStart;
+        let raw_max = transport.max_request_len();
+        let enc_res = {
+            let (stage, read_offset) = transport.stage_with_read_offset();
+            let max_req = read_offset.saturating_add(raw_max);
+            encode_simple_query(stage, sql, max_req)
+        }
+        .and_then(|()| transport.commit_staged().map(|_| ()));
+        if let Err(err) = enc_res {
+            transport.discard_staged();
+            return Err(err);
+        }
+        transport.clear_optimistic_recv();
+        self.published_simple_query(registry);
         Ok(())
     }
 
@@ -535,11 +651,13 @@ impl ProtocolCore {
     pub(crate) fn mark_broken(&mut self) {
         self.broken = true;
         self.discard_only = true;
+        self.clear_recovery_limits();
     }
 
     #[inline]
     pub(crate) fn mark_discard_only(&mut self) {
         self.discard_only = true;
+        self.clear_recovery_limits();
     }
 
     #[inline]
@@ -583,51 +701,65 @@ impl ProtocolCore {
                 channel,
                 payload,
             } => {
-                match self.cold.notification_policy {
-                    NotificationPolicy::Ignore => return Ok(true),
-                    NotificationPolicy::KeepLatest(capacity) => {
-                        // 来自专用监听器的已有积压可能超过常规查询的保留条数。
-                        while self.cold.notifications.len() >= capacity.get() {
-                            self.cold.notifications.pop_front();
-                        }
-                    }
-                    NotificationPolicy::FailOnOverflow(capacity)
-                        if self.cold.notifications.len() >= capacity.get() =>
-                    {
-                        self.mark_discard_only();
-                        return Err(Error::Limit("notification queue is full"));
-                    }
-                    NotificationPolicy::FailOnOverflow(_) => {}
-                }
-                let channel = match crate::error::try_clone_str(channel) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        self.mark_discard_only();
-                        return Err(Error::Allocation(error));
-                    }
-                };
-                let payload = match crate::error::try_clone_str(payload) {
-                    Ok(s) => s,
-                    Err(error) => {
-                        self.mark_discard_only();
-                        return Err(Error::Allocation(error));
-                    }
-                };
-                if let Err(error) = self.cold.notifications.try_reserve(1) {
-                    self.mark_discard_only();
-                    return Err(Error::Allocation(error));
-                }
-                self.cold.notifications.push_back(Notification {
+                if let Err(error) = push_notification(
+                    &mut self.cold.notifications,
+                    self.cold.notification_policy,
                     process_id,
                     channel,
                     payload,
-                });
+                ) {
+                    self.mark_discard_only();
+                    return Err(error);
+                }
                 Ok(true)
             }
             BackendMessage::NoticeResponse(_) => Ok(true),
             _ => Ok(false),
         }
     }
+}
+
+/// 按配置的 [`NotificationPolicy`] 将单条 `NotificationResponse` 推入通知队列。
+pub(crate) fn push_notification(
+    notifications: &mut VecDeque<Notification>,
+    policy: NotificationPolicy,
+    process_id: i32,
+    channel: &str,
+    payload: &str,
+) -> Result<(), Error> {
+    match policy {
+        NotificationPolicy::Ignore => return Ok(()),
+        NotificationPolicy::KeepLatest(capacity) => {
+            // 来自专用监听器的已有积压可能超过常规查询的保留条数。
+            while notifications.len() >= capacity.get() {
+                notifications.pop_front();
+            }
+        }
+        NotificationPolicy::FailOnOverflow(capacity) if notifications.len() >= capacity.get() => {
+            return Err(Error::Limit("notification queue is full"));
+        }
+        NotificationPolicy::FailOnOverflow(_) => {}
+    }
+    let channel = crate::error::try_clone_str(channel)?;
+    let payload = crate::error::try_clone_str(payload)?;
+    notifications.try_reserve(1)?;
+    notifications.push_back(Notification {
+        process_id,
+        channel,
+        payload,
+    });
+    Ok(())
+}
+
+/// 按各维度上限最大值合并两组 [`QueryLimits`]。
+#[inline]
+pub(crate) fn merge_query_limits(a: QueryLimits, b: QueryLimits) -> QueryLimits {
+    let mut out = a;
+    out.max_rows = out.max_rows.max(b.max_rows);
+    out.max_row_bytes = out.max_row_bytes.max(b.max_row_bytes);
+    out.max_columns = out.max_columns.max(b.max_columns);
+    out.max_control_messages = out.max_control_messages.max(b.max_control_messages);
+    out
 }
 
 /// 排空剩余全部 `remaining_boundaries` 个 `ReadyForQuery` 周期，使连接回到安全边界。
@@ -704,6 +836,42 @@ pub(super) async fn drain_management_to_ready<T: WireTransport>(
         Some(management),
     )
     .await
+}
+
+/// 在协作额度耗尽时让出当前事件循环；若挂起后在非归属 runtime 上被恢复轮询，立即毒化连接与传输驱动。
+#[inline]
+pub(super) async fn yield_on_transport<T: WireTransport>(
+    quantum: &mut ExecutionQuantum,
+    transport: &mut T,
+    core: &mut ProtocolCore,
+) -> Result<(), Error> {
+    if let Err(err) = quantum
+        .yield_on_worker(transport.as_transport().owner())
+        .await
+    {
+        core.mark_broken();
+        transport.as_transport_mut().break_connection();
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// 在协作调度模式下主动让出一次事件循环；若挂起后在非归属 runtime 上被恢复轮询，立即毒化连接与传输驱动。
+#[inline]
+pub(super) async fn yield_now_on_transport<T: WireTransport>(
+    quantum: &mut ExecutionQuantum,
+    transport: &mut T,
+    core: &mut ProtocolCore,
+) -> Result<(), Error> {
+    if let Err(err) = quantum
+        .yield_now_on_worker(transport.as_transport().owner())
+        .await
+    {
+        core.mark_broken();
+        transport.as_transport_mut().break_connection();
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 协议边界归零后若发送环或底层驱动仍有未刷空字节（如 TLS 1.3 `KeyUpdate` 回复或未收割的异步 `Send`），
@@ -790,6 +958,7 @@ async fn drain_responses<T: WireTransport>(
         return Err(Error::Broken);
     }
 
+    let control_limit = management.map_or(limits.max_control_messages, |m| m.limit);
     let mut controls = management.map_or(0, |m| m.spent);
     let mut seen_nonfatal_error = management.is_some_and(|m| m.seen_nonfatal_error);
     let mut rows = 0_usize;
@@ -804,9 +973,12 @@ async fn drain_responses<T: WireTransport>(
 
     while core.remaining_boundaries > 0 {
         if quantum.is_exhausted() {
-            quantum.yield_on_worker(tr.owner()).await?;
+            yield_on_transport(quantum, tr, core).await?;
         }
-        let suspended = tr.next_frame_after_owner_check().await?;
+        let suspended = tr
+            .next_frame_after_owner_check()
+            .await
+            .inspect_err(|_| core.mark_broken())?;
         quantum.refill_if(suspended);
 
         if core.remaining_boundaries > 0 {
@@ -1020,25 +1192,16 @@ async fn drain_responses<T: WireTransport>(
                     }
                 }
 
-                if let Some(mgmt) = management {
-                    if !matches!(tag, b'D' | b'd' | b'Z')
-                        && let Err(err) =
-                            core.charge_control_limit(mgmt.limit, &mut controls, tag, had_error)
-                    {
-                        stop = DrainStop::Immediate(err);
-                        return DrainAction::ConsumeAndStop;
-                    }
-                    if next_member {
-                        controls = 0;
-                        seen_nonfatal_error = false;
-                    }
-                } else if !matches!(tag, b'D' | b'd' | b'Z')
-                    && !(tag == b'E' && !had_error)
-                    && let Some(err) = limits.count_control(&mut controls, tag)
+                if !matches!(tag, b'D' | b'd' | b'Z')
+                    && let Err(err) =
+                        core.charge_control_limit(control_limit, &mut controls, tag, had_error)
                 {
-                    core.mark_discard_only();
                     stop = DrainStop::Immediate(err);
                     return DrainAction::ConsumeAndStop;
+                }
+                if next_member {
+                    controls = 0;
+                    seen_nonfatal_error = false;
                 }
 
                 if core.remaining_boundaries == 0 || quantum.is_exhausted() {
@@ -1068,6 +1231,7 @@ async fn drain_responses<T: WireTransport>(
     }
 
     // 所有边界归零后仅在确实仍有在途或待发数据时刷新发送队列，避免冗余归属检查。
+    core.clear_recovery_limits();
     if tr.has_unsent() {
         tr.flush_sends_after_owner_check().await?;
     }
@@ -1087,7 +1251,7 @@ mod tests {
             ServerInfo::for_test("19", 19, 1),
             TransactionStatus::Idle,
             &ConnectionOptions::internet_service(),
-            ParameterBudget::default(),
+            ParameterBudget::new(crate::config::SessionLimits::standard()),
         );
         core.submitted_prepares(2);
         for tag in *b"1t" {

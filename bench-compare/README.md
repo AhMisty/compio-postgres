@@ -2,7 +2,9 @@
 
 在两台独立的 Linux 主机（私网 TCP / TLS）或严格物理核隔离的同机 Unix 域套接字上，测量单个物理核能驱动的 PostgreSQL 吞吐与延迟。
 每份报告对应一次运行，复核所需的输入包括二进制摘要、硬件与数据库快照、逐轮计数和两端时序。
-压测结果按独立批次目录归档（当前版本的双机私网与同机 UDS 全量实测汇总及图表见[实测结果归档](results/README.md)）；复测使用新建的计划、构建指纹及独立的结果目录。
+压测结果按独立批次目录归档（归档目录契约与图表渲染约定见[结果归档目录契约](results/README.md)；
+本地直跑或分批生成的 `results/<run-id>/` 默认由 Git 忽略，仅在正式战役复核封存后显式发布）；
+复测使用新建的计划、构建指纹及独立的结果目录。
 
 ## 工作负载与样本单位
 
@@ -10,11 +12,12 @@
 | --- | --- | --- |
 | `read` | 提交至取得一行、一列 `int4` 主键点查结果 | 热键、独占连接、池和服务（`D=1`）；支持流水线的客户端另测 `D=64`（可按 `READ_CONFIGS` 扩展 `D=8/256`） |
 | `group_batch` | 组内每个成员从提交至结果交付 | 单次同步的批处理，`D=64、256` |
-| `write` | 开始事务至更新并提交成功 | 持久表、独立写键域、相同逻辑更新与返回列 |
-| `tls` | 已建立 TLS 连接上的一次点查 | TLS 1.3、CA 和主机名校验，含完成式、多发射与就绪式，`D=1、64` |
+| `write` | 开始事务至更新并提交成功（标准 3 往返） | 持久表、独立写键域、相同逻辑更新与返回列 |
+| `tx_pipeline` | 单往返流水线事务提交至取得更新结果与提交确认 | 与 `write` 相同的持久表、键域与 `UPDATE ... RETURNING`，将 `[BEGIN, UPDATE, COMMIT, Sync]` 合并为单次网络往返（独立阶段，不与 3 往返 `write` 混表） |
+| `tls` | 已建立 TLS 连接上的一次点查 | TLS 1.3、CA 和主机名校验，含完成式与 Linux `io_uring` 多发射，`D=1、64` |
 | `tls_connect` | 新建 TCP 连接至通过 TLS 与 SCRAM 认证的驱动就绪，或 ORM 完成其初始化 | 每条连接只建一次。驱动与 ORM 分表比较，关闭在单样本延迟窗口之外 |
-| `copy_in` | 发起一次 COPY 至驱动报告导入行数 | 默认每批 1,000 行，每行含 64 字节文本段 |
-| `copy_out` | 发起至首行或相邻两行的交付间隔 | 读取同一持久夹具的 id、tag、payload 三列；默认 200,000 行，校验行数与载荷字节 |
+| `copy_in` | 单样本单位为已提交导入行（`committed_row`，与 `copy_out` 对齐）；分位延迟按整批真实提交耗时观测统计 | 默认每批 1,000 行，每行含 64 字节文本段 |
+| `copy_out` | 单样本单位为已交付导出行（`delivered_row`）；分位延迟按发起至首行或相邻两行的交付间隔观测统计 | 读取同一持久夹具的 id、tag、payload 三列；默认 200,000 行，校验行数与载荷字节 |
 | `concurrency` | 提交租借或派发请求至取得结果，包含排队 | 默认 16 连接，`K=64、256`（可按 `CONC_CONFIGS` 扩展 `K=16/1024`）；独占（`D=1`）与多路复用（`D=64`）分别汇总 |
 
 点查表有 20 万条记录，查询固定热主键。写入使用 `BEGIN`、按主键更新并返回两列、`COMMIT`。
@@ -26,12 +29,15 @@ Diesel 2.4 的 `UpdateStatement` 禁用预备语句缓存，`diesel-async` 0.10 
 ORM 点查采用原生查询与绑定。稳态 TLS 点查的握手和认证发生在预热前，各驱动使用其支持的 SCRAM 机制。
 汇总表的 `wire_request` 与 `tls_auth_policy` 列明示各适配器的请求版本与认证策略，服务端版本另行记录：
 
-- 本库、`pgx` 与使用 `libpq 19` 的同步 Diesel COPY 请求 Wire 3.2；
-- 当前锁定的 `tokio-postgres`、同步 `postgres` 与 `diesel-async` 经 `postgres-protocol` 请求 3.0，`SQLx` 与 `SeaORM` 经 `SQLx` 请求 3.0。
+- 本库、`zero-postgres`、`pgx` 与使用 `libpq 19` 的同步 Diesel COPY 请求 Wire 3.2；
+- 当前锁定的 `tokio-postgres`（含跨运行时桥接 `compio-bridge`）、同步 `postgres` 与 `diesel-async`
+  经 `postgres-protocol` 请求 3.0，`SQLx` 与 `SeaORM` 经 `SQLx` 请求 3.0。
 - 若驱动未暴露协商结果，报告注明请求版本与观测限制；PG 19 服务端本身不足以判定每条连接实际使用 3.2。
 
-矩阵包含完成式、就绪式、本地池、批派发器和批环接口，`compio + 同步 postgres` 的阻塞适配，
-`tokio-postgres` 的线程本地与多线程运行时、`deadpool`、`SQLx`、`diesel-async`、`SeaORM` 与 Go `pgx`。
+矩阵覆盖 Compio 生态内全部代表性接入路径（本库的完成式、Linux `io_uring` 多发射、`LocalPool`、`BatchDispatcher`、`BatchRing` 与 `PreparedTransaction`，
+同生态原生异步驱动 `zero-postgres`，外部通用连接池 `compio-pool + compio-postgres`，`compio + tokio-postgres` 有界通道桥接，
+`compio + 同步 postgres` 阻塞适配），以及跨生态基准（`tokio-postgres` 的线程本地与多线程运行时、
+`deadpool`、`SQLx`、`diesel-async`、`SeaORM` 与 Go `pgx`）。
 各阶段的客户端、深度、并发、预热和轮次以 [run-all.sh](run-all.sh) 为准。
 无逐次完成延迟的 CLI 汇总值无法参与尾延迟比较。
 
@@ -40,36 +46,59 @@ ORM 点查采用原生查询与绑定。稳态 TLS 点查的握手和认证发�
 
 | 适配器 | D>1 点查 | 写事务、TLS 点查 | COPY | 排队延迟 |
 | --- | --- | --- | --- | --- |
-| 本库 | 连接流水线、批环及派发器；`compio-group`（`SyncMode::GroupStream`）单列 | 完成式、多发射与就绪式（明文与 TLS 均支持多发射） | 直连 TCP，流式收发 | 本地 worker 分片池（`LocalPool`）与批派发器（`BatchDispatcher`） |
+| 本库 | 连接流水线、批环及派发器；`compio-group`（`SyncMode::GroupStream`）单列 | 完成式与多发射；3 往返 `Transaction` 与独立 1 往返 `PreparedTransaction`（`compio-tx-pipeline`） | 直连 TCP/UDS，预备语句扩展协议流式收发 | 本地 worker 分片池（`LocalPool`）与批派发器（`BatchDispatcher`） |
+| compio-pool + 本库 | 不支持连接内多路复用（独占租借 D=1） | 经 `compio_pool::Pool` 租借本库连接执行 3 往返写事务与 TLS 点查 | — | 外部通用 `compio-pool`（每 worker 预热固定连接并关闭借出探活与周期轮换） |
+| zero-postgres (compio) | `Pipeline` 逐语句 `Sync`（`zero-compio:64`）与单 `Sync` 组批（`zero-compio-group`） | 原生 `compio` 流上的 3 往返事务、独立 1 往返 `tx_pipeline`（`zero-compio-tx-pipeline`）、TLS 点查与建连 | — | `zero_postgres::compio::Pool`（`zero-compio-pool`） |
+| compio + tokio-postgres 桥接 | `compio` worker 任务经有界通道向后台 `tokio-postgres` 连接协程提交，协程内 `FuturesUnordered` 保持 `D` 在途 | 桥接 3 往返写事务、稳态 TLS（D=1/64）与 TLS 建连 | — | 有界通道独占排队（D=1）与多路复用排队（D=64） |
 | compio + 同步 postgres | 独占阻塞连接，每连接 D=1（预创建任务，1:1 场景直持连接句柄） | 阻塞连接的持久事务与 TLS 点查 | 同步 postgres 的 COPY 读写接口 | 阻塞连接池、租借与任务切换 |
 | tokio-postgres | 多线程与线程本地运行时；每连接常驻 `D` 任务共享 `Client`（复用起始时钟单次判定截止，共享批量原子配额） | 两种运行时及 `deadpool` | 直连，两种运行时 | `deadpool`、两种多路复用模式 |
 | SQLx | 当前单连接借用模型为 D=1 | 直连和 `PgPool`（`pool.acquire()` 借还） | 直连流接口 | `PgPool` |
 | Diesel | 直连 `AsyncPgConnection`，每连接 D 个常驻任务并发轮询点查 | 点查及稳态 TLS 支持 D>1，写事务独占连接 | `diesel-sync-copy` 使用同步 Diesel 和 libpq 原生 COPY | `diesel-async` + `deadpool` 连接池 |
 | SeaORM | 独占连接 D=1（基于内置 SQLx `PgPool`） | ORM 查询、TLS 与显式 `begin/commit` 事务 | `seaorm-sqlx-copy` 从公开池接口长持一条 SQLx 连接流式读写 | SeaORM 连接池（SQLx `PgPool`） |
-| pgx | `pgconn` 常驻流水线（`SendQueryStatement`，D=1 与 D>1 均跳过 `[]any` 装箱）与单 Sync 组批（`pgx-group` / `pgx-batch`） | 直连及 `pgxpool` | 直连 `CopyFrom` / `CopyTo` | `pgxpool`、按连接分片通道的多路复用（`pgx-mux` / `pgx-mux-drain`） |
+| pgx | `pgconn` 常驻流水线（`SendQueryStatement`，D=1 与 D>1 均跳过 `[]any` 装箱）与单 Sync 组批（`pgx-group` / `pgx-batch`） | 直连、`pgxpool` 与独立 1 往返 `tx_pipeline`（`pgx-tx-pipeline`） | 直连 `CopyFrom` / `CopyTo` | `pgxpool`、按连接分片通道的多路复用（`pgx-mux` / `pgx-mux-drain`） |
 
 ### 适配器对齐口径与架构边界
 
 - **排队与组批边界**：
   - 池的排队观察止于调用者收到结果，批处理分别记录每个成员的完成时刻。
-  - `pgx-mux` 与 `pgx-mux-drain` 按任务编号静态分片到每条连接的独立有界通道（消除全局锁争用），均逐语句发送 `Sync`：
-    `pgx-mux` 每收到一个完成即可补入请求，`pgx-mux-drain` 等待当前批次全部完成再接纳下一批。
-  - 单 `Sync` 组批赛道由 `compio-group`（`SyncMode::GroupStream`）对等对比 `pgx-group`（常驻 `pgconn` 流水线每组一次 `Sync`）
-    与 `pgx-batch`（`pgx.Batch` 预分配复用）。
+  - 多路复用赛道（`tokio-mux`、`tokio-tpc-mux`、`compio-bridge`、`pgx-mux` 与 `pgx-mux-drain`）均按任务编号静态分片到各条连接（`task_id % conns`），
+    与 `compio-service` 按连接分配 `BatchDispatcher` 的路由模型同构且逐语句发送 `Sync`：`pgx-mux` 每收到一个完成即可补入请求，
+    `pgx-mux-drain` 等待当前批次全部完成再接纳下一批。
+  - `zero-postgres` 的 `Conn::pipeline` 由 `ExtendedQueryHandler` 按显式 `p.sync().await` 划分扩展协议同步点：
+    `zero-compio:64` 在连续滑动窗口内为每条 `p.exec(...)` 紧跟一次 `p.sync().await`（与 `compio`、`tokio`、`pgx`
+    逐语句 `Sync` 同口径），而单 `Sync` 组批赛道由 `compio-group`（`SyncMode::GroupStream`）对等对比
+    `zero-compio-group`（每组 `D` 条 `p.exec(...)` 共享组尾单次 `p.sync().await`；因上游 `zero-postgres 0.12.0` 的
+    `compio::stream::Stream::fill_buf` 直接将非空 `Vec<u8>` 传入 `TcpStream::read` 而不切分未初始化尾部，单批响应超过 `8 KiB`
+    并跨 TCP 分段拆分 5 字节消息头时会从偏移 `0` 覆写残留头字节，默认矩阵仅纳入 `D=64`）、
+    `pgx-group`（常驻 `pgconn` 流水线每组一次 `Sync`）与 `pgx-batch`（`pgx.Batch` 预分配复用）。
+  - 单往返流水线写事务赛道（`tx_pipeline`）对等对比本库 `PreparedTransaction`（`compio-tx-pipeline`）、
+    `zero-postgres` `conn.pipeline`（`zero-compio-tx-pipeline`）与 Go `pgconn.Pipeline`（`pgx-tx-pipeline`），
+    与标准 3 往返 `write` 阶段完全隔离。
+  - 上游 `zero-postgres` 在编译期启用 `compio-tls` 后会对所有 TCP 连接无条件发送 `SSLRequest`；`build.sh` 将其分别编译为纯明文 `compare-zero-compio`
+    （不带 `compio-tls`，TCP 明文零 `SSLRequest`）与加密专用 `compare-zero-compio-tls`，消除隐式握手往返偏差。
 - **连接池、共享配额与事务策略**：
-  - 稳态池复用已预热的连接，关闭按连接年龄主动轮换与后台/借出探活往返
-    （例如 `pgxpool` 将周期探活设为 24 小时并禁用空闲与年龄回收及借出探活）；
+  - 稳态池复用已预热的连接，在配置允许的池实现中关闭按连接年龄主动轮换与后台/借出探活往返
+    （例如 `compio-pool-crate` 显式配置 `test_on_check_out(false)`、`idle_timeout(None)`、`max_lifetime(None)` 并预热满池，
+    `sqlx-pool` 与 `seaorm` 在计时前并发借满全池连接并预热语句缓存，`pgxpool` 将周期探活设为 24 小时并禁用空闲与年龄回收及借出探活；
+    `zero_postgres::compio::Pool` 未提供关闭借出 `ping` 与归还后台 `DISCARD ALL` 的配置开关，按其公开实现原样运行）；
     查询错误照常上报，新建与认证成本由 `tls_connect` 单独测量。
-  - `compio-pool` 与 `compio-sync`（`concurrency`）为单线程 worker-per-core 分片本地池（每 worker 持有 `C / W` 条连接与 `K / W` 个任务），
+  - `compio-pool`、`compio-pool-crate`、`zero-compio-pool`、`compio-bridge` 与 `compio-sync`（`concurrency`）
+    均按单线程 worker-per-core 分片（每 worker 持有 `C / W` 条连接与 `K / W` 个任务），
     而 `deadpool`、`sqlx-pool`、`diesel`、`seaorm`、`pgxpool` 为跨线程共享全局池（`C` 连接共享给 `K` 任务）；
     两类架构均按各自正常用法调优并在报告中明确区分。
-  - 全部 7 套客户端统一使用跨连接/跨协程共享的批量原子样本配额（非分段模式批量同步、确保总完成数 `>= MIN_SAMPLES` 且毫秒内全车道收敛，
+  - 全部 9 套客户端统一使用跨连接/跨协程共享的批量原子样本配额（非分段模式批量同步、确保总完成数 `>= MIN_SAMPLES` 且毫秒内全车道收敛，
     消除快连接早退造成慢连接单车拖尾；分段 `COPY IN` 使用精确原子扣减、确保总完成数严格等于段配额）。
   - `seaorm` 写事务采用公开 `begin().await` / `commit().await` 接口；
-    `seaorm-sqlx-copy` 预热前每 lane 持有一条持久 `PoolConnection` 复用，避免 `sqlx 0.9.1` `PoolConnection::drop` 后台 `ping` 污染 `COPY` 窗口。
+    `seaorm-sqlx-copy` 预热前每 lane 持有一条持久 `PoolConnection` 复用，避免 `sqlx 0.9.1`
+    `PoolConnection::drop` 后台 `ping` 污染 `COPY` 窗口。
 - **TLS 建连与认证差异**：
-  - 数据库部署脚本签发 `prime256v1`（`SHA-256`）CA 与服务端证书（避开原版 OpenSSL 3.5 `SSL_use_cert_and_key` 对 `ML-DSA` 证书的空指针缺陷，同时使服务端与各语言客户端均工作在标准硬件加速验签路径上），配置 `ssl_min_protocol_version = 'TLSv1.3'` 与 `ssl_groups = 'MLKEM1024:MLKEM768:X25519MLKEM768'`（彻底禁绝纯经典椭圆曲线密钥交换）。
-  - 本库（默认 `PostQuantumKem`）、`tokio-postgres`、同步 `postgres`、`diesel-async` 与 Go `pgx` 均显式配置纯后量子 `MLKEM1024` 密钥交换；`SQLx 0.9.1` 及其驱动的 `SeaORM` 未公开自定义 `rustls::ClientConfig` 入口，内部使用 `aws-lc-rs` 默认混合后量子组 `X25519MLKEM768`。
+  - 数据库部署脚本签发 `prime256v1`（`SHA-256`）CA 与服务端证书（避开原版 OpenSSL 3.5 `SSL_use_cert_and_key` 对 `ML-DSA` 证书的空指针缺陷，
+    同时使服务端与各语言客户端均工作在标准硬件加速验签路径上），配置 `ssl_min_protocol_version = 'TLSv1.3'`、
+    `ssl_groups = 'MLKEM1024:MLKEM768:X25519MLKEM768'`（彻底禁绝纯经典椭圆曲线密钥交换）以及 PostgreSQL 19 的
+    `ssl_tls13_ciphers = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'`（统一限定全部客户端协商相同的 256 位 AEAD 对称加密套件）。
+  - 本库（默认 `PostQuantumKem`）、`zero-postgres`、`tokio-postgres`（含 `compio-bridge`）、同步 `postgres`、`diesel-async` 与 Go `pgx`
+    均显式限定纯后量子 `MLKEM1024` 密钥交换并在稳态 `tls` 与新建 `tls_connect` 握手后逐连接核验；`SQLx 0.9.1` 及其驱动的 `SeaORM`
+    未公开自定义 `rustls::ClientConfig` 入口，内部使用 `aws-lc-rs` 默认混合后量子组 `X25519MLKEM768` 并由服务端强制协商 `TLS_AES_256_GCM_SHA384`。
   - 独立的 `tls_connect` 每个样本重新完成 TCP、TLS 1.3 证书及主机名校验和 SCRAM 认证，
     驱动侧在支持配置的适配器中显式关闭跨连接会话恢复（`SQLx 0.9.1` 及其驱动的 `SeaORM` 未暴露 rustls `Resumption` 开关，
     对这些路径仅确认新建连接、协议版本及认证完成；会话恢复情况需以 TLS 握手记录核实）。
@@ -80,41 +109,79 @@ ORM 点查采用原生查询与绑定。稳态 TLS 点查的握手和认证发�
   - 运行器在每个登录批次前后采集客户端网络命名空间 TCP 计数（`TIME_WAIT`、主动建连、失败、重传、临时端口范围），
     保存为 `tcp-before-round-*.txt` 与 `tcp-after-round-*.txt`。
 - **运行时与调度设置**：
-  - 本库在 Linux 上按单线程 worker 模型配置 Compio `ProactorBuilder`（启用 `single_issuer`、`coop_taskrun`、`taskrun_flag`、`defer_taskrun`，
-    `compio-multishot` 额外配置 `buffer_pool_size = 512`），并对 `COPY` 配置 `128 KiB` 接收窗口与 `256 KiB` 请求帧上限。
-  - 单连接独占 worker 或单在途请求（点查、写事务、连接池）选择 `ExecutionScheduling::Uninterrupted`，同 worker 多连接高深度流水线、多连接 `COPY OUT` 与服务派发批读保留协作调度
-    （`compio-service` 批派发按 `quantum_units = (depth * 2).clamp(4, 256)` 设置协作配额）；
+  - 本库在 Linux 上按单线程 worker 模型配置 Compio `ProactorBuilder`（启用 `single_issuer`、`coop_taskrun`、
+    `taskrun_flag`、`defer_taskrun` 与 `thread_pool_limit = 4`；`compio-multishot` 将每 worker 受管缓冲池固定为 `4 MiB`——
+    `copy_out` 设为 `128 × 32 KiB`、其余负载设为 `512 × 8 KiB`，兼顾零 `ENOBUFS` 重武装与物理核 L2/L3 缓存局部性），
+    同时对 `COPY` 配置 `256 KiB` 请求帧上限，并将接收缓冲容量在 `copy_in` 设为 `128 KiB`、
+    在 `copy_out` 设为 `256 KiB`。
+  - 当单条连接独占 worker（`max_conns_per_worker <= 1`）或处于非流式导出的 `D = 1` 单在途路径
+    （`workload != copy_out`，每次往返自然挂起让出事件循环，涵盖 `compio:1`、`compio-multishot:1`、
+    `compio-pool:1`、`compio-pool-crate:1`、`compio-service:1`、`compio-tx-pipeline:1`、
+    `write:1`、`tls:1` 与 `copy_in:1`）时统一使用 `ExecutionScheduling::Uninterrupted`；
+    当同一 worker 并发承载多条连接（`max_conns_per_worker > 1`）执行高深度流水线或连续流式 `copy_out` 时，
+    统一使用 `ConnectionOptions::internet_service()` 默认的 `ExecutionScheduling::Cooperative { max_work_per_turn: 64 }`
+    （`64 KiB` 时间片）协作让出，确保单批已就绪帧完整排空并借网络挂起补满额度，防止单条高吞吐连接饥饿同核伙伴连接。
+    TCP/TLS 在 `inflight > 1 && max_conns_per_worker > 1` 时采用 `TcpOptions::high_throughput()`
+    （`SendPolicy::CoalesceBuffered`），其余场景采用 `TcpOptions::low_latency()`
+    （`SendPolicy::BeforeBufferedRead`）消除单连接部分批气泡；
+    `AF_UNIX` 在 `inflight > 1` 时采用 `UnixOptions::high_throughput()`（`SendPolicy::CoalesceBuffered`）。
     `tokio-tpc` 与 `tokio-tpc-mux` 使用每 worker 独立单线程 runtime；各 worker 在指定 SMT 兄弟核集合内运行，监视器核对每个线程的亲和范围。
 
 ### 样本门槛与分位统计
 
-每次测量独立记录完成数和直方图计数，两者必须相等。正式单元至少采集 10,000 条延迟，并满足各阶段最短业务时长，以在最慢负载也保留可比较的 p99 尾部。
+每次测量独立记录业务完成数（`completed`）和直方图观测数（`latency_samples`）。
+正式单元至少采集 `MIN_SAMPLES = 10,000` 个业务样本，并满足各阶段最短业务时长。
+正式测量轮执行零业务错误准入：任一连接或任务在预热或测量窗口内出现建连失败、协议或 SQL 错误、
+返回值或行数校验不符、超时或提前退出时，客户端立即停止新请求接纳并以非零状态码退出，
+运行器与汇总器拒绝接纳任何含业务错误的轮次（异常与恢复语义由独立功能测试套件覆盖，不混入稳态延迟分布）。
 
-`COPY IN` 按一次导入的整批计一条独立延迟，导入行数与载荷字节另列；`COPY OUT` 按实际交付行计数。
+`COPY IN` 与 `COPY OUT` 的样本单位统一对齐为实际导入与导出的行（`completed` 记录已完成行数，
+`sample_unit` 分别为 `committed_row` 与 `delivered_row`）：`COPY IN` 每完成一整批
+（默认 `COPY_IN_ROWS = 1,000` 行）累加对应已提交行数并记录 1 条真实批完成延迟
+（`latency_samples = completed / COPY_IN_ROWS`），`requests_s` 与 `inclusive_batches_s` 另行报告每秒完成批数。
 
-带墙钟预算的计划根据各构建自己的短测速率选择配额：最慢负载的硬性下限为 `10,000` 条观测，剩余预算按同组配额拉升至可分辨 `p99.999999` 所需的亿级样本门槛（`FULL_TAIL_SAMPLES = 10^8`），也可显式指定 `MIN_SAMPLES`。
+样本配额支持以下两种运行规程，统一按各轮最少实际延迟观测数 `N_lat`（`latency_samples`）执行
+`N_lat × (1 − p) ≥ 1` 可分辨性门控，仅展示满足观测数量的尾分位：
 
-每个分位按各轮最少观测数计算可分辨性，只有 `N × (1 − p) ≥ 1` 时才展示相应分位（因此 `p99.999999` 要求 `N ≥ 10^8`）；极端分位需结合最大值与重复轮次解读。
+- **10 小时墙钟预算模式**（`campaign.py init --budget-minutes ... --quota-policy tiered`，单计划上限 `MAX_BUDGET_MINUTES = 600`）：
+  根据各构建自身的短测速率分配配额，最慢负载的硬性下限为 `10,000` 个业务样本；
+  对高吞吐路径（`D >= 64`、多路复用、`tx_pipeline`、`copy_in`、`copy_out`）中可在单步时间帽内跑满亿级业务样本的适配器优先锁定
+  `FULL_TAIL_SAMPLES = 10^8` 个业务样本，串行或受限可比组共享同组可达到的等时长样本配额（无人工低上限）。
+  单请求对应一条延迟观测的负载在 `N ≥ 10^8` 时 `N_lat ≥ 10^8`，完整分辨至 `p99.999999`；
+  `COPY IN` 按批统计提交延迟，在 `10^8` 已提交行、默认每批 `1,000` 行时 `N_lat = 10^5` 批，按门控诚实展示至 `p99.999`。
+  `allocations` 诊断赛道职责为采集稳态 `allocs/op`、`alloc_bytes/op` 与 200 ms 堆时序，按紧凑最短有效窗口冻结样本。
+- **单阶段不限时深度验证**：不启用墙钟预算而显式传入 `MIN_SAMPLES=100000000`（或 `<PHASE>_MIN_SAMPLES`）时，
+  运行器对每轮强制要求业务完成数达到该门槛（单轮上限 `MAX_SECONDS` 默认为七天），未达标轮次直接拒绝；
+  若需将 `COPY IN` 的批延迟观测数 `N_lat` 也推至更高分位，可在不限时专项验证中相应提高 `COPY_IN_MIN_SAMPLES` 或调小 `COPY_IN_ROWS`。
+
+极端分位上方有效观测数有限，解读时须结合各轮原始值与最大值。
 
 默认执行成对正反两轮，固定随机种子生成首轮顺序，下一轮完整反序。
 需要增加配对偶数轮次时，可在直跑或初始化计划时指定：
 
 ```sh
 ROUNDS=4 OUT_DIR="$RUN_DIR" bash bench-compare/run-all.sh
+```
+
+```sh
 python3 -B bench-compare/campaign.py init "$CAMPAIGN" --mode native --rounds 4 --cpus "$CLIENT_CPUS"
 ```
 
-`COPY IN` 以驱动报告导入行数的一批为一条观测：`tokio-postgres` 与同步 `postgres` 在收到 `CommandComplete` 时报告行数（由后台驱动消费 `ReadyForQuery`），本库、`pgx`、`SQLx` 及 `seaorm-sqlx-copy` 在收到 `ReadyForQuery` 后返回，同步 Diesel 从 `libpq` 读取影响行数并排空剩余结果后返回。
-各组在计时外另行核对整段对其他会话可见的行数。
+`COPY IN` 每批记录一次真实提交延迟，并按实际提交行数累加 `completed`：
+`tokio-postgres` 与同步 `postgres` 在收到 `CommandComplete` 时报告行数（由后台驱动消费 `ReadyForQuery`），
+本库、`pgx`、`SQLx` 及 `seaorm-sqlx-copy` 在收到 `ReadyForQuery` 后返回，
+同步 Diesel 从 `libpq` 读取影响行数并排空剩余结果后返回。各组在计时外另行核对整段对其他会话可见的行数。
 
 `COPY OUT` 计交付行间隔（首行含启动耗时），载荷字节另计；多配置阶段仅接受偶数轮次并由报告复核实测顺序。
 
 正式测量前给每个实现相同预算扫描连接数、深度与线程数，锁定参数、重建输出目录后完整测量。
 闭环结果仅描述客户端实际生成的请求，停顿期间无模拟到达流量。
 
-Rust 与 Go 使用相同的 10,240 个纳秒分桶，每份保留最高的 16,384 条原始观测；最近秩为 `ceil(N × p)`，精确尾部以外给出桶上界，内存随并行统计实例数增长且与 N 无关。
+Rust 与 Go 使用相同的 10,240 个纳秒分桶，每份保留最高的 16,384 条原始观测；
+最近秩为 `ceil(N × p)`，精确尾部以外给出桶上界，内存随并行统计实例数增长且与 N 无关。
 
-采集 p50、p90、p99、p99.9、p99.99、p99.999、p99.9999、p99.99999、p99.999999 和最大值；相邻 `COPY OUT` 行可能在同一时钟刻度内到达，保留量化为零的观测。
+采集 p50、p90、p99、p99.9、p99.99、p99.999、p99.9999、p99.99999、p99.999999 和最大值；
+相邻 `COPY OUT` 行可能在同一时钟刻度内到达，保留量化为零的观测。
 N 刚达到门槛时，最极端分位上方仅约一个观测，需结合各轮原始值与最大值判断。
 
 ## 部署与隔离
@@ -158,10 +225,12 @@ runuser -u postgres -- psql -Xw -h /var/run/postgresql -p "$CPG_PORT" -d "$CPG_D
 在同一端点重复部署会沿用已有凭据。脚本在安装软件前核对内网地址、端口、基准角色的专用 HBA 条目和已有 TLS 证书。
 更换节点时应先停止相关批次，备份两端权限为 `600` 的连接配置以及数据库机的证书和私钥，并在旧数据库 `pg_hba.conf` 中撤销退役客户端规则并重载。
 
-原机迁移时，须同步使数据库机 `/root/cpg-bench/db.env`、`conf.d/99-cpg-bench.conf` 与客户端 `/root/cpg-bench/client.env` 指向同一目标并核对 `pg_hba.conf` 来源白名单。
+原机迁移时，须同步使数据库机 `/root/cpg-bench/db.env`、`conf.d/99-cpg-bench.conf` 与客户端 `/root/cpg-bench/client.env`
+指向同一目标并核对 `pg_hba.conf` 来源白名单。
 证书轮换时将匹配的证书与密钥放入 `/etc/postgresql/19/main/tls/`（SAN 须含新 DNS 名称和内网 IP），同步更新两端 `/root/cpg-bench/tls/ca.pem` 后再执行部署命令。
 
-在客户端机设置 `DB_PRIVATE_ADDR`，同步数据库角色凭证、CA（以及运行 `live_mtls` 所需的 `client.crt` / `client.key`）至 `/root/cpg-bench/tls/` 受保护位置（`client.key` 权限设为 `600`）。
+在客户端机设置 `DB_PRIVATE_ADDR`，同步数据库角色凭证、CA（以及运行 `live_mtls` 所需的 `client.crt` / `client.key`）
+至 `/root/cpg-bench/tls/` 受保护位置（`client.key` 权限设为 `600`）。
 使用 SSH ControlMaster 复用运维会话，只通过内网传输测量流量。
 客户端错误日志、私钥、凭证和带地址的运维记录仅保留在测试环境。
 
@@ -171,7 +240,7 @@ bash bench-compare/build.sh
 DRY_RUN=1 bash bench-compare/run-all.sh
 ```
 
-六个 Rust 对照程序共用本目录的 Cargo 工作区、锁文件和 release 配置，`build.sh` 按各自特性逐一构建；
+八个 Rust 对照程序共用本目录的 Cargo 工作区、锁文件和 release 配置，`build.sh` 按各自特性逐一构建；
 `CARGO_TARGET_DIR`（默认 `target/bench-compare`）下按源码指纹分子目录存放编译产物，保证相同输入复用缓存、不同修订互不串味。
 
 Rust 工具链取自仓库根目录 `rust-toolchain.toml`，Go 编译器取自 `go-pgx-client/go.mod`，构建与编排需 Python 3.11+。
@@ -186,7 +255,8 @@ bash scripts/test-postgres.sh --bench-clients bench-compare/bin/allocations
 
 ### 客户端发压环境
 
-在专用 Bash 会话中，只用 `CPG_HOST`、`CPG_PORT`、`CPG_DATABASE`、`CPG_USER` 和 `CPG_PASSWORD` 声明数据库连接，并按场景设置 `CPG_TLS_SERVER_NAME`、`CPG_TLS_CA_PEM`。
+在专用 Bash 会话中，只用 `CPG_HOST`、`CPG_PORT`、`CPG_DATABASE`、`CPG_USER` 和 `CPG_PASSWORD` 声明数据库连接，
+并按场景设置 `CPG_TLS_SERVER_NAME`、`CPG_TLS_CA_PEM`。
 
 发压前清除会话继承的 PostgreSQL 客户端 `PG*` 环境变量（例如 `PGOPTIONS`、`PGSERVICE` 与 `PGSERVICEFILE` 可能改变 pgx 或 libpq 的会话参数）。
 在同一会话中执行选参、确认和独立探针轮，保持连接配置一致。
@@ -201,10 +271,12 @@ set +a
 ## 用同一预算选择连接数与 worker 数
 
 长周期矩阵使用 native 构建在独立目录中逐阶段选参，客户端沿用正式配置清单、SQL、适配器及指定的一对 SMT 兄弟核。
-每阶段所有客户端共享三种连接数与两种 worker 数（预登记时可显式指定网格）；常规候选默认预热 2 秒、计时 5 秒，相邻两轮按种子正序与逆序执行。
+每阶段所有客户端共享三种连接数与两种 worker 数（预登记时可显式指定网格）；
+常规候选默认预热 1 秒、计时 1 秒（可通过 `--warmup` 与 `--seconds` 显式覆盖），相邻两轮按种子正序与逆序执行。
 
-`COPY IN` 采用等额持久批（默认预热与测量各 10,000 批，与正式分段相同），预登记时可用 `COPY_IN_ROWS`、`COPY_OUT_ROWS`、`WRITE_ROWS` 覆盖默认行数（1,000 / 200,000 / 200,000）。
-在独立连接上核对两次提交后的可见行数、清表并执行 `CHECKPOINT`；选型吞吐使用含启动、核验及清理的墙钟时长，同时保留业务窗口批吞吐。
+`COPY IN` 采用等额持久批（默认预热与测量各 10,000 批，与正式分段相同），预登记时可用 `COPY_IN_ROWS`、
+`COPY_OUT_ROWS`、`WRITE_ROWS` 覆盖默认行数（1,000 / 200,000 / 200,000）。
+在独立连接上核对两次提交后的可见行数、清表并执行 `CHECKPOINT`；选型吞吐使用含启动、核验及清理的墙钟时长，同时保留业务窗口行吞吐。
 
 数据库端应按正式测量章节提前启动资源采样，让完整阶段落入同一份采样区间；客户端应使用已加载私网连接参数的环境。
 
@@ -213,15 +285,33 @@ set +a
 
 ```sh
 python3 -B bench-compare/pilot.py init "$PILOT" --phase "$PHASE" --cpus "$CLIENT_CPUS" --seed 17 --dry-run
+```
+
+```sh
 python3 -B bench-compare/pilot.py init "$PILOT" --phase "$PHASE" --cpus "$CLIENT_CPUS" --seed 17
+```
+
+```sh
 python3 -B bench-compare/pilot.py run "$PILOT" --phase "$PHASE" --work-root "$WORK"
+```
+
+```sh
 python3 -B bench-compare/pilot.py select "$PILOT" --phase "$PHASE" --db-csv "$DB_TIMESERIES"
 ```
 
-运行器把监控和控制进程固定在发压核以外，每次重建负载数据；每个完成的候选写入带校验摘要的原子回执并同步到磁盘。
+运行器把监控和控制进程固定在发压核以外（通过 `topology.py --monitor` 排除发压核、数据库核及各自超线程兄弟核）；
+共享不变夹具的只读阶段（`read`、`group_batch`、`tls`、`copy_out`、`concurrency`）在待运行短测开始前统一预建一次
+`cpg_bench_read` 或 `cpg_bench_copy_out`（执行 `VACUUM (FREEZE, ANALYZE)` 与 `CHECKPOINT`），测量单次建表与检查点耗时
+`stage_reset_seconds` 计入导出 `choices.json` 的 `setup_seconds`、并在阶段收尾时统一清表；
+变更表状态的阶段（`write`、`tx_pipeline`、`copy_in`）在单元窗口外重建对应夹具并清理；
+每个完成的候选写入带校验摘要的原子回执并同步到磁盘。
+同机 Unix 域套接字下 `pilot.py` 在 `init` 阶段即拦截 TLS 阶段并校验 `CPG_DB_CPUS`，
+在 `run` 时将 `transport`、`unix_path` 与 `db_cpus` 冻结入 `environment.json`，并在 `select` 时强制复核数据库实测亲和集、
+将 `transport` 与 `db_cpus` 同步写入 `choices.json` 供 `--follow-native` 与 `campaign.py` 在 `init` 阶段绑定赛道。
 
 中断后重复同一运行命令时，程序核对计划、构建、数据库实例和客户端环境，只重跑缺少完整回执的候选。
-每个阶段均可先完成并独立冻结；完整矩阵共 122 个配置，按默认两轮网格计有 1,464 个短测单元。
+每个阶段均可先完成并独立冻结；双机私网完整矩阵共 144 个配置，按默认两轮网格计有 1,728 个短测单元
+（同机 Unix 域套接字共 106 个配置、1,272 个短测单元）。
 
 选型将每个配置的吞吐按同轮网格中位数归一化并以最弱一轮为准：
 与最佳值相差 5% 以内时，按所有候选均可解析的 `p99`（样本不足时退回 `p50`）比较最慢一轮；延迟相差 10% 以内时优先选更少的连接和 worker。
@@ -248,13 +338,15 @@ python3 -B bench-compare/pilot.py run "$ALLOC_PILOT" --phase "$PHASE" --work-roo
 python3 -B bench-compare/pilot.py select "$ALLOC_PILOT" --phase "$PHASE" --db-csv "$ALLOC_DB_TIMESERIES"
 ```
 
-每种构建的选择文件保存较慢轮的有效速率、含维护的速率和最大的准备开销。
+每种构建的选择文件（`choices.json`）冻结源码、正式方法与短测方法指纹（`source_sha256`、`method_sha256`、
+`pilot_method_sha256`）及赛道参数（`transport`、`db_cpus`），并保存较慢轮的有效速率、含维护的速率和最大的准备开销。
 正式计划按各自观测外推，先扣除预留时间，再满足每个配置的最短窗口。
 
 剩余预算用于提高同组样本门槛，上限取可分辨最深分位所需的观测数（`COPY IN` 按完整段向上取整）。
 预算不足以完成最短窗口时，预检列出所需时间；短测与构建的时间另计。
 
-独立校准与确认研究使用 `tuning.py`，选型依据写入 `selection_tails`（其中每个分位都须由预登记样本下限保证）。
+独立校准与确认研究使用 `tuning.py`（同样支持 `--unix-path` 与 `--db-cpus` 或对应环境变量并复核数据库 CPU 亲和掩码），
+选型依据写入 `selection_tails`（其中每个分位都须由预登记样本下限保证）。
 
 确认报告的 `comparable_tails` 列出同一模式、深度和目标并发下所有候选在两遍实际都可分辨的分位；候选某一轮样本不足时，整组对应的比较列留空。
 
@@ -262,39 +354,77 @@ python3 -B bench-compare/pilot.py select "$ALLOC_PILOT" --phase "$PHASE" --db-cs
 
 ### 同机 Unix 域套接字对照压测（物理核严格隔离）
 
-为测量无网络栈与 NIC 往返开销时的客户端纯协议与运行时上限，全部 7 个对照客户端与编排脚本原生支持同机 Unix 域套接字（通过 `CPG_UNIX_PATH` 显式启用，覆盖明文 6 阶段：`read`、`group_batch`、`write`、`copy_in`、`copy_out`、`concurrency`）。
+为测量无网络栈与 NIC 往返开销时的客户端纯协议与运行时上限，全部 9 个对照客户端与编排脚本原生支持同机 Unix 域套接字
+（通过 `CPG_UNIX_PATH` 显式启用，覆盖明文 7 阶段：`read`、`group_batch`、`write`、`tx_pipeline`、`copy_in`、`copy_out`、`concurrency`）。
 
 同机运行必须先在数据库节点完成三方物理核隔离，避免数据库先于客户端饱和造成误判：
 
-1. **三方物理核划分**（以 16 核 32 线程相邻兄弟核拓扑的数据库机为例，实际运行以 `thread_siblings_list` 为准）：
+1. **三方物理核划分**（以 [双机配置记录](environments/ecs-x86_64.md) 中 16 核 32 线程相邻兄弟核拓扑的数据库机为例，
+   8 核 16 线程节点可相应划为 `0,1`、`2-13` 与 `14,15`，实际运行以 `thread_siblings_list` 为准）：
    - **客户端发压核心（`CLIENT_CPUS`）**：独占 1 颗物理核（2 逻辑线程，例如 `0,1`）。
-   - **监控与编排核心**：独占 1 颗物理核（2 逻辑线程，例如 `2,3`），运行 `client_monitor.py`、`db_monitor.py` 与 `clock_probe.py`。
-   - **PostgreSQL 19 数据库核心（`CPG_DB_CPUS`）**：独占剩余 **14 颗物理核（28 逻辑线程）**，例如 `4-31`，与客户端保持 14:1 物理核配比。
+   - **PostgreSQL 19 数据库核心（`CPG_DB_CPUS`）**：独占 **14 颗物理核（28 逻辑线程）**，例如 `2-29`，与客户端保持 14:1 物理核配比。
+   - **监控与编排核心**：独占剩余 1 颗物理核（2 逻辑线程，例如 `30,31`），运行 `client_monitor.py`、`db_monitor.py` 与 `clock_probe.py`。
 2. **启用本地 `SCRAM-SHA-256` 认证并固定数据库核心**：
 
    ```sh
-   ENABLE_UNIX_LOCAL=1 DB_CPUS="4-31" CLIENT_CIDR="<CLIENT_PRIVATE_IP>/32" \
-       bash bench-compare/provision-db.sh "<DB_PRIVATE_IP>" 55432
+   ENABLE_UNIX_LOCAL=1 DB_CPUS="2-29" CLIENT_CIDR="$CLIENT_CIDR" \
+       bash bench-compare/provision-db.sh "$DB_PRIVATE_ADDR" 55432
    ```
 
-3. **启动数据库监控**（无网卡模式使用 `CPG_INTERFACE=unix`，并导出 `CLIENT_CPUS` 确保采样器避开客户端与数据库物理核）：
+3. **同步或构建对照二进制并在数据库节点加载干净连接环境**（从同架构客户端机同步已通过校验的
+   `bench-compare/bin/{native,allocations}` 或通过 [build.sh](build.sh) 本地构建；
+   清理会话继承的残留 `PG*` 变量后加载 `/root/cpg-bench/db.env`，并补齐 `CPG_HOST=127.0.0.1` 等本机默认值）：
+
+   ```bash
+   if [ ! -d bench-compare/bin/native ] || [ ! -d bench-compare/bin/allocations ]; then
+       bash bench-compare/build.sh
+   fi
+   for pg_setting in "${!PG@}"; do unset "$pg_setting"; done
+   set -a
+   . /root/cpg-bench/db.env
+   CPG_HOST=127.0.0.1
+   CPG_TLS_CA_PEM="${CPG_TLS_CA_PEM:-/root/cpg-bench/tls/ca.pem}"
+   CPG_TLS_SERVER_NAME="${CPG_TLS_SERVER_NAME:-postgres.local}"
+   set +a
+   ```
+
+4. **启动数据库监控**（无网卡模式使用 `CPG_INTERFACE=unix`，并绑定至独立监控核，避开客户端与数据库物理核）：
 
    ```sh
-   CPG_INTERFACE=unix CLIENT_CPUS="0,1" \
+   taskset -c 30,31 env CPG_INTERFACE=unix CLIENT_CPUS="0,1" \
        python3 -B bench-compare/db_monitor.py "$DB_UNIX_TS" 200
    ```
 
-4. **执行同机 Unix 域套接字矩阵**（启动前由 `topology.py` 强制校验 `CLIENT_CPUS`、监控核与 `CPG_DB_CPUS` 三方零物理核重叠，且数据库核数至少为客户端的 2 倍）：
+5. **执行同机 Unix 域套接字矩阵**（启动前由 `topology.py` 强制校验 `CLIENT_CPUS`、监控核与 `CPG_DB_CPUS`
+   三方零物理核重叠，且数据库核数至少为客户端的 2 倍）：
 
    ```sh
    CPG_UNIX_PATH=/var/run/postgresql/.s.PGSQL.55432 \
-   CPG_DB_CPUS="4-31" \
+   CPG_DB_CPUS="2-29" \
    CLIENT_CPUS="0,1" \
    OUT_DIR="$UNIX_RUN_DIR" \
        bash bench-compare/run-all.sh
    ```
 
-> 同机 Unix 域套接字不经过网卡，`rx_bytes` 与 `tx_bytes` 按契约记为 `0`；有效协议载荷吞吐仍通过 `payload_bytes` 精确记录，数据库饱和度仍通过 `db_monitor.py` 的 `cpu_usec`、`cpu_budget_cores` 与 `--bottlenecks` 完整核验。
+> 同机 Unix 域套接字不经过网卡，客户端与数据库侧的 `rx_bytes`、`tx_bytes` 及对应的每操作字节、速率列按契约记为 `0`；
+> 有效协议载荷吞吐仍通过 `payload_bytes` 精确记录，
+> 数据库饱和度仍通过 `db_monitor.py` 的 `cpu_usec`、`cpu_budget_cores` 与 `--bottlenecks` 完整核验。
+
+### 双赛道工时预算分配
+
+在 [双机配置记录](environments/ecs-x86_64.md) 节点上，结合 `pilot.py` 只读表阶段级预建（默认 `1s` 预热 + `1s` 测量窗口）、
+`ALLOC_TIMESERIES=1` 诊断轨道默认紧凑窗口（`WARMUP=1`、`SECONDS=2`；`copy_in` 为独立预热段 + `SECONDS=2`）
+与 `campaign.py` 默认 `tiered` 配额策略（单计划上限 `MAX_BUDGET_MINUTES = 600`），
+双赛道（`ecs-vpc` 双机私网 + `ecs-uds` 同机 Unix 域套接字）端到端参考工时分配如下：
+
+| 执行环节 | 覆盖范围与配置说明 | 参考工时 |
+| --- | --- | ---: |
+| 构建、环境校准与全客户端冒烟 | 双构建模式编译、拓扑/路由/数据库基线预检与全客户端功能冒烟（含 UDS `copy_out`） | `15 分钟` |
+| 双赛道连接数与 worker 短测自动选型（`pilot.py`，含 `native` 3,000 单元与 `allocations` `--follow-native` 500 单元） | `ecs-vpc` + `ecs-uds` 双赛道，只读表（含 `copy_out`）阶段级预建 + 默认 `1s` 预热 / `1s` 采样窗口 + `copy_in` `10,000` 批段 | `190 分钟` |
+| 双机私网赛道（`ecs-vpc`：`native` 185 分钟 + `allocations` 30 分钟） | 9 阶段成对两轮（每模式 288 单元；首单元保留完整 `ping` 快照，后续单元跳过重复 `ping` 睡眠） | `215 分钟` |
+| 同机 Unix 域套接字赛道（`ecs-uds`：`native` 120 分钟 + `allocations` 20 分钟） | 7 阶段成对两轮（每模式 212 单元，三方物理核隔离） | `140 分钟` |
+| 双轨归并、核验与全套图表生成 | 双端采样归属、全阶段 `campaign.py assemble` 归并复核与 `make_charts.py` 全套出图 | `15 分钟` |
+| **合计** | **双赛道端到端全流程（另留 `25 分钟` 全局机动余量）** | **`575 分钟`** |
 
 ### 长周期矩阵分批执行
 
@@ -303,20 +433,53 @@ python3 -B bench-compare/pilot.py select "$ALLOC_PILOT" --phase "$PHASE" --db-cs
 
 普通版与分配诊断版使用独立计划；先按上一节完成独立等预算短测，定下各模式的连接数与 worker 数。
 
-加载客户端环境后，分别为每个构建收集八个阶段的选择文件。
-下例将八小时墙钟目标均分给两份计划：默认 122 个配置、每模式 244 单元，预留 20% 时间后每单元平均约有 47 秒可用（各组实际秒数取决于短测结果，预览列出分阶段预计耗时，仅新执行的正式轮产生发布指标）：
+加载客户端环境后，分别为每个构建收集各阶段的选择文件。
+下例按上表工时分配，为双机私网（默认 144 个配置、每模式 288 个正式单元，`185` / `30` 分钟）与同机 UDS
+（默认 106 个配置、每模式 212 个正式单元，`120` / `20` 分钟）的 `native` 主赛道及 `allocations` 诊断赛道冻结墙钟预算
+（默认 `--quota-policy tiered` 对高吞吐路径——`D >= 64`、多路复用、`tx_pipeline`、`copy_in`、`copy_out`——中可在单步时间帽内
+跑满亿级业务样本的适配器优先锁定 `N >= 10^8` 极深分位，串行 `D = 1` 或受限可比组共享同组可达到的等时长样本配额）：
 
 ```bash
 for mode in native allocations; do
-    if [[ $mode == native ]]; then pilot_root=$PILOT; else pilot_root=$ALLOC_PILOT; fi
+    if [[ $mode == native ]]; then
+        pilot_root=$PILOT
+        budget_args=(--budget-minutes 185 --quota-policy tiered)
+    else
+        pilot_root=$ALLOC_PILOT
+        budget_args=(--budget-minutes 30 --quota-policy tiered)
+    fi
     choices=()
-    for phase in read group_batch write tls tls_connect copy_in copy_out concurrency; do
+    for phase in read group_batch write tx_pipeline tls tls_connect copy_in copy_out concurrency; do
         choices+=(--choices "$pilot_root/$phase/choices.json")
     done
     args=(--mode "$mode" --cpus "$CLIENT_CPUS" --rounds 2 --seed 17
-          --budget-minutes 240 --reserve-percent 20 "${choices[@]}")
+          "${budget_args[@]}" --reserve-percent 15 "${choices[@]}")
     python3 -B bench-compare/campaign.py init "$PLAN_ROOT/$mode" "${args[@]}" --dry-run
     python3 -B bench-compare/campaign.py init "$PLAN_ROOT/$mode" "${args[@]}"
+done
+```
+
+同机 Unix 域套接字赛道初始化 7 个明文阶段并按 `120` / `20` 分钟分配预算：
+
+```bash
+for mode in native allocations; do
+    if [[ $mode == native ]]; then
+        pilot_root=$UNIX_PILOT
+        budget_args=(--budget-minutes 120 --quota-policy tiered)
+    else
+        pilot_root=$UNIX_ALLOC_PILOT
+        budget_args=(--budget-minutes 20 --quota-policy tiered)
+    fi
+    choices=()
+    for phase in read group_batch write tx_pipeline copy_in copy_out concurrency; do
+        choices+=(--choices "$pilot_root/$phase/choices.json")
+    done
+    args=(--mode "$mode" --cpus "$CLIENT_CPUS" --rounds 2 --seed 17
+          "${budget_args[@]}" --reserve-percent 15 "${choices[@]}")
+    CPG_UNIX_PATH=/var/run/postgresql/.s.PGSQL.55432 CPG_DB_CPUS="2-29" \
+        python3 -B bench-compare/campaign.py init "$UNIX_PLAN_ROOT/$mode" "${args[@]}" --dry-run
+    CPG_UNIX_PATH=/var/run/postgresql/.s.PGSQL.55432 CPG_DB_CPUS="2-29" \
+        python3 -B bench-compare/campaign.py init "$UNIX_PLAN_ROOT/$mode" "${args[@]}"
 done
 ```
 
@@ -366,7 +529,12 @@ python3 -B bench-compare/campaign.py prepare "$CAMPAIGN" --work-root "$WORK" --r
 
 转存时保持包在归档卷上的相对位置并备份计划目录的小型账本；先在目的卷通过 `verify`，再按保留策略回收已签收单元的工作目录与临时副本。
 
-若进程中断，先查看 `status` 并确认旧进程已退出。未封存的成功测量可直接重试 `seal`；业务测量失败或未签收原始文件遗失时，`--retry` 会保留前次现场并创建新预约。
+若进程中断，先查看 `status` 并确认旧进程已退出。未封存的成功测量可直接重试 `seal`；
+业务测量失败或未签收原始文件遗失时，`--retry` 会保留前次现场并创建新预约。
+
+```sh
+python3 -B bench-compare/campaign.py status "$CAMPAIGN" --store "$STORE"
+```
 
 目录误选、网络或存储故障修复后可重试同一次 `seal`；若所需资源原件确已丢失，在带票号的封存检查失败后可显式退役该票再重试（退役原因随下一次签收归档，已签收序号只接受原包复核）：
 
@@ -374,10 +542,14 @@ python3 -B bench-compare/campaign.py prepare "$CAMPAIGN" --work-root "$WORK" --r
 python3 -B bench-compare/campaign.py retire "$CAMPAIGN" --ticket "$TICKET" --reason resource_missing
 ```
 
+`assemble` 可指定 `--phase` 归并单个阶段，也可省略 `--phase` 一次性将计划内所有已完整签收的阶段归并至汇总目录
+（同时写出 `build-info.json`、含 `phases` 列表的 `campaign.json`、`execution-order-<phase>.csv` 与 `prior-attempts-<phase>.csv`）：
+
 ```sh
 python3 -B bench-compare/campaign.py rebuild "$NEW_CAMPAIGN" --store "$COLD_STORE" \
     --campaign-id "$CAMPAIGN_ID" --plan-sha256 "$PLAN_SHA256" --last-receipt-sha256 "$LAST_RECEIPT_SHA256"
 python3 -B bench-compare/campaign.py restore "$CAMPAIGN" --store "$COLD_STORE" --index "$INDEX" --output "$NEW_UNIT"
+python3 -B bench-compare/campaign.py assemble "$CAMPAIGN" --store "$COLD_STORE" --output "$SUMMARY_DIR"
 python3 -B bench-compare/campaign.py assemble "$CAMPAIGN" --store "$COLD_STORE" --phase read --output "$NEW_REPORT"
 ```
 
@@ -416,25 +588,30 @@ OUT_DIR="$RUN_DIR" bash bench-compare/run-all.sh
 ALLOC_TIMESERIES=1 OUT_DIR="$ALLOC_DIR" bash bench-compare/run-all.sh
 ```
 
-第一套二进制使用原生分配器，第二套打开 Rust 的分配计数器，Go 的分配指标取自运行时，两套结果分开归档。
+第一套二进制使用原生分配器，第二套打开 Rust 的分配计数器（`ALLOC_TIMESERIES=1` 未显式指定 `<PHASE>_WARMUP` / `<PHASE>_SECONDS` 时，
+各阶段默认采用 `WARMUP=1`、`SECONDS=2` 紧凑窗口，`copy_in` 为独立预热段 + `SECONDS=2`），Go 的分配指标取自运行时，两套结果分开归档。
 
-分配轮的每个客户端每 200 ms 写一条累计堆分配次数与字节样本（复用固定行缓冲）：Rust 读分片原子计数并排除专用采样线程自身的分配，Go 读运行时的堆对象、tiny 对象和字节计数。
+分配轮的每个客户端每 200 ms 写一条累计堆分配次数与字节样本（复用固定行缓冲）：
+Rust 读分片原子计数并排除专用采样线程自身的分配，Go 读运行时的堆对象、tiny 对象和字节计数。
 
-原始文件与每轮进程时序同目录，`heap-timeseries-<phase>.csv` 额外给出同一业务窗口内相邻样本按单调时长换算的分配速率；测量前用独立短跑验证每个模式和本机内核的 `io_uring` 能力。
+原始文件与每轮进程时序同目录，`heap-timeseries-<phase>.csv` 额外给出同一业务窗口内相邻样本按单调时长换算的分配速率；
+`run-matrix.sh` 在每阶段启动前由 `preflight()` 校验 `/proc`、CPU/SMT 亲和隔离、路由网卡或 Unix 套接字、二进制存在性及数据库基线参数，
+而各客户端模式的功能正确性与本机 `io_uring` 多发射适配能力在正式压测前按[部署与隔离](#部署与隔离)中的冒烟步骤（`smoke_clients.py`）独立验证。
 
 经内网把数据库时序放入客户端结果目录。采样器依据 PostgreSQL 实际进程亲和集、有效 cpuset 与祖先 cgroup CPU 配额记录预算，采样线程固定在独立核心上；
 汇总同时保存实际 CPU 掩码，调优两遍须使用同一数据库 CPU 集合。
 
 在客户端用 Python 标准库逐轮核对原始输出、工作量、业务载荷与计时后生成汇总与代表轮时序。
 `COPY IN` 从各段原始直方图重新合并整轮分位，并可随 `summary/` 一并交付 `round.json`、`merged.csv`、`histogram.json.gz` 与 `visible-rows.csv` 供复核。
-在报告机（Python 3.11+）安装绘图依赖后执行（可选传入 `--db-cpu-budget` 核对数据库预算，以及 `--alloc-dir` 将独立分配轨道的 `allocs/op` 叠加到 `native` 资源分解图底栏）：
+在报告机（Python 3.11+）安装绘图依赖后执行（可选传入 `--db-cpu-budget` 核对数据库预算，
+以及 `--alloc-dir` 将独立分配轨道的 `allocs/op` 与 `alloc_bytes/op` 叠加到全部现存阶段的资源分解图与分配明细图）：
 
 ```sh
 python3 -m pip install -r bench-compare/requirements-charts.txt
 ```
 
 ```sh
-for phase in read group_batch write tls tls_connect copy_in copy_out concurrency; do
+for phase in read group_batch write tx_pipeline tls tls_connect copy_in copy_out concurrency; do
     python3 -B bench-compare/summarize.py \
         --input "$RUN_DIR/all-$phase.csv" --db-csv "$RUN_DIR/db.csv" \
         --raw-dir "$RUN_DIR/raw-$phase" --phase "$phase" \
@@ -452,8 +629,9 @@ python3 -B bench-compare/make_charts.py \
 ### 汇总字段与时钟校准
 
 - **业务计时与吞吐口径**：逐轮 CSV 保留操作数、直方图样本数、载荷字节、吞吐、分位、进程 CPU、RSS、上下文切换、读写调用、单调时钟经过的纳秒数和 Unix 起止时间。
-  速率与 CPU 核数以单调时长为分母，Unix 时间用于跨机对齐。点查吞吐为 QPS，写入吞吐为事务/s，COPY 分别计驱动报告导入批/s 和交付行/s，载荷 Bytes/s 由有效载荷字节除以窗口时长。
-  汇总列出样本单位、业务请求/s 与业务 SQL 语句/s（建连场景以连接/s 计且 SQL 速率留空，写事务计三条 SQL，一次 COPY OUT 命令对应预先声明且已校验的整组行帧）。
+  速率与 CPU 核数以单调时长为分母，Unix 时间用于跨机对齐。点查吞吐为 QPS，写入吞吐为事务/s，`COPY IN` 与 `COPY OUT` 主吞吐均按行/s 统计，载荷 Bytes/s 由有效载荷字节除以窗口时长。
+  汇总列出样本单位、业务请求/s 与业务 SQL 语句/s（建连场景以连接/s 计且 SQL 速率留空，写事务计三条 SQL，
+  一次 `COPY IN` 批次与一次 `COPY OUT` 命令在 `requests_s` 中分别对应单次 `COPY` 请求）。
 - **跨机时钟校准**：每阶段开始与每轮结束各采一个时钟锚点，长轮次在监控核上每 60 秒异步补测，COPY IN 跨段时在段间补测。
   每组执行五次独立数据库取时并至少保留三次有效往返；探测产生的内网与数据库资源计入同期系统计数。
   报告在实测锚点之间分段线性插值并给出锚点不确定度，拒绝缺少两端校准的窗口。
@@ -462,17 +640,24 @@ python3 -B bench-compare/make_charts.py \
   普通轮上下文切换来自两时刻仍存活的线程（线程提前退出时会少计，完整事件见 `switches.csv`）；分配诊断报告次数与字节，原生 Rust 轮相应两列留空。
 
 数据库 CPU 按每个业务窗口内部的实测间隔计算，并用窗口平均核数估算两端不足一个采样间隔的部分；COPY IN 逐段计算，段间清表另计。
-汇总的 `client_sample_coverage` 为各轮最低的首末观测跨度与有效时长之比，`client_max_sample_gap_ms` 与 `client_max_edge_gap_ms` 分别记录最大相邻采样间隔与首尾空档。
+汇总的 `client_sample_coverage` 为各轮最低的首末观测跨度与有效时长之比，`client_max_sample_gap_ms` 与
+`client_max_edge_gap_ms` 分别记录最大相邻采样间隔与首尾空档。
 
 200 ms 代表轮时序（`timeseries-<phase>.csv`）与汇总 CSV 同时记录：
 
 - 客户端与数据库进程 CPU 总核数及 `user`/`sys` 拆分（`client_user_cores`、`client_sys_cores`、`db_user_cores`、`db_sys_cores`）；
-- 客户端与数据库整机 `iowait`/`softirq` 核数（`client_host_iowait_cores`、`client_host_softirq_cores`、`db_host_iowait_cores`、`db_host_softirq_cores`）；
-- 客户端 RSS、网卡 RX/TX 速率与每操作字节，以及数据库服务 cgroup `memory.current`（含页缓存）与 RSS/PSS 求和。
+- 客户端与数据库整机 `iowait`/`softirq` 核数
+  （`client_host_iowait_cores`、`client_host_softirq_cores`、`db_host_iowait_cores`、`db_host_softirq_cores`）；
+- 客户端 RSS、客户端与数据库双侧网卡 RX/TX 速率（`client_rx_mib_s`、`client_tx_mib_s`、`db_rx_mib_s`、`db_tx_mib_s`）
+  与每操作收发字节（`rx_bytes_per_query`、`tx_bytes_per_query`、`db_rx_bytes_per_query`、`db_tx_bytes_per_query`），
+  以及数据库服务 cgroup `memory.current`（含页缓存）与 RSS/PSS 求和。
 
 `make_charts.py` 除生成各负载吞吐图、全负载全深度分位延迟曲线
-（含 `read`、`group_batch`、`tls`、`write`、`tls_connect`、`copy_in`、`copy_out` 与 `concurrency` 双赛道）与成本/网络/内存三联图外，
-还输出 CPU 分项与调用/分配明细图（`resource-breakdown-*.png`）以及代表轮 `timeseries-{,cpu-split-,kernel-,net-}<phase>.png` 四套时序图。
+（含 `read`、`group_batch`、`write`、`tx_pipeline`、`tls`、`tls_connect`、`copy_in`、`copy_out`
+与 `concurrency` 全部 9 个阶段及双赛道）与成本/网络/内存三联图外，
+还输出全阶段 CPU 分项与调用/分配明细图（`resource-breakdown-*.png`、`allocations-*.png`）
+以及代表轮 `timeseries-{,cpu-split-,kernel-,net-}<phase>.png` 四套时序图
+（其中 `timeseries-net-<phase>.png` 对称呈现客户端 RX/TX 与数据库 RX/TX 四面板）。
 
 固定主键点查（含稳态 TLS、单 Sync 组批和排队复用）的每个非并行查询由一条连接上的后端执行。
 当连接数 C 低于数据库 CPU 预算且服务进程组在至少半个观测窗口使用不少于 `0.92 × C` 核时，选参记录和正式报告标出连接数可能限制数据库并行度。
@@ -522,7 +707,9 @@ taskset -c "$DB_MONITOR_CPU" runuser -u postgres -- env \
 
 除了基础 CSV，采样器还在同目录生成同名主干的 `.bottlenecks.jsonl.gz` 压缩时序，两份文件一并交给汇总命令。
 
-客户端预检与观察会话使用实例启动时间和数据库 OID 的同一 SHA-256 标识，无需归档库名；汇总核对数据库标识、采集配置以及时钟锚点，对诊断运行额外输出 `bottlenecks-<phase>.csv`（调优两遍须使用相同的采集配置和数据库参数）。
+客户端预检与观察会话使用实例启动时间和数据库 OID 的同一 SHA-256 标识，无需归档库名；
+汇总核对数据库标识、采集配置以及时钟锚点，对诊断运行额外输出 `bottlenecks-<phase>.csv`
+（调优两遍须使用相同的采集配置和数据库参数）。
 
 | 瓶颈 | 范围与读数 |
 | --- | --- |

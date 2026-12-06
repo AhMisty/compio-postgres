@@ -42,7 +42,7 @@ class BottleneckReports(unittest.TestCase):
         )
 
     def archive(self):
-        with gzip.open(self.log, "wt", encoding="ascii") as f:
+        with gzip.open(self.log, "wt", encoding="utf-8") as f:
             detail.record(f, self.profile)
             for r in self.rows:
                 detail.record(f, r)
@@ -75,7 +75,7 @@ class BottleneckReports(unittest.TestCase):
         windows = [(self.identity, 4, [(1000, 3000), (5000, 7000)])]
         with patch.object(detail, "interval_metrics", self.metrics):
             detail.write_report(self.log, db, windows, self.output)
-        with self.output.open(newline="") as f:
+        with self.output.open(encoding="utf-8", newline="") as f:
             rows = {r["metric"]: r for r in csv.DictReader(f)}
         self.assertEqual(rows["write_await_ms"]["samples"], "4")
         self.assertEqual(rows["write_await_ms"]["device_roles"], "data,wal")
@@ -96,7 +96,7 @@ class BottleneckReports(unittest.TestCase):
         db = self.archive()
         with patch.object(detail.db_kernel, "indicators", return_value=[]):
             detail.write_report(self.log, db, [(self.identity, 2, [(1000, 3000)])], self.output)
-        with self.output.open(newline="") as f:
+        with self.output.open(encoding="utf-8", newline="") as f:
             row = next(r for r in csv.DictReader(f) if r["metric"] == "pg_lock_waiters_sample_mean")
         self.assertEqual((row["valid_points"], row["point_peak"], row["weighted_mean"]), ("2", "1", "0.0"))
 
@@ -105,7 +105,7 @@ class BottleneckReports(unittest.TestCase):
             self.add(*row)
         with patch.object(detail, "interval_metrics", self.metrics):
             detail.write_report(self.log, self.archive(), [(self.identity, 5, [(1000, 6000)])], self.output)
-        with self.output.open() as f:
+        with self.output.open(encoding="utf-8", newline="") as f:
             row = next(r for r in csv.DictReader(f) if r["metric"] == "write_await_ms")
         self.assertEqual((row["skipped_ticks"], row["status"], row["weighted_mean"]), ("2", "partial", "1.0"))
 
@@ -118,7 +118,7 @@ class BottleneckReports(unittest.TestCase):
             [(self.identity, 0.5, [(1000, 1500)]), ((*self.identity[:-1], 2), 0.5, [(4000, 4500)])],
             self.output,
         )
-        with self.output.open() as f:
+        with self.output.open(encoding="utf-8", newline="") as f:
             rows = list(csv.DictReader(f))
         self.assertEqual([r["samples"] for r in rows], ["1", "0"])
         self.assertTrue(all(r["status"] == "insufficient_samples" and not r["weighted_mean"] for r in rows))
@@ -127,7 +127,7 @@ class BottleneckReports(unittest.TestCase):
         self.add(0, 1000, 20, 0, 0)
         self.add(1, 2000, 20, 0, 0)
         db = self.archive()
-        self.output.write_text("original", encoding="utf8")
+        self.output.write_text("original", encoding="utf-8")
         for changes in (
             {"unix_ms": [1000, 2001]},
             {"monotonic_ns": [10**9, 2 * 10**9 + 1]},
@@ -136,7 +136,7 @@ class BottleneckReports(unittest.TestCase):
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 detail.write_report(self.log, db | changes, [], self.output)
-            self.assertEqual(self.output.read_text(), "original")
+            self.assertEqual(self.output.read_text(encoding="utf-8"), "original")
 
     def test_uncertain_clock_edges_are_excluded(self):
         alignment = summarize.ClockAlignment([0, 2000], [100, 2100], [9, 9])
@@ -150,7 +150,7 @@ class BottleneckReports(unittest.TestCase):
 
         def write(profiles):
             keys = [*summarize.DB_HEADER, *([detail.PROFILE_COLUMN] if profiles else [])]
-            with path.open("w", newline="") as f:
+            with path.open("w", encoding="utf-8", newline="") as f:
                 out = csv.DictWriter(f, fieldnames=keys)
                 out.writeheader()
                 for i in range(2):

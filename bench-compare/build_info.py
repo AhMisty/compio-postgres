@@ -13,10 +13,13 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench-compare"
-BINARIES = ("compio", "compio-sync", "tokio", "sqlx", "diesel", "seaorm", "pgx")
+BINARIES = ("compio", "compio-sync", "compio-bridge", "zero-compio", "zero-compio-tls", "tokio", "sqlx", "diesel", "seaorm", "pgx")
+TEXT_SUFFIXES = {".rs", ".toml", ".lock", ".go", ".mod", ".sum", ".py", ".sh", ".sql", ".md"}
 
 
 def digest(path):
+    if path.suffix in TEXT_SUFFIXES:
+        return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
@@ -31,12 +34,12 @@ def fingerprint(paths):
 
 def source_id():
     paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "rust-toolchain.toml",
-             BENCH / "Cargo.toml", BENCH / "Cargo.lock", BENCH / "build.sh", BENCH / "build_info.py",
+             BENCH / "Cargo.toml", BENCH / "Cargo.lock", BENCH / "common/Cargo.toml", BENCH / "build.sh", BENCH / "build_info.py",
              BENCH / "go-pgx-client/go.mod", BENCH / "go-pgx-client/go.sum", BENCH / "go-pgx-client/write.sql"]
     paths.extend((ROOT / "src").rglob("*.rs"))
-    paths.extend((BENCH / "common").rglob("*.rs"))
+    paths.extend((BENCH / "common/src").rglob("*.rs"))
     for name in BINARIES:
-        if name != "pgx":
+        if name not in ("pgx", "zero-compio-tls"):
             package = BENCH / f"{name}-client"
             paths.append(package / "Cargo.toml")
             paths.extend((package / "src").rglob("*.rs"))

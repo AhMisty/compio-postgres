@@ -3,14 +3,45 @@
 //!
 //! 运行方式（需设置 `CPG_HOST`、`CPG_PORT`、`CPG_USER`、`CPG_DATABASE`、`CPG_PASSWORD`；
 //! TLS 模式还需 `CPG_TLS_CA_PEM`、`CPG_TLS_SERVER_NAME`，Unix 模式需 `CPG_UNIX_PATH`；
-//! 可选传输模式：`tcp`、`tls`、`unix`、`tcp_readiness`、`tls_readiness`、`unix_readiness`）：
+//! 可选传输模式：`tcp`、`tls`、`unix`）：
 //!
 //! ```sh
 //! cargo run --locked --example service -- tcp
 //! ```
 
-#[cfg(feature = "service")]
+#![forbid(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::missing_asserts_for_indexing,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_in_result,
+    clippy::dbg_macro,
+    clippy::exit,
+    clippy::mem_forget,
+    clippy::empty_drop,
+    clippy::infinite_loop,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block
+)]
+
 #[path = "support/mod.rs"]
+#[cfg_attr(
+    not(feature = "service"),
+    expect(
+        dead_code,
+        reason = "关闭 service 特性时仅复用命令行参数解析与共享帮助文本"
+    )
+)]
 mod support;
 
 #[cfg(feature = "service")]
@@ -23,8 +54,7 @@ mod app {
 
     use compio_postgres::{
         Connection, Error, ExecutionScheduling, Executor, PipelineControl, PipelineMemberEvent,
-        PipelineOptions, PipelineSupply, PreparedStatement, ReuseState, TcpOptions, WireLimits,
-        WireTransport,
+        PipelineOptions, PipelineSupply, PreparedStatement, ReuseState, TcpOptions, WireTransport,
         service::{
             BatchDeliverer, BatchDispatcher, BatchOperation, BatchRing, BatchRingCompleter,
             BatchRingLimits, BatchRingOp, DispatchLimits, LocalPool, PoolEntry, PoolReuse,
@@ -64,9 +94,11 @@ mod app {
             stmt: &mut PreparedStatement,
             deliverer: &BatchDeliverer<Self::Request, Self::Response, Self::Error>,
         ) -> SessionHygiene {
+            // 4 条连接共享同一单线程 worker runtime，按 8 单位协作时间片让出以兼顾同核伙伴连接公平调度。
+            const COOPERATIVE_QUANTUM: NonZeroUsize = NonZeroUsize::MIN.saturating_add(7);
             let opts = PipelineOptions::per_statement(
                 deliverer.max_batch_size(),
-                ExecutionScheduling::Uninterrupted,
+                ExecutionScheduling::cooperative(COOPERATIVE_QUANTUM),
             );
             let current_val = Cell::new(None::<i32>);
             let res = connection
@@ -195,7 +227,10 @@ mod app {
         dispatcher.close()?;
 
         // 2. BatchRing::drive_once：单批零 Future 双环驱动。
-        let mut lease = pool.acquire().await?;
+        let mut lease = match pool.try_acquire()? {
+            Some(lease) => lease,
+            None => pool.acquire().await?,
+        };
         let (conn, stmt) = lease.connection_and_state();
         let mut ring: BatchRing<i32, i32, Error> = BatchRing::try_new(BatchRingLimits::new(
             NonZeroUsize::new(64).ok_or("无效 SQ 容量")?,
@@ -283,97 +318,68 @@ mod app {
         Ok(())
     }
 
-    pub(crate) fn run(first: Option<String>) -> AppResult {
-        let kind = TransportKind::parse(first.as_deref())?;
-        let runtime = compio::runtime::Runtime::new()?;
+    pub(crate) fn run(kind: TransportKind) -> AppResult {
+        let runtime = support::build_runtime()?;
         runtime.block_on(async move {
             match kind {
                 TransportKind::Tcp => {
-                    let cfg = support::load_tcp_config(
-                        WireLimits::standard(),
-                        TcpOptions::high_throughput(),
-                    )?;
+                    let cfg = support::load_tcp_config(TcpOptions::high_throughput())?;
                     run_service_demo(|| Connection::connect_tcp(cfg.clone())).await
                 }
                 #[cfg(feature = "tls")]
                 TransportKind::Tls => {
-                    let cfg = support::load_tls_config(
-                        WireLimits::standard(),
-                        TcpOptions::high_throughput(),
-                    )?;
+                    let cfg = support::load_tls_config(TcpOptions::high_throughput())?;
                     run_service_demo(|| Connection::connect_tls(cfg.clone())).await
                 }
                 #[cfg(not(feature = "tls"))]
-                TransportKind::Tls => Err("请启用 tls 特性后运行 tls 模式".into()),
+                TransportKind::Tls => {
+                    Err("运行 tls 模式需要启用 tls 特性（--features tls）".into())
+                }
                 #[cfg(unix)]
                 TransportKind::Unix => {
-                    let cfg = support::load_unix_config(
-                        WireLimits::standard(),
-                        compio_postgres::SendPolicy::CoalesceBuffered,
-                    )?;
+                    let cfg =
+                        support::load_unix_config(compio_postgres::UnixOptions::high_throughput())?;
                     run_service_demo(|| Connection::connect_unix(cfg.clone())).await
                 }
-                #[cfg(unix)]
-                TransportKind::UnixReadiness => {
-                    let cfg = support::load_unix_config(
-                        WireLimits::standard(),
-                        compio_postgres::SendPolicy::CoalesceBuffered,
-                    )?;
-                    run_service_demo(|| Connection::connect_unix_readiness(cfg.clone())).await
-                }
-                #[cfg(unix)]
-                TransportKind::TcpReadiness => {
-                    let cfg = support::load_tcp_config(
-                        WireLimits::standard(),
-                        TcpOptions::high_throughput(),
-                    )?;
-                    run_service_demo(|| Connection::connect_tcp_readiness(cfg.clone())).await
-                }
-                #[cfg(all(unix, feature = "tls"))]
-                TransportKind::TlsReadiness => {
-                    let cfg = support::load_tls_config(
-                        WireLimits::standard(),
-                        TcpOptions::high_throughput(),
-                    )?;
-                    run_service_demo(|| Connection::connect_tls_readiness(cfg.clone())).await
-                }
-                #[cfg(not(all(unix, feature = "tls")))]
-                TransportKind::TlsReadiness => {
-                    Err("tls_readiness 模式仅支持 Unix 平台并需启用 tls 特性".into())
-                }
                 #[cfg(not(unix))]
-                TransportKind::Unix
-                | TransportKind::UnixReadiness
-                | TransportKind::TcpReadiness => Err("该传输模式仅支持 Unix 平台".into()),
+                TransportKind::Unix => Err("unix 传输模式仅支持 Unix 平台".into()),
             }
         })
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if args.next().is_some() {
-        return Err("仅接受最多一个传输模式参数（使用 --help 查看用法）".into());
+        return support::report_error(&"仅接受最多一个传输模式参数（使用 --help 查看用法）", 2);
     }
     if matches!(first.as_deref(), Some("-h" | "--help")) {
         use std::io::Write as _;
-        writeln!(
+        if let Err(err) = writeln!(
             std::io::stdout().lock(),
-            "用法：cargo run --locked --example service -- [-h | --help | <传输模式>]\n\
-             传输模式：tcp（默认）| tls | unix | tcp_readiness | tls_readiness | unix_readiness（须启用 service 特性）\n\
-             环境变量：CPG_USER、CPG_DATABASE、CPG_PASSWORD；\
-             TCP/TLS 模式额外读取 CPG_HOST、CPG_PORT（TLS 另需 CPG_TLS_CA_PEM、CPG_TLS_SERVER_NAME），Unix 模式读取 CPG_UNIX_PATH"
-        )?;
-        return Ok(());
+            "用法：cargo run --locked --example service -- [-h | --help | <传输模式>]（须启用 service 特性）\n\
+             传输模式：tcp（默认）| tls（须启用 tls 特性）| unix（仅 Unix 平台）\n\
+             {}",
+            support::ENV_VARS_HELP
+        ) {
+            return support::report_error(&err, 1);
+        }
+        return std::process::ExitCode::SUCCESS;
     }
+    let kind = match support::TransportKind::parse(first.as_deref()) {
+        Ok(kind) => kind,
+        Err(msg) => return support::report_error(&msg, 2),
+    };
     #[cfg(feature = "service")]
-    {
-        app::run(first)
-    }
+    let result = app::run(kind);
     #[cfg(not(feature = "service"))]
-    {
-        drop(first);
-        Err("运行 service 示例需要启用 service 特性".into())
+    let result: support::AppResult = {
+        let _ = kind;
+        Err("运行 service 示例需要启用 service 特性（--features service）".into())
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => support::report_error(&*err, 1),
     }
 }

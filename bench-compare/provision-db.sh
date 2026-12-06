@@ -6,27 +6,40 @@
 #
 # 可选环境变量：
 #     DB_CPUS          PostgreSQL CPU 亲和列表（留出独立核心给监控与系统）
-#     SYNC_COMMIT      synchronous_commit 设置（默认 on，反映真实持久性；可设 off 隔离纯协议开销）
-#     ENABLE_TLS       是否生成自签 TLS 1.3 证书并强制 ssl_min_protocol_version='TLSv1.3'（默认 1）
+#     SYNC_COMMIT      synchronous_commit 设置（正式基准准入要求保持默认 on；非 on 取值会被正式基线门禁拒绝，仅用于非正式单点排查）
+#     ENABLE_TLS       是否生成自签 TLS 1.3 证书并强制 ssl_min_protocol_version='TLSv1.3'（正式基准准入要求保持默认 1）
 #     ENABLE_UNIX_LOCAL 是否在 pg_hba.conf 启用同机 Unix 域套接字 `local postgres cpg scram-sha-256`（默认 0）
 #     TLS_SERVER_NAME  服务端证书 CN/SAN（默认 postgres.local）
 #     CLIENT_CIDR      允许接入 pg_hba.conf 的单个客户端内网 IPv4 /32
 #     NTP_SERVER       可选自定义 chrony NTP 服务器
 
 set -euo pipefail
-if [[ ${1-} == -h || ${1-} == --help ]]; then
-    printf '%s\n' '用法（root）：DB_CPUS=<核列表> CLIENT_CIDR=<客户端/32> bash bench-compare/provision-db.sh <本机内网地址> [监听端口，默认 55432]'
+usage_msg='用法（root）：DB_CPUS=<核列表> CLIENT_CIDR=<客户端/32> bash bench-compare/provision-db.sh <本机内网地址> [监听端口，默认 55432]'
+if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
+    printf '%s\n' "$usage_msg"
     exit 0
 fi
+if (($# < 1 || $# > 2)) || [[ -z $1 || $1 == -h || $1 == --help || ${2-} == -h || ${2-} == --help ]]; then
+    printf '%s\n' "$usage_msg" >&2
+    exit 2
+fi
+if [[ -z ${DB_CPUS:-} ]]; then
+    printf '缺少环境变量 DB_CPUS：请按实际拓扑指定数据库 CPU 并留出监控核心\n' >&2
+    exit 2
+fi
+if [[ -z ${CLIENT_CIDR:-} ]]; then
+    printf '缺少环境变量 CLIENT_CIDR：请指定客户端内网 /32 网段\n' >&2
+    exit 2
+fi
 
-listen_address=${1:?用法：provision-db.sh <本机内网地址> [监听端口]}
+listen_address=$1
 port=${2:-55432}
-db_cpus=${DB_CPUS:?请按实际拓扑指定数据库 CPU 并留出监控核心}
+db_cpus=$DB_CPUS
 sync_commit=${SYNC_COMMIT:-on}
 enable_tls=${ENABLE_TLS:-1}
 enable_unix_local=${ENABLE_UNIX_LOCAL:-0}
 tls_server_name=${TLS_SERVER_NAME:-postgres.local}
-client_cidr=${CLIENT_CIDR:?请指定客户端内网 /32 网段}
+client_cidr=$CLIENT_CIDR
 ntp_server=${NTP_SERVER:-}
 bench_dir=/root/cpg-bench
 env_file=$bench_dir/db.env
@@ -125,11 +138,12 @@ EOF
     fi
     chmod 600 "$bench_dir/tls/client.key"
     chmod 644 "$bench_dir/tls/client.crt"
-    # compio/tokio/compio-sync/diesel/pgx 均协商纯后量子 MLKEM1024；保留 X25519MLKEM768 供固定内置默认 provider 的 sqlx/seaorm 使用，并彻底禁绝纯经典椭圆曲线。
+    # compio/zero-compio/tokio/compio-bridge/compio-sync/diesel/pgx 均协商纯后量子 MLKEM1024；保留 X25519MLKEM768 供固定内置默认 provider 的 sqlx/seaorm 使用，彻底禁绝纯经典椭圆曲线，并统一限定 256 位 AEAD 对称加密套件。
     tls_conf=$(cat <<EOF
 ssl = on
 ssl_min_protocol_version = 'TLSv1.3'
 ssl_groups = 'MLKEM1024:MLKEM768:X25519MLKEM768'
+ssl_tls13_ciphers = 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'
 ssl_cert_file = '${pg_tls_dir}/server.crt'
 ssl_key_file = '${pg_tls_dir}/server.key'
 ssl_ca_file = '${pg_tls_dir}/ca.crt'
@@ -246,5 +260,5 @@ timedatectl set-ntp true 2>/dev/null || true
 
 printf '== 自检\n'
 runuser -u postgres -- psql -h /var/run/postgresql -p "$port" -d postgres -X -qAt \
-    -c "SELECT version(), current_setting('synchronous_commit'), current_setting('ssl'), current_setting('ssl_min_protocol_version')"
+    -c "SELECT version(), current_setting('synchronous_commit'), current_setting('ssl'), current_setting('ssl_min_protocol_version'), current_setting('ssl_tls13_ciphers')"
 printf '配置完成：%s（root 独占）；TLS CA：%s/tls/ca.pem\n' "$env_file" "$bench_dir"

@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     Error,
-    client::{Connection, Executor, ReuseState},
+    client::{Connection, ReuseState},
     transport::{IoOwner, WireTransport},
 };
 
@@ -58,7 +58,6 @@ pub trait LocalPoolBackend<T: WireTransport, S: 'static>: Clone + fmt::Debug + '
 }
 
 /// 绑定在同一连接生命周期上的连接与随附状态（例如该连接预热好的 [`crate::PreparedStatement`]）。
-#[derive(Debug)]
 pub struct PoolEntry<T: WireTransport, S = ()> {
     /// 数据库连接。
     pub connection: Connection<T>,
@@ -66,20 +65,30 @@ pub struct PoolEntry<T: WireTransport, S = ()> {
     pub state: S,
 }
 
+impl<T: WireTransport, S> fmt::Debug for PoolEntry<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolEntry")
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: WireTransport, S> PoolEntry<T, S> {
     /// 组合连接与随附状态。
+    #[must_use]
     pub fn new(connection: Connection<T>, state: S) -> Self {
         Self { connection, state }
     }
 
     /// 解构取出连接与随附状态。
+    #[must_use]
     pub fn into_parts(self) -> (Connection<T>, S) {
         (self.connection, self.state)
     }
 }
 
 /// 归还本 runtime 连接时的会话复用核验策略。换入其他 runtime 的连接时，两种策略都会退役该槽位中的连接。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PoolReuse {
     /// 调用方须显式以 [`SessionHygiene::Verified`] 归还协议空闲连接。直接丢弃租约会将会话隔离。
     VerifyOnRelease,
@@ -88,7 +97,7 @@ pub enum PoolReuse {
 }
 
 /// 调用方在归还租约时声明的会话洁净度。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionHygiene {
     /// 调用方已确认连接处于安全可复用态（池仍会复核协议空闲态）。
     Verified,
@@ -97,7 +106,7 @@ pub enum SessionHygiene {
 }
 
 /// 归还租约后的实际去向。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReleaseOutcome {
     /// 连接健康，已放回空闲热栈或直接转交下一等待方。
     Returned,
@@ -177,7 +186,7 @@ impl<E: fmt::Debug + fmt::Display + std::error::Error + 'static> std::error::Err
 }
 
 /// 安装新连接或替换连接的结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InstallOutcome {
     /// 成功安装到空闲槽位（或直接交付给正在 `acquire().await` 的等待方）。
     Installed,
@@ -186,7 +195,7 @@ pub enum InstallOutcome {
 }
 
 /// 连接池当前槽位占用统计。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Occupancy {
     /// 池总容量（最大槽位数）。
     pub capacity: usize,
@@ -209,66 +218,110 @@ pub struct Occupancy {
 pub struct MaintenanceId(u32);
 
 /// 槽位下标与连接载荷在整个租约生命周期共享同一个堆节点。
-#[derive(Debug)]
 struct SlotNode<T: WireTransport, S> {
     slot_idx: u32,
+    installed_conn_id: u64,
     entry: PoolEntry<T, S>,
 }
 
-/// 从隔离区取出等待恢复或确认退役的连接封装。
-#[derive(Debug)]
-pub struct PendingMaintenance<T: WireTransport, S> {
+struct MaintenanceParts<T: WireTransport, S> {
     pool: Rc<PoolShared<T, S>>,
-    slot_idx: u32,
-    node: Option<Box<SlotNode<T, S>>>,
+    node: Box<SlotNode<T, S>>,
+}
+
+fn release_maintenance_on_drop<T: WireTransport, S>(parts: MaintenanceParts<T, S>) {
+    let mut inner = parts.pool.inner.borrow_mut();
+    inner.maintenance_count = inner.maintenance_count.saturating_sub(1);
+    let retired = inner.retire_on_return(&parts.pool, &parts.node);
+    if !retired {
+        inner.park_quarantined(parts.node);
+        return;
+    }
+    drop(inner);
+    drop(parts.node);
+}
+
+type MaintenanceGuard<T, S> = DropGuard<MaintenanceParts<T, S>, fn(MaintenanceParts<T, S>)>;
+
+/// 从隔离区取出等待恢复或确认退役的连接封装。
+pub struct PendingMaintenance<T: WireTransport, S = ()> {
+    guard: MaintenanceGuard<T, S>,
+}
+
+impl<T: WireTransport, S> fmt::Debug for PendingMaintenance<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingMaintenance")
+            .field("id", &self.id())
+            .field("entry", &self.guard.node.entry)
+            .finish()
+    }
 }
 
 impl<T: WireTransport, S> PendingMaintenance<T, S> {
+    #[inline]
+    fn new(pool: Rc<PoolShared<T, S>>, node: Box<SlotNode<T, S>>) -> Self {
+        Self {
+            guard: DropGuard::new(
+                MaintenanceParts { pool, node },
+                release_maintenance_on_drop::<T, S>,
+            ),
+        }
+    }
+
     /// 返回维护槽位标识。
     #[must_use]
     #[inline]
-    pub const fn id(&self) -> MaintenanceId {
-        MaintenanceId(self.slot_idx)
+    pub fn id(&self) -> MaintenanceId {
+        MaintenanceId(self.guard.node.slot_idx)
     }
 
-    /// 借用连接与状态以执行显式恢复（例如 `recover_to_ready` 或 `rollback`）。
+    /// 只读借用连接与随附状态。
+    #[must_use]
     #[inline]
-    pub fn entry_mut(&mut self) -> Option<&mut PoolEntry<T, S>> {
-        self.node.as_deref_mut().map(|n| &mut n.entry)
+    pub fn entry(&self) -> &PoolEntry<T, S> {
+        &self.guard.node.entry
+    }
+
+    /// 可变借用连接与状态以执行显式恢复（例如 `recover_to_ready` 或 `rollback`）。
+    #[inline]
+    pub fn entry_mut(&mut self) -> &mut PoolEntry<T, S> {
+        &mut self.guard.node.entry
     }
 
     /// 当前连接是否仍有可能恢复后归还本池。池已关闭或连接所属 runtime 不符时返回 `false`。
     #[must_use]
     #[inline]
     pub fn is_recoverable(&self) -> bool {
-        !self.pool.closed.get()
-            && self.node.as_ref().is_some_and(|n| {
-                self.pool.owner.same_owner(n.entry.connection.owner())
-                    && matches!(
-                        n.entry.connection.reuse_state(),
-                        ReuseState::ProtocolIdle | ReuseState::Recoverable
-                    )
-            })
+        let parts = &*self.guard;
+        !parts.pool.closed.get()
+            && (parts.node.entry.connection.conn_id() == parts.node.installed_conn_id
+                || parts
+                    .pool
+                    .owner
+                    .same_owner(parts.node.entry.connection.owner()))
+            && matches!(
+                parts.node.entry.connection.reuse_state(),
+                ReuseState::ProtocolIdle | ReuseState::Recoverable
+            )
     }
 
     /// 归还已恢复的连接。所属 runtime 的协议空闲连接可交给等待者，已关闭的池或异属连接返回 [`ReleaseOutcome::Retired`]。
-    pub fn return_repaired(mut self) -> Result<ReleaseOutcome, Error> {
-        self.pool.owner.check()?;
+    pub fn return_repaired(self) -> Result<ReleaseOutcome, Error> {
+        self.guard.pool.owner.check()?;
+        let parts = DropGuard::dismiss(self.guard);
         let (outcome, wake) = {
-            let mut inner = self.pool.inner.borrow_mut();
-            let Some(node) = self.node.take() else {
-                return Err(Error::InvalidInput("maintenance entry already consumed"));
-            };
+            let mut inner = parts.pool.inner.borrow_mut();
             inner.maintenance_count = inner.maintenance_count.saturating_sub(1);
-            if inner.retire_on_return(&self.pool, &node) {
+            if inner.retire_on_return(&parts.pool, &parts.node) {
                 drop(inner);
+                drop(parts.node);
                 return Ok(ReleaseOutcome::Retired);
             }
-            if node.entry.connection.reuse_state() == ReuseState::ProtocolIdle {
-                let waker = inner.return_healthy_node(&self.pool.ready_count, node);
+            if parts.node.entry.connection.reuse_state() == ReuseState::ProtocolIdle {
+                let waker = inner.return_healthy_node(&parts.pool.ready_count, parts.node);
                 (ReleaseOutcome::Returned, waker)
             } else {
-                inner.park_quarantined(node);
+                inner.park_quarantined(parts.node);
                 (ReleaseOutcome::Quarantined, None)
             }
         };
@@ -279,81 +332,103 @@ impl<T: WireTransport, S> PendingMaintenance<T, S> {
     }
 
     /// 确认旧连接已关闭退役并转为 [`Replacement`] 槽位预约，供应用异步新建替代连接。
-    pub async fn retire_for_replacement(mut self) -> Result<Replacement<T, S>, Error> {
-        self.pool.owner.check()?;
-        if self.pool.closed.get() {
+    pub async fn retire_for_replacement(self) -> Result<Replacement<T, S>, Error> {
+        self.guard.pool.owner.check()?;
+        if self.guard.pool.closed.get() {
             return Err(Error::Broken);
         }
-        let node = {
-            let mut inner = self.pool.inner.borrow_mut();
-            let node = self
-                .node
-                .take()
-                .ok_or_else(|| Error::InvalidInput("maintenance entry already consumed"))?;
+        let parts = DropGuard::dismiss(self.guard);
+        let slot_idx = parts.node.slot_idx;
+        let pool = parts.pool;
+        let node = parts.node;
+        {
+            let mut inner = pool.inner.borrow_mut();
             inner.maintenance_count = inner.maintenance_count.saturating_sub(1);
-            if inner.retire_on_return(&self.pool, &node) {
+            if inner.retire_on_return(&pool, &node) {
                 drop(inner);
-                return Err(Error::WrongRuntime);
+                drop(node);
+                return if pool.closed.get() {
+                    Err(Error::Broken)
+                } else {
+                    Err(Error::WrongRuntime)
+                };
             }
             inner.connecting_count = inner.connecting_count.saturating_add(1);
-            node
-        };
+        }
         // 先创建槽位预约守卫再异步关闭旧连接：即使 close_local 失败或被取消，
         // Replacement 析构时仍能释放空槽位。
-        let replacement = Replacement {
-            pool: Rc::clone(&self.pool),
-            slot_idx: self.slot_idx,
-            active: true,
-        };
-        node.entry.connection.close_local().await?;
+        let replacement = Replacement::new(Rc::clone(&pool), slot_idx);
+        let SlotNode {
+            entry: PoolEntry { connection, state },
+            ..
+        } = *node;
+        drop(state);
+        connection.close_local().await?;
+        if pool.closed.get() {
+            drop(replacement);
+            return Err(Error::Broken);
+        }
         Ok(replacement)
     }
 }
 
-impl<T: WireTransport, S> Drop for PendingMaintenance<T, S> {
-    fn drop(&mut self) {
-        if let Some(node) = self.node.take() {
-            let mut inner = self.pool.inner.borrow_mut();
-            inner.maintenance_count = inner.maintenance_count.saturating_sub(1);
-            let retired = inner.retire_on_return(&self.pool, &node);
-            if !retired {
-                inner.park_quarantined(node);
-                return;
-            }
-            drop(inner);
-            drop(node);
-        }
+struct ReplacementParts<T: WireTransport, S> {
+    pool: Rc<PoolShared<T, S>>,
+    slot_idx: u32,
+}
+
+fn release_replacement_on_drop<T: WireTransport, S>(parts: ReplacementParts<T, S>) {
+    let mut inner = parts.pool.inner.borrow_mut();
+    inner.release_connecting_slot(parts.slot_idx);
+}
+
+type ReplacementGuard<T, S> = DropGuard<ReplacementParts<T, S>, fn(ReplacementParts<T, S>)>;
+
+/// 预留用于安装新替代连接的池槽位凭证（丢弃时自动归还为空槽）。
+pub struct Replacement<T: WireTransport, S = ()> {
+    guard: ReplacementGuard<T, S>,
+}
+
+impl<T: WireTransport, S> fmt::Debug for Replacement<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replacement")
+            .field("slot_idx", &self.guard.slot_idx)
+            .finish_non_exhaustive()
     }
 }
 
-/// 预留用于安装新替代连接的池槽位凭证（丢弃时自动归还为空槽）。
-#[derive(Debug)]
-pub struct Replacement<T: WireTransport, S> {
-    pool: Rc<PoolShared<T, S>>,
-    slot_idx: u32,
-    active: bool,
-}
-
 impl<T: WireTransport, S> Replacement<T, S> {
+    #[inline]
+    fn new(pool: Rc<PoolShared<T, S>>, slot_idx: u32) -> Self {
+        Self {
+            guard: DropGuard::new(
+                ReplacementParts { pool, slot_idx },
+                release_replacement_on_drop::<T, S>,
+            ),
+        }
+    }
+
     /// 将新建立并预热好的 [`PoolEntry`] 安装至本预约槽位（若已有等待方则立刻直传并唤醒）。
-    pub fn install(mut self, entry: PoolEntry<T, S>) -> Result<InstallOutcome, Error> {
-        self.pool.owner.check()?;
-        if self.pool.closed.get() {
+    pub fn install(self, entry: PoolEntry<T, S>) -> Result<InstallOutcome, Error> {
+        self.guard.pool.owner.check()?;
+        if self.guard.pool.closed.get() {
             return Err(Error::Broken);
         }
-        if !self.pool.owner.same_owner(entry.connection.owner()) {
+        if !self.guard.pool.owner.same_owner(entry.connection.owner()) {
             return Err(Error::WrongRuntime);
         }
+        let parts = DropGuard::dismiss(self.guard);
         let (outcome, wake) = {
-            let mut inner = self.pool.inner.borrow_mut();
-            self.active = false;
+            let mut inner = parts.pool.inner.borrow_mut();
             inner.connecting_count = inner.connecting_count.saturating_sub(1);
+            let installed_conn_id = entry.connection.conn_id();
             let node = Box::new(SlotNode {
-                slot_idx: self.slot_idx,
+                slot_idx: parts.slot_idx,
+                installed_conn_id,
                 entry,
             });
             if node.entry.connection.reuse_state() == ReuseState::ProtocolIdle {
-                let waker = inner.return_healthy_node(&self.pool.ready_count, node);
+                let waker = inner.return_healthy_node(&parts.pool.ready_count, node);
                 (InstallOutcome::Installed, waker)
             } else {
                 inner.park_quarantined(node);
@@ -369,16 +444,6 @@ impl<T: WireTransport, S> Replacement<T, S> {
     /// 显式放弃本次替换，释放槽位回空闲槽栈。
     pub fn cancel(self) {
         drop(self);
-    }
-}
-
-impl<T: WireTransport, S> Drop for Replacement<T, S> {
-    fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let mut inner = self.pool.inner.borrow_mut();
-            inner.release_connecting_slot(self.slot_idx);
-        }
     }
 }
 
@@ -415,7 +480,7 @@ pub struct Lease<T: WireTransport, S = ()> {
     guard: LeaseGuard<T, S>,
 }
 
-impl<T: WireTransport, S: fmt::Debug> fmt::Debug for Lease<T, S> {
+impl<T: WireTransport, S> fmt::Debug for Lease<T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lease")
             .field("slot_idx", &self.guard.node.slot_idx)
@@ -537,17 +602,22 @@ struct PoolShared<T: WireTransport, S> {
 
 impl<T: WireTransport, S> fmt::Debug for PoolShared<T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let inner = self.inner.borrow();
-        f.debug_struct("PoolInner")
-            .field("capacity", &self.capacity)
-            .field("ready", &inner.ready_stack.len())
-            .field("leased", &inner.leased_count)
-            .field("quarantined", &inner.quarantined_stack.len())
-            .field("maintenance", &inner.maintenance_count)
-            .field("connecting", &inner.connecting_count)
-            .field("waiters", &inner.waiting_count)
-            .field("closed", &self.closed.get())
-            .finish()
+        let mut s = f.debug_struct("PoolInner");
+        s.field("capacity", &self.capacity);
+        if let Ok(inner) = self.inner.try_borrow() {
+            s.field("ready", &inner.ready_stack.len())
+                .field("leased", &inner.leased_count)
+                .field("quarantined", &inner.quarantined_stack.len())
+                .field("maintenance", &inner.maintenance_count)
+                .field("connecting", &inner.connecting_count)
+                .field("waiters", &inner.waiting_count)
+                .field("closed", &self.closed.get())
+                .finish()
+        } else {
+            s.field("closed", &self.closed.get())
+                .field("borrowed", &true)
+                .finish_non_exhaustive()
+        }
     }
 }
 
@@ -718,7 +788,9 @@ impl<T: WireTransport, S> PoolInner<T, S> {
         if shared.closed.get() {
             return true;
         }
-        if shared.owner.same_owner(node.entry.connection.owner()) {
+        if node.entry.connection.conn_id() == node.installed_conn_id
+            || shared.owner.same_owner(node.entry.connection.owner())
+        {
             return false;
         }
         self.release_empty_slot(node.slot_idx);
@@ -855,6 +927,26 @@ impl<T: WireTransport, S: 'static> LocalPool<T, S> {
         self.shared.inner.borrow().occupancy(self.shared.capacity)
     }
 
+    /// 返回当前可立即无阻塞租出的空闲热连接数。
+    #[must_use]
+    #[inline]
+    pub fn ready_connections(&self) -> usize {
+        self.shared.ready_count.get()
+    }
+
+    /// 校验当前调用线程是否归属本连接池绑定的 Compio runtime。
+    #[inline]
+    pub fn check_owner(&self) -> Result<(), Error> {
+        self.shared.owner.check()
+    }
+
+    /// 返回连接池是否已关闭。
+    #[must_use]
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.shared.closed.get()
+    }
+
     /// 非阻塞热路径租借一条空闲连接（LIFO 复用最近活跃连接）。
     #[inline]
     pub fn try_acquire(&self) -> Result<Option<Lease<T, S>>, Error> {
@@ -875,7 +967,6 @@ impl<T: WireTransport, S: 'static> LocalPool<T, S> {
 
     /// 租借一条空闲连接。没有空闲连接时按成功登记的顺序排队，连接归还时直接移交给队首。
     /// 就绪租借不克隆唤醒器。首次等待在唤醒器克隆结束后登记，并重新检查关闭、空闲与排队容量。
-    #[must_use]
     #[inline]
     pub fn acquire(&self) -> AcquireFuture<T, S> {
         AcquireFuture {
@@ -898,7 +989,12 @@ impl<T: WireTransport, S: 'static> LocalPool<T, S> {
             let Some(slot_idx) = inner.empty_indices.pop() else {
                 return Err(Error::Limit("LocalPool has no empty slot for install"));
             };
-            let node = Box::new(SlotNode { slot_idx, entry });
+            let installed_conn_id = entry.connection.conn_id();
+            let node = Box::new(SlotNode {
+                slot_idx,
+                installed_conn_id,
+                entry,
+            });
             if node.entry.connection.reuse_state() == ReuseState::ProtocolIdle {
                 let waker = inner.return_healthy_node(&self.shared.ready_count, node);
                 (InstallOutcome::Installed, waker)
@@ -926,6 +1022,29 @@ impl<T: WireTransport, S: 'static> LocalPool<T, S> {
             fut: Option<Pin<Box<F>>>,
         }
 
+        enum PrewarmStorage<F> {
+            Inline([PrewarmSlot<F>; 1]),
+            Heap(Vec<PrewarmSlot<F>>),
+        }
+
+        impl<F> PrewarmStorage<F> {
+            #[inline]
+            fn as_slice(&self) -> &[PrewarmSlot<F>] {
+                match self {
+                    Self::Inline(arr) => arr.as_slice(),
+                    Self::Heap(vec) => vec.as_slice(),
+                }
+            }
+
+            #[inline]
+            fn as_mut_slice(&mut self) -> &mut [PrewarmSlot<F>] {
+                match self {
+                    Self::Inline(arr) => arr.as_mut_slice(),
+                    Self::Heap(vec) => vec.as_mut_slice(),
+                }
+            }
+        }
+
         if self.shared.owner.check().is_err() {
             return Err(PrewarmError {
                 installed: 0,
@@ -938,155 +1057,200 @@ impl<T: WireTransport, S: 'static> LocalPool<T, S> {
                 first_error: PrewarmFailure::Closed,
             });
         }
-        let pending_init: Vec<PrewarmSlot<Fut>> = {
-            let mut inner = self.shared.inner.borrow_mut();
-            let mut entries = Vec::with_capacity(inner.empty_indices.len());
-            while let Some(idx) = inner.empty_indices.pop() {
-                inner.connecting_count = inner.connecting_count.saturating_add(1);
-                entries.push(PrewarmSlot {
-                    slot_idx: idx,
-                    settled: false,
-                    fut: None,
-                });
-            }
-            entries
-        };
-
-        if pending_init.is_empty() {
-            return Ok(0);
-        }
-
-        // 在调用 factory() 前先为全部已预约槽位挂上单一 DropGuard，确保 factory() panic 或 Future 取消时均完整归还槽位且先释借用再析构用户 Future。
-        let pool_for_drop = Rc::clone(&self.shared);
-        let mut pending = DropGuard::new(pending_init, move |entries| {
-            {
-                let mut inner = pool_for_drop.inner.borrow_mut();
-                for entry in &entries {
-                    if !entry.settled {
-                        inner.release_connecting_slot(entry.slot_idx);
-                    }
-                }
-            }
-            drop(entries);
-        });
-        for entry in pending.iter_mut() {
-            entry.fut = Some(Box::pin(factory()));
-        }
 
         let mut installed = 0_usize;
         let mut first_error: Option<PrewarmFailure<E>> = None;
-        let mut remaining = pending.len();
-        // 已完成或失败的预约可供另一批预热使用，每一批独立登记关闭通知。
-        let notification = Rc::new(Cell::new(None::<Waker>));
-        self.shared
-            .inner
-            .borrow_mut()
-            .prewarm_waiters
-            .push(Rc::clone(&notification));
-        let notification = DropGuard::new(notification, |slot| {
+        let mut fallback_remaining = 0_usize;
+        let mut first_pass = true;
+
+        loop {
+            if !first_pass {
+                if fallback_remaining == 0 || first_error.is_some() {
+                    break;
+                }
+                fallback_remaining -= 1;
+            }
+            first_pass = false;
+
+            let Some(pending_init) = ({
+                let mut inner = self.shared.inner.borrow_mut();
+                let needed = inner.empty_indices.len();
+                if needed == 0 {
+                    None
+                } else if fallback_remaining > 0 || needed == 1 {
+                    inner.empty_indices.pop().map(|idx| {
+                        inner.connecting_count = inner.connecting_count.saturating_add(1);
+                        PrewarmStorage::Inline([PrewarmSlot {
+                            slot_idx: idx,
+                            settled: false,
+                            fut: None,
+                        }])
+                    })
+                } else {
+                    let mut tasks = Vec::new();
+                    if tasks.try_reserve_exact(needed).is_ok() {
+                        while let Some(idx) = inner.empty_indices.pop() {
+                            inner.connecting_count = inner.connecting_count.saturating_add(1);
+                            tasks.push(PrewarmSlot {
+                                slot_idx: idx,
+                                settled: false,
+                                fut: None,
+                            });
+                        }
+                        Some(PrewarmStorage::Heap(tasks))
+                    } else {
+                        inner.empty_indices.pop().map(|idx| {
+                            inner.connecting_count = inner.connecting_count.saturating_add(1);
+                            fallback_remaining = needed - 1;
+                            PrewarmStorage::Inline([PrewarmSlot {
+                                slot_idx: idx,
+                                settled: false,
+                                fut: None,
+                            }])
+                        })
+                    }
+                }
+            }) else {
+                break;
+            };
+
+            // 在调用 factory() 前先为已预约槽位挂上单一 DropGuard，确保 factory() 展开或 Future 取消时均完整归还槽位且先释放借用再析构用户 Future。
+            let pool_for_drop = Rc::clone(&self.shared);
+            let mut pending = DropGuard::new(pending_init, move |entries| {
+                {
+                    let mut inner = pool_for_drop.inner.borrow_mut();
+                    for entry in entries.as_slice() {
+                        if !entry.settled {
+                            inner.release_connecting_slot(entry.slot_idx);
+                        }
+                    }
+                }
+                drop(entries);
+            });
+            for entry in pending.as_mut_slice() {
+                entry.fut = Some(Box::pin(factory()));
+            }
+
+            let mut remaining = pending.as_slice().len();
+            // 已完成或失败的预约可供另一批预热使用，每一批独立登记关闭通知。
+            let notification = Rc::new(Cell::new(None::<Waker>));
             self.shared
                 .inner
                 .borrow_mut()
                 .prewarm_waiters
-                .retain(|registered| !Rc::ptr_eq(registered, &slot));
-        });
+                .push(Rc::clone(&notification));
+            let notification = DropGuard::new(notification, |slot| {
+                self.shared
+                    .inner
+                    .borrow_mut()
+                    .prewarm_waiters
+                    .retain(|registered| !Rc::ptr_eq(registered, &slot));
+            });
 
-        poll_fn(|cx| {
-            if self.shared.owner.check().is_err() {
-                first_error.get_or_insert(PrewarmFailure::WrongRuntime);
-                return Poll::Ready(());
-            }
-            if self.shared.closed.get() {
-                first_error.get_or_insert(PrewarmFailure::Closed);
-                return Poll::Ready(());
-            }
-            for item in pending.iter_mut() {
+            poll_fn(|cx| {
+                if self.shared.owner.check().is_err() {
+                    first_error.get_or_insert(PrewarmFailure::WrongRuntime);
+                    return Poll::Ready(());
+                }
                 if self.shared.closed.get() {
                     first_error.get_or_insert(PrewarmFailure::Closed);
                     return Poll::Ready(());
                 }
-                let slot_idx = &item.slot_idx;
-                let Some(fut) = item.fut.as_mut() else {
-                    continue;
-                };
-                if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-                    let completed = item.fut.take();
-                    item.settled = true;
-                    remaining = remaining.saturating_sub(1);
-                    match res {
-                        Ok(entry) => {
-                            let (wake, rejected_entry) = {
-                                let mut inner = self.shared.inner.borrow_mut();
-                                if self.shared.closed.get() {
-                                    inner.release_connecting_slot(*slot_idx);
-                                    first_error.get_or_insert(PrewarmFailure::Closed);
-                                    (None, Some(entry))
-                                } else if !self.shared.owner.same_owner(entry.connection.owner()) {
-                                    inner.release_connecting_slot(*slot_idx);
-                                    first_error.get_or_insert(PrewarmFailure::WrongRuntime);
-                                    (None, Some(entry))
-                                } else {
-                                    inner.connecting_count =
-                                        inner.connecting_count.saturating_sub(1);
-                                    let node = Box::new(SlotNode {
-                                        slot_idx: *slot_idx,
-                                        entry,
-                                    });
-                                    if node.entry.connection.reuse_state()
-                                        == ReuseState::ProtocolIdle
+                for item in pending.as_mut_slice() {
+                    if self.shared.closed.get() {
+                        first_error.get_or_insert(PrewarmFailure::Closed);
+                        return Poll::Ready(());
+                    }
+                    let slot_idx = &item.slot_idx;
+                    let Some(fut) = item.fut.as_mut() else {
+                        continue;
+                    };
+                    if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                        let completed = item.fut.take();
+                        item.settled = true;
+                        remaining = remaining.saturating_sub(1);
+                        match res {
+                            Ok(entry) => {
+                                let (wake, rejected_entry) = {
+                                    let mut inner = self.shared.inner.borrow_mut();
+                                    if self.shared.closed.get() {
+                                        inner.release_connecting_slot(*slot_idx);
+                                        first_error.get_or_insert(PrewarmFailure::Closed);
+                                        (None, Some(entry))
+                                    } else if !self
+                                        .shared
+                                        .owner
+                                        .same_owner(entry.connection.owner())
                                     {
-                                        installed = installed.saturating_add(1);
-                                        (
-                                            inner.return_healthy_node(
-                                                &self.shared.ready_count,
-                                                node,
-                                            ),
-                                            None,
-                                        )
+                                        inner.release_connecting_slot(*slot_idx);
+                                        first_error.get_or_insert(PrewarmFailure::WrongRuntime);
+                                        (None, Some(entry))
                                     } else {
-                                        inner.park_quarantined(node);
-                                        first_error.get_or_insert(PrewarmFailure::Quarantined);
-                                        (None, None)
+                                        inner.connecting_count =
+                                            inner.connecting_count.saturating_sub(1);
+                                        let installed_conn_id = entry.connection.conn_id();
+                                        let node = Box::new(SlotNode {
+                                            slot_idx: *slot_idx,
+                                            installed_conn_id,
+                                            entry,
+                                        });
+                                        if node.entry.connection.reuse_state()
+                                            == ReuseState::ProtocolIdle
+                                        {
+                                            installed = installed.saturating_add(1);
+                                            (
+                                                inner.return_healthy_node(
+                                                    &self.shared.ready_count,
+                                                    node,
+                                                ),
+                                                None,
+                                            )
+                                        } else {
+                                            inner.park_quarantined(node);
+                                            first_error.get_or_insert(PrewarmFailure::Quarantined);
+                                            (None, None)
+                                        }
                                     }
+                                };
+                                drop(rejected_entry);
+                                if let Some(waker) = wake {
+                                    waker.wake();
                                 }
-                            };
-                            drop(rejected_entry);
-                            if let Some(waker) = wake {
-                                waker.wake();
+                            }
+                            Err(err) => {
+                                self.shared
+                                    .inner
+                                    .borrow_mut()
+                                    .release_connecting_slot(*slot_idx);
+                                first_error.get_or_insert(err);
                             }
                         }
-                        Err(err) => {
-                            self.shared
-                                .inner
-                                .borrow_mut()
-                                .release_connecting_slot(*slot_idx);
-                            first_error.get_or_insert(err);
-                        }
+                        // 用户 Future 的析构可能重入或展开，此时预约必须已经结清且池借用已经释放。
+                        drop(completed);
                     }
-                    // 用户 Future 的析构可能重入或展开，此时预约必须已经结清且池借用已经释放。
-                    drop(completed);
                 }
-            }
-            if remaining == 0 {
-                return Poll::Ready(());
-            }
-            let previous = notification.take();
-            if previous.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                notification.set(previous);
-            } else {
-                notification.set(Some(cx.waker().clone()));
-                drop(previous);
-            }
-            // 建连、唤醒器克隆或析构都可能重入 close；在发布唤醒器后再核对状态。
-            if self.shared.closed.get() {
-                first_error.get_or_insert(PrewarmFailure::Closed);
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        drop(pending);
+                if remaining == 0 {
+                    return Poll::Ready(());
+                }
+                let previous = notification.take();
+                if previous.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                    notification.set(previous);
+                } else {
+                    notification.set(Some(cx.waker().clone()));
+                    drop(previous);
+                }
+                // 建连、唤醒器克隆或析构都可能重入 close；在发布唤醒器后再核对状态。
+                if self.shared.closed.get() {
+                    first_error.get_or_insert(PrewarmFailure::Closed);
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            drop(notification);
+            drop(pending);
+        }
 
         if let Some(err) = first_error {
             Err(PrewarmError {
@@ -1109,81 +1273,64 @@ impl<T: WireTransport, S: 'static> LocalPool<T, S> {
             return Ok(None);
         };
         inner.maintenance_count = inner.maintenance_count.saturating_add(1);
-        let slot_idx = node.slot_idx;
-        Ok(Some(PendingMaintenance {
-            pool: Rc::clone(&self.shared),
-            slot_idx,
-            node: Some(node),
-        }))
+        Ok(Some(PendingMaintenance::new(Rc::clone(&self.shared), node)))
     }
 
     /// 关闭池：拒绝新租借，唤醒等待租借及预热的任务，并优雅关闭池中全部空闲与隔离连接。
     pub async fn close(&self) -> Result<(), Error> {
         self.shared.owner.check()?;
-        let (nodes, wakers, prewarm_waiters) = {
+        let (nodes, had_waiters, prewarm_waiters) = {
             let mut inner = self.shared.inner.borrow_mut();
             let extra_nodes = inner
                 .quarantined_stack
                 .len()
                 .saturating_add(inner.handed_count);
             // 先完成全部可失败预留再修改 closed 状态，确保 OOM 时池状态完整不被半关闭破坏；
-            // 直接复用 ready_stack（已按满容量预留）容纳所有连接节点，首次关闭零节点 Vec 分配。
+            // 直接复用 ready_stack（已按满容量预留）容纳所有连接节点，零额外堆分配。
             inner.ready_stack.try_reserve(extra_nodes)?;
-            let mut wakers = Vec::new();
-            wakers.try_reserve_exact(inner.waiting_count)?;
 
             self.shared.closed.set(true);
             self.shared.ready_count.set(0);
             let mut nodes = std::mem::take(&mut inner.ready_stack);
             nodes.append(&mut inner.quarantined_stack);
-            if inner.waiting_count > 0 || inner.handed_count > 0 {
+
+            if inner.handed_count > 0 {
+                let mut remaining_handed = inner.handed_count;
                 let waiter_len = inner.waiter_slots.len();
                 for idx in 0..waiter_len {
-                    let body = if let Some(slot) = inner.waiter_slots.get_mut(idx) {
-                        let old_gen = match *slot {
-                            WaiterSlot::Free { generation, .. }
-                            | WaiterSlot::Waiting { generation, .. }
-                            | WaiterSlot::Handed { generation, .. } => generation,
-                        };
-                        let next_gen = old_gen.wrapping_add(1).max(1);
-                        let next_free = if idx + 1 < waiter_len {
-                            encode_waiter(idx + 1)
-                        } else {
-                            None
-                        };
-                        std::mem::replace(
+                    let next_free = inner.waiter_free_head;
+                    if let Some(slot) = inner.waiter_slots.get_mut(idx)
+                        && let WaiterSlot::Handed { generation, .. } = *slot
+                    {
+                        let next_gen = generation.wrapping_add(1).max(1);
+                        let body = std::mem::replace(
                             slot,
                             WaiterSlot::Free {
                                 generation: next_gen,
                                 next_free,
                             },
-                        )
-                    } else {
-                        continue;
-                    };
-                    match body {
-                        WaiterSlot::Waiting { waker, .. } => {
-                            wakers.push(waker);
-                        }
-                        WaiterSlot::Handed { node, .. } => {
+                        );
+                        inner.waiter_free_head = encode_waiter(idx);
+                        self.shared.has_free_waiter.set(true);
+                        if let WaiterSlot::Handed { node, .. } = body {
                             inner.leased_count = inner.leased_count.saturating_sub(1);
                             nodes.push(node);
                         }
-                        WaiterSlot::Free { .. } => {}
+                        remaining_handed = remaining_handed.saturating_sub(1);
+                        if remaining_handed == 0 {
+                            break;
+                        }
                     }
                 }
-                inner.waiter_free_head = if waiter_len > 0 {
-                    encode_waiter(0)
-                } else {
-                    None
-                };
-                self.shared.has_free_waiter.set(waiter_len > 0);
-                inner.waiter_head = None;
-                inner.waiter_tail = None;
-                inner.waiting_count = 0;
                 inner.handed_count = 0;
             }
-            (nodes, wakers, std::mem::take(&mut inner.prewarm_waiters))
+
+            let had_waiters = inner.waiting_count > 0;
+            (
+                nodes,
+                had_waiters,
+                std::mem::take(&mut inner.prewarm_waiters),
+            )
         };
 
         for slot in prewarm_waiters {
@@ -1191,8 +1338,48 @@ impl<T: WireTransport, S: 'static> LocalPool<T, S> {
                 waker.wake();
             }
         }
-        for w in wakers {
-            w.wake();
+        if had_waiters {
+            loop {
+                let wake = {
+                    let mut inner = self.shared.inner.borrow_mut();
+                    let Some(head_h) = inner.waiter_head else {
+                        break;
+                    };
+                    let idx = decode_waiter(head_h);
+                    let next_free = inner.waiter_free_head;
+                    if let Some(slot) = inner.waiter_slots.get_mut(idx)
+                        && let WaiterSlot::Waiting { generation, .. } = *slot
+                    {
+                        let next_gen = generation.wrapping_add(1).max(1);
+                        let body = std::mem::replace(
+                            slot,
+                            WaiterSlot::Free {
+                                generation: next_gen,
+                                next_free,
+                            },
+                        );
+                        inner.waiter_free_head = Some(head_h);
+                        self.shared.has_free_waiter.set(true);
+                        if let WaiterSlot::Waiting {
+                            prev, next, waker, ..
+                        } = body
+                        {
+                            inner.unlink_waiting(prev, next);
+                            Some(waker)
+                        } else {
+                            None
+                        }
+                    } else {
+                        inner.waiter_head = None;
+                        inner.waiter_tail = None;
+                        inner.waiting_count = 0;
+                        break;
+                    }
+                };
+                if let Some(waker) = wake {
+                    waker.wake();
+                }
+            }
         }
         let mut first_err = None;
         for node in nodes {
@@ -1229,20 +1416,28 @@ impl<T: WireTransport, S: 'static> LocalPoolBackend<T, S> for LocalPool<T, S> {
 
     #[inline]
     fn ready_connections(&self) -> usize {
-        self.shared.ready_count.get()
+        self.ready_connections()
     }
 
     #[inline]
     fn check_owner(&self) -> Result<(), Error> {
-        self.shared.owner.check()
+        self.check_owner()
     }
 }
 
 /// [`LocalPool::acquire`] 返回的 O(1) 有界可取消租借 Future（就绪时把池句柄移交给租约）。
-#[derive(Debug)]
-pub struct AcquireFuture<T: WireTransport, S> {
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct AcquireFuture<T: WireTransport, S = ()> {
     pool: Option<Rc<PoolShared<T, S>>>,
     waiter: Option<(NonZeroU32, u32)>,
+}
+
+impl<T: WireTransport, S> fmt::Debug for AcquireFuture<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcquireFuture")
+            .field("waiting", &self.waiter.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: WireTransport, S> Future for AcquireFuture<T, S> {
@@ -1587,7 +1782,9 @@ mod tests {
 
     #[test]
     fn reentrant_clone_claims_returned_or_handed_connection() {
-        use crate::test_support::{MockPeer, complete_pg19_startup, read_frontend_msg, run_local};
+        use super::super::test_peer::{
+            MockPeer, complete_pg19_startup, read_frontend_msg, run_local,
+        };
         let peer = MockPeer::start(|socket| {
             complete_pg19_startup(socket)?;
             assert_eq!(read_frontend_msg(socket)?.0, b'X');
@@ -1640,7 +1837,9 @@ mod tests {
 
     #[test]
     fn replacing_waiter_publishes_the_new_waker_before_dropping_the_old_one() {
-        use crate::test_support::{MockPeer, complete_pg19_startup, read_frontend_msg, run_local};
+        use super::super::test_peer::{
+            MockPeer, complete_pg19_startup, read_frontend_msg, run_local,
+        };
 
         thread_local! {
             static ON_LAST_DROP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -1725,7 +1924,9 @@ mod tests {
 
     #[test]
     fn cancelling_a_handed_lease_wakes_the_next_waiter_with_updated_occupancy() {
-        use crate::test_support::{MockPeer, complete_pg19_startup, read_frontend_msg, run_local};
+        use super::super::test_peer::{
+            MockPeer, complete_pg19_startup, read_frontend_msg, run_local,
+        };
         thread_local! {
             static ON_HANDOFF: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         }

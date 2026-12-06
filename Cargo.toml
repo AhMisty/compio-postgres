@@ -1,8 +1,8 @@
 [package]
 name = "compio-postgres"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.100.1"
 description = "PostgreSQL 19 (wire 3.2) async client for Compio with worker-local pooling and pipelining"
 documentation = "https://docs.rs/compio-postgres"
 repository = "https://github.com/AhMisty/compio-postgres"
@@ -43,7 +43,7 @@ harness = false
 [features]
 default = ["tls", "service"]
 # 默认 TLS 特性使用 aws-lc-rs 后端并默认启用纯后量子密钥交换策略（MLKEM1024/MLKEM768 + 256 位 AEAD）；需要自定义 CryptoProvider 时可选用 tls-custom。
-tls = ["tls-custom", "rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+tls = ["tls-custom", "rustls/aws_lc_rs"]
 tls-custom = ["dep:rustls"]
 postgres-types = ["dep:postgres-types", "dep:bytes"]
 uuid = ["dep:uuid"]
@@ -57,7 +57,6 @@ service = []
 compio = { version = "0.19.2", default-features = false, features = ["net"] }
 base64 = { version = "0.23.1", default-features = false }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
-pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 futures-core = { version = "0.3.34", default-features = false }
 getrandom = { version = "0.4.3", default-features = false }
 sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
@@ -67,12 +66,12 @@ zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 # 由 Cargo 特性启用的编解码与 TLS 依赖。
 bytes = { version = "1.12.2", default-features = false, optional = true }
-postgres-types = { version = "0.2.14", default-features = false, optional = true }
+postgres-types = { version = "0.2.15", default-features = false, optional = true }
 uuid = { version = "1.29.3", default-features = false, optional = true }
 jiff = { version = "1.1.0", default-features = false, features = ["perf-inline"], optional = true }
 serde_core = { version = "1.0.229", default-features = false, optional = true }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"], optional = true }
-rustls = { version = "0.23.47", default-features = false, features = ["std"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 compio = { version = "0.19.2", default-features = false, features = ["io-uring"] }
@@ -81,8 +80,8 @@ compio = { version = "0.19.2", default-features = false, features = ["io-uring"]
 compio = { version = "0.19.2", default-features = false, features = ["time"] }
 
 [lints.rust]
-# 库本体在 src/lib.rs 顶部另行声明 `#![forbid(unsafe_code)]` 与生产路径崩溃红线（`unwrap_used` / `expect_used` / `panic` / `indexing_slicing` 等），不可被局部覆写；
-# 工作区/测试目标使用 deny，仅允许分配契约测试的 GlobalAlloc 最小边界与测试断言显式声明 #[expect(...)]。
+# 库本体、示例与基准在各自根文件顶部声明 `#![forbid(unsafe_code)]` 与无崩溃/无切片索引红线，不可被局部覆写；
+# 工作区根配置对测试需局部 `#[expect(...)]` 的项使用 deny，全目标零豁免红线在 `[lints.clippy]` 中直接 forbid。
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = "deny"
@@ -128,19 +127,19 @@ unused_dependencies = "deny"
 [lints.clippy]
 # 生产安全红线：统一收口于根 Cargo.toml，覆盖 lib、examples、benches 与 tests。
 unwrap_used = "deny"
-unwrap_in_result = "deny"
+unwrap_in_result = "forbid"
 expect_used = "deny"
 panic = "deny"
 panic_in_result_fn = "deny"
 unreachable = "deny"
 indexing_slicing = "deny"
 missing_asserts_for_indexing = "deny"
-todo = "deny"
-unimplemented = "deny"
-dbg_macro = "deny"
+todo = "forbid"
+unimplemented = "forbid"
+dbg_macro = "forbid"
 exit = "deny"
-mem_forget = "deny"
-empty_drop = "deny"
+mem_forget = "forbid"
+empty_drop = "forbid"
 infinite_loop = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
@@ -152,8 +151,8 @@ negative_feature_names = "deny"
 redundant_feature_names = "deny"
 wildcard_dependencies = "deny"
 # 数值、异步、性能与类型安全。
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
+allow_attributes = "forbid"
+allow_attributes_without_reason = "forbid"
 as_conversions = "deny"
 as_underscore = "deny"
 await_holding_lock = "deny"
