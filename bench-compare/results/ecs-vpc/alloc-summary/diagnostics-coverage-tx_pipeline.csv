@@ -1,0 +1,7 @@
+index,phase,round,spec,mode,paired_file,paired_rows,bottlenecks_file,bottlenecks_rows,heap-timeseries_file,heap-timeseries_rows
+107,tx_pipeline,1,pgx-tx-pipeline:1,allocations,not_requested,0,not_requested,0,present,9
+108,tx_pipeline,1,zero-compio-tx-pipeline:1,allocations,not_requested,0,not_requested,0,present,9
+109,tx_pipeline,1,compio-tx-pipeline:1,allocations,not_requested,0,not_requested,0,present,9
+110,tx_pipeline,2,compio-tx-pipeline:1,allocations,not_requested,0,not_requested,0,present,9
+111,tx_pipeline,2,zero-compio-tx-pipeline:1,allocations,not_requested,0,not_requested,0,present,9
+112,tx_pipeline,2,pgx-tx-pipeline:1,allocations,not_requested,0,not_requested,0,present,9

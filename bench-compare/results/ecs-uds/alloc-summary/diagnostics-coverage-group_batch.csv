@@ -1,0 +1,15 @@
+index,phase,round,spec,mode,paired_file,paired_rows,bottlenecks_file,bottlenecks_rows,heap-timeseries_file,heap-timeseries_rows
+57,group_batch,1,compio-group:256,allocations,not_requested,0,not_requested,0,present,9
+58,group_batch,1,pgx-batch:256,allocations,not_requested,0,not_requested,0,present,9
+59,group_batch,1,pgx-group:256,allocations,not_requested,0,not_requested,0,present,9
+60,group_batch,1,compio-group:64,allocations,not_requested,0,not_requested,0,present,9
+61,group_batch,1,pgx-batch:64,allocations,not_requested,0,not_requested,0,present,9
+62,group_batch,1,pgx-group:64,allocations,not_requested,0,not_requested,0,present,9
+63,group_batch,1,zero-compio-group:64,allocations,not_requested,0,not_requested,0,present,9
+64,group_batch,2,zero-compio-group:64,allocations,not_requested,0,not_requested,0,present,9
+65,group_batch,2,pgx-group:64,allocations,not_requested,0,not_requested,0,present,9
+66,group_batch,2,pgx-batch:64,allocations,not_requested,0,not_requested,0,present,9
+67,group_batch,2,compio-group:64,allocations,not_requested,0,not_requested,0,present,9
+68,group_batch,2,pgx-group:256,allocations,not_requested,0,not_requested,0,present,9
+69,group_batch,2,pgx-batch:256,allocations,not_requested,0,not_requested,0,present,9
+70,group_batch,2,compio-group:256,allocations,not_requested,0,not_requested,0,present,9

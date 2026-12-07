@@ -1,0 +1,15 @@
+index,phase,round,spec,mode,paired_file,paired_rows,bottlenecks_file,bottlenecks_rows,heap-timeseries_file,heap-timeseries_rows
+57,group_batch,1,pgx-group:256,native,not_requested,0,not_requested,0,not_requested,0
+58,group_batch,1,compio-group:256,native,not_requested,0,not_requested,0,not_requested,0
+59,group_batch,1,pgx-batch:256,native,not_requested,0,not_requested,0,not_requested,0
+60,group_batch,1,compio-group:64,native,not_requested,0,not_requested,0,not_requested,0
+61,group_batch,1,pgx-batch:64,native,not_requested,0,not_requested,0,not_requested,0
+62,group_batch,1,zero-compio-group:64,native,not_requested,0,not_requested,0,not_requested,0
+63,group_batch,1,pgx-group:64,native,not_requested,0,not_requested,0,not_requested,0
+64,group_batch,2,pgx-group:64,native,not_requested,0,not_requested,0,not_requested,0
+65,group_batch,2,zero-compio-group:64,native,not_requested,0,not_requested,0,not_requested,0
+66,group_batch,2,pgx-batch:64,native,not_requested,0,not_requested,0,not_requested,0
+67,group_batch,2,compio-group:64,native,not_requested,0,not_requested,0,not_requested,0
+68,group_batch,2,pgx-batch:256,native,not_requested,0,not_requested,0,not_requested,0
+69,group_batch,2,compio-group:256,native,not_requested,0,not_requested,0,not_requested,0
+70,group_batch,2,pgx-group:256,native,not_requested,0,not_requested,0,not_requested,0
