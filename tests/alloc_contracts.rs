@@ -210,14 +210,25 @@ impl<'a> Region<'a> {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc::new();
 
+/// 当前目标是否使用零每轮轮询事件缓冲分配的完成式内核驱动（64 位 Linux `io_uring` 与 Windows IOCP）。
+const ZERO_POLL_EVENT_ALLOC_DRIVER: bool = cfg!(any(
+    windows,
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64",
+        ),
+    ),
+));
+
 /// 单次完成式套接字往返中 Compio 底层驱动自身的分配上界：
-/// - Linux `io_uring` 与 Windows IOCP 复用完成队列缓冲，单次往返不超过 4 次 `RawOp` 级分配；
-/// - macOS / BSD `polling`（`kqueue`）后端每次 `Proactor::poll` 额外构造一次临时 `polling::Events` 缓冲，单次往返不超过 6 次驱动分配。
-const COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP: usize = if cfg!(any(target_os = "linux", windows)) {
-    4
-} else {
-    6
-};
+/// - 64 位 Linux `io_uring` 与 Windows IOCP 复用完成队列缓冲，单次往返不超过 4 次 `RawOp` 级分配；
+/// - `polling`（macOS / BSD `kqueue` 或 32 位 Linux `epoll`）后端每次 `Proactor::poll` 额外构造一次临时 `polling::Events` 缓冲，单次往返不超过 6 次驱动分配。
+const COMPIO_DRIVER_ALLOCS_PER_ROUNDTRIP: usize = if ZERO_POLL_EVENT_ALLOC_DRIVER { 4 } else { 6 };
 
 /// 零堆分配读取一条短前端消息（固定栈缓冲），避免模拟对端污染进程级分配统计。
 fn read_frontend_zero_alloc(sock: &mut impl Read, scratch: &mut [u8; 256]) -> std::io::Result<u8> {
@@ -1143,7 +1154,7 @@ fn batch_dispatcher_steady_state_zero_allocations() {
             (stats_small.allocations, stats_small.bytes_allocated),
             "BatchDispatcher 提交、拉取、交付、唤醒与中段取消的边际堆分配必须严格为 0，实际 small={stats_small:?}, large={stats_large:?}"
         );
-        if cfg!(any(target_os = "linux", windows)) {
+        if ZERO_POLL_EVENT_ALLOC_DRIVER {
             assert_eq!(
                 stats_large.allocations, 0,
                 "Linux io_uring 与 Windows IOCP 下 BatchDispatcher 全进程稳态必须严格零堆分配，实际 {stats_large:?}"
@@ -1166,7 +1177,7 @@ fn batch_dispatcher_steady_state_zero_allocations() {
             stats_submit.reallocations, 0,
             "BatchDispatcher::submit 稳态不得发生重分配，实际 {stats_submit:?}"
         );
-        if cfg!(any(target_os = "linux", windows)) {
+        if ZERO_POLL_EVENT_ALLOC_DRIVER {
             assert_eq!(
                 stats_submit.allocations, 0,
                 "Linux io_uring 与 Windows IOCP 下 BatchDispatcher::submit 稳态必须严格零堆分配，实际 {stats_submit:?}"

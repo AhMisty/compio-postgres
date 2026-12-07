@@ -15,6 +15,28 @@ from unittest.mock import patch
 import build_info
 
 
+def has_runner_bash():
+    shell = os.environ.get("BASH") or (
+        "bash" if sys.platform.startswith("linux") and shutil.which("bash") else None
+    )
+    if not shell:
+        return False
+    try:
+        completed = subprocess.run(
+            [
+                shell,
+                "-c",
+                "((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) && command -v python3 >/dev/null",
+            ],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return completed.returncode == 0
+    except OSError:
+        return False
+
+
 class BuildInfoTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -198,7 +220,7 @@ class BuildInfoTests(unittest.TestCase):
         binary.write_bytes(b"\x7fELF\npayload\n")
         self.assertNotEqual(raw_digest, build_info.digest(binary))
 
-    @unittest.skipUnless(os.environ.get("BASH") or (os.name == "posix" and shutil.which("bash")), "需要构建入口使用的 Bash")
+    @unittest.skipUnless(has_runner_bash(), "需要构建入口使用的 Bash 4.4+ 与 python3")
     def test_build_script_isolates_archives_with_equal_timestamps(self):
         # 使用真实 build.sh 和 source 指纹，探针在首次 Cargo 调用时记录两类缓存的实际位置。
         with patch.object(build_info, "fingerprint", side_effect=list):

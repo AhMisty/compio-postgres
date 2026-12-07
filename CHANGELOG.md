@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.3.1
+
+### 问题修复与兼容增强
+
+- 修复 `PreparedStatement` 第 2 层预烘焙 `Bind` 模板在绑定指定 `Format::Text` 的强类型 SQL `NULL` 参数（如仅提供文本输入函数的 `aclitem`）时误发二进制格式码的问题，回退保留逐参数文本格式码，并在二进制变长热路径上消去每参数冗余空值分支。
+- 为非 64 位 Linux 编译目标（如 `i686-unknown-linux-gnu`）启用 `compio/polling` 驱动回退，同时在 64 位 Linux（`x86_64`、`aarch64`、`riscv64`、`loongarch64`、`powerpc64`）上保持纯 `compio/io-uring` 驱动零额外开销。
+- 升级 `serde_json 1.0.156`。
+
 ## 0.3.0
 
 ### 破坏性变更（相对 0.2.0）

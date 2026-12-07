@@ -1345,7 +1345,7 @@ impl BakedBindTemplate {
                     actual,
                 }));
             }
-            if !param.is_null() && param.format() != crate::types::Format::Binary {
+            if param.format() != crate::types::Format::Binary {
                 all_binary = false;
             }
         }
@@ -2930,6 +2930,73 @@ mod tests {
                 }
             }
         }
+        // 文本格式 SQL NULL（如无二进制输入函数的 `aclitem`）必须保留文本格式代码，
+        // 严禁被第 2 层二进制预烘焙快路径误改写为二进制格式码 `1`。
+        let max_bytes = 4096;
+        let acl_oid = Oid(1033);
+        let stmt_acl = StatementName::numbered(7);
+        let tpl_acl = BakedBindTemplate::build(&stmt_acl, &[acl_oid], &ResultFormats::BINARY);
+        let null_text_param = [Parameter::null_with_format(acl_oid, Format::Text)];
+        let mut out_acl = Vec::new();
+        assert!(
+            tpl_acl
+                .try_encode_staged(
+                    &mut out_acl,
+                    None,
+                    &[acl_oid],
+                    &null_text_param,
+                    true,
+                    max_bytes
+                )
+                .is_none()
+        );
+        assert!(out_acl.is_empty());
+        assert!(
+            encode_prepared_bind_execute_staged(
+                &mut out_acl,
+                None,
+                &stmt_acl,
+                &null_text_param,
+                &ResultFormats::BINARY,
+                true,
+                max_bytes,
+            )
+            .unwrap()
+        );
+        let mut expected_acl = Vec::new();
+        encode_bind(
+            &mut expected_acl,
+            "",
+            stmt_acl.as_str(),
+            &null_text_param,
+            &ResultFormats::BINARY,
+            max_bytes,
+        )
+        .unwrap();
+        encode_execute(&mut expected_acl, "", 0, max_bytes).unwrap();
+        encode_sync(&mut expected_acl, max_bytes).unwrap();
+        assert_eq!(out_acl, expected_acl);
+
+        // 多参混合二进制标量与文本格式 NULL 时同样回退保留逐参数格式码。
+        let mixed_oids = [Oid::INT4, acl_oid];
+        let tpl_mixed = BakedBindTemplate::build(&stmt_acl, &mixed_oids, &ResultFormats::BINARY);
+        let mixed_params = [
+            Parameter::from(42_i32),
+            Parameter::null_with_format(acl_oid, Format::Text),
+        ];
+        out_acl.clear();
+        assert!(
+            tpl_mixed
+                .try_encode_staged(
+                    &mut out_acl,
+                    None,
+                    &mixed_oids,
+                    &mixed_params,
+                    true,
+                    max_bytes
+                )
+                .is_none()
+        );
     }
 
     #[test]

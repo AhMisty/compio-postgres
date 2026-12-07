@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import campaign
 import pilot
+from test_build_info import has_runner_bash
 from test_tuning import fixture, sample_plan
 
 
@@ -174,7 +175,7 @@ class CampaignTests(unittest.TestCase):
                      "--plan-sha256", self.identity, "--last-receipt-sha256", self.cli("status", self.catalog)["last_receipt_sha256"])
         self.assertFalse((self.root / "reject").exists())
 
-    @unittest.skipUnless(os.environ.get("BASH") or (os.name == "posix" and shutil.which("bash")), "实际冻结运行器使用 Bash")
+    @unittest.skipUnless(has_runner_bash(), "实际冻结运行器使用 Bash 4.4+ 与 python3")
     def test_frozen_runner_supplies_counterbalanced_grid(self):
         with patch.dict(os.environ, {"READ_CONFIGS": "compio:1,tokio:1"}, clear=False):
             result = self.cli("init", self.root / "preview", "--mode", "native", "--phases", "read",
@@ -448,7 +449,7 @@ class CampaignTests(unittest.TestCase):
         for marker in ("default_sec_std=2", "default_sec_group=2", "default_sec_copy=2",
                        "default_warm_std=1", "default_warm_group=1"):
             self.assertIn(marker, runner_script)
-        has_bash = bool(os.environ.get("BASH")) or (os.name == "posix" and bool(shutil.which("bash")))
+        has_bash = has_runner_bash()
         for label, mode, budget_minutes, unix_env, expected_units in (
             ("vpc", "allocations", 35, {}, 288),
             ("uds", "allocations", 25, {"CPG_UNIX_PATH": "/var/run/postgresql/.s.PGSQL.55432", "CPG_DB_CPUS": "4-31"}, 212),
@@ -552,7 +553,12 @@ class CampaignTests(unittest.TestCase):
                 self.assertLessEqual(out["budget"]["estimated_seconds"], budget_minutes * 60 * 0.8)
 
     def test_multi_phase_assemble_writes_all_completed_phases_and_build_info(self):
-        import make_charts as charts
+        try:
+            import make_charts as charts
+        except ModuleNotFoundError as exc:
+            if exc.name != "PIL":
+                raise
+            charts = None
 
         tls_case = self.root / "fixture-tls"
         tls_case.mkdir()
@@ -648,7 +654,8 @@ class CampaignTests(unittest.TestCase):
                 self.assertEqual(partial["phases"], ["read"])
                 self.assertEqual(partial["units"], 2)
                 self.assertFalse((partial_out / "summary-tls.csv").exists())
-                self.assertEqual(charts.source_identity(partial_out, "native"), multi_plan["source"])
+                if charts is not None:
+                    self.assertEqual(charts.source_identity(partial_out, "native"), multi_plan["source"])
 
         full_out = self.root / "full-summary"
         assembled = self.cli("assemble", multi_catalog, "--store", self.store, "--output", full_out)
@@ -672,7 +679,8 @@ class CampaignTests(unittest.TestCase):
         with (full_out / "summary-read.csv").open(encoding="utf-8", newline="") as f:
             sum_read_rows = list(csv.DictReader(f))
         self.assertTrue(all(float(r["db_rx_bytes_per_query"]) > 0 and float(r["db_tx_bytes_per_query"]) > 0 for r in sum_read_rows))
-        self.assertEqual(charts.source_identity(full_out, "native"), multi_plan["source"])
+        if charts is not None:
+            self.assertEqual(charts.source_identity(full_out, "native"), multi_plan["source"])
 
     def test_min_samples_auto_override_is_accepted_and_matches_unit_evidence(self):
         ticket, _ = self.stage(0)

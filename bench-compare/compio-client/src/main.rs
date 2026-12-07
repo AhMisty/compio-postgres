@@ -684,7 +684,8 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                         ClientMode::CompioPoolCrate => {
                             #[cfg(unix)]
                             {
-                                worker_external_pool::<TlsTransport>(env, task_spec, sync).await
+                                Box::pin(worker_external_pool::<TlsTransport>(env, task_spec, sync))
+                                    .await
                             }
                             #[cfg(not(unix))]
                             {
@@ -774,7 +775,10 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                                 .await
                             }
                             ClientMode::CompioPoolCrate => {
-                                worker_external_pool::<UnixTransport>(env, task_spec, sync).await
+                                Box::pin(worker_external_pool::<UnixTransport>(
+                                    env, task_spec, sync,
+                                ))
+                                .await
                             }
                             ClientMode::Service => {
                                 worker_service(
@@ -872,7 +876,8 @@ fn run_connected(config: &RunConfig) -> Result<RunResult, String> {
                         ClientMode::CompioPoolCrate => {
                             #[cfg(unix)]
                             {
-                                worker_external_pool::<TcpTransport>(env, task_spec, sync).await
+                                Box::pin(worker_external_pool::<TcpTransport>(env, task_spec, sync))
+                                    .await
                             }
                             #[cfg(not(unix))]
                             {
