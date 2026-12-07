@@ -386,7 +386,7 @@ else
         --env POSTGRES_USER --env POSTGRES_PASSWORD \
         --env POSTGRES_INITDB_ARGS=--auth=scram-sha-256 \
         --env POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
-        "${socket_mount[@]}" \
+        ${socket_mount[@]+"${socket_mount[@]}"} \
         "$postgres_image" postgres -c "unix_socket_directories=$socket_dirs" >/dev/null
     container=$(<"$cid_file")
     container=${container%$'\r'}

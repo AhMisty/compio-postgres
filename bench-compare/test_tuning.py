@@ -1,7 +1,9 @@
 """以隔离的合成原始计数验证调优规程，测试不运行真实数据库或远程主机。"""
 
+import contextlib
 import csv
 import gzip
+import io
 import json
 from pathlib import Path
 import os
@@ -299,7 +301,7 @@ class TuningTests(unittest.TestCase):
             args = ["summarize.py", "--input", str(cell / "all-read.csv"), "--db-csv", str(db),
                     "--raw-dir", str(cell / "raw-read"), "--phase", "read", "--out-dir", str(out)]
             diagnostics(db)
-            with patch.object(sys, "argv", args):
+            with patch.object(sys, "argv", args), contextlib.redirect_stdout(io.StringIO()):
                 summarize.main()
             report = out / "bottlenecks-read.csv"
             with report.open(encoding="utf-8", newline="") as f:
@@ -309,7 +311,8 @@ class TuningTests(unittest.TestCase):
             self.assertTrue(all(r["point_peak"] == "1" for r in metrics))
             original = report.read_bytes()
             diagnostics(db, target="b" * 64)
-            with patch.object(sys, "argv", args), self.assertRaisesRegex(SystemExit, "不同的实例或数据库"):
+            with patch.object(sys, "argv", args), contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaisesRegex(SystemExit, "不同的实例或数据库"):
                 summarize.main()
             self.assertEqual(report.read_bytes(), original)
             with self.assertRaisesRegex(tuning.Invalid, "标识不符"):
@@ -405,11 +408,12 @@ class TuningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cli_study = root / "unix-cli"
-            tuning.main([
-                "plan", str(cli_study), "--phase", "read", "--configs", "compio:1,tokio:1",
-                "--connections", "2,4", "--workers", "1", "--cpus", "0,2",
-                "--unix-path", "/var/run/postgresql/.s.PGSQL.55432", "--db-cpus", "4-11",
-            ])
+            with contextlib.redirect_stdout(io.StringIO()):
+                tuning.main([
+                    "plan", str(cli_study), "--phase", "read", "--configs", "compio:1,tokio:1",
+                    "--connections", "2,4", "--workers", "1", "--cpus", "0,2",
+                    "--unix-path", "/var/run/postgresql/.s.PGSQL.55432", "--db-cpus", "4-11",
+                ])
             frozen_cli = tuning.read_json(cli_study / "plan.json")
             self.assertEqual(frozen_cli["transport"], "unix")
             self.assertEqual(frozen_cli["unix_path"], "/var/run/postgresql/.s.PGSQL.55432")
@@ -419,7 +423,7 @@ class TuningTests(unittest.TestCase):
             with patch.dict(os.environ, {
                 "CPG_UNIX_PATH": "/var/run/postgresql/.s.PGSQL.55432",
                 "CPG_DB_CPUS": "4-11",
-            }, clear=False):
+            }, clear=False), contextlib.redirect_stdout(io.StringIO()):
                 tuning.main([
                     "plan", str(env_study), "--phase", "read", "--configs", "compio:1,tokio:1",
                     "--connections", "2,4", "--workers", "1", "--cpus", "0,2",
@@ -442,7 +446,8 @@ class TuningTests(unittest.TestCase):
                  "--connections", "2", "--workers", "1", "--cpus", "0,2",
                  "--unix-path", "/var/run/postgresql/.s.PGSQL.55432", "--db-cpus", "2-9"],
             ):
-                with self.subTest(bad_args=bad_args), self.assertRaises(tuning.Invalid):
+                with self.subTest(bad_args=bad_args), contextlib.redirect_stdout(io.StringIO()), \
+                     self.assertRaises(tuning.Invalid):
                     tuning.main(bad_args)
 
             # observations() 必须通过 summarize.verify_db_cpu_affinity 复核数据库实测 CPU 掩码。

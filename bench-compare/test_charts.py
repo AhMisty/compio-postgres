@@ -1,6 +1,8 @@
 """用合成汇总与时序渲染 PNG，核对配置覆盖、间断、计量单位与分位标签。"""
 
+import contextlib
 import csv
+import io
 import json
 from pathlib import Path
 import sys
@@ -97,6 +99,7 @@ class ChartTests(unittest.TestCase):
                         (summary(c, 1, 8, phase) | {"payload_mib_s": i + 1} | extra_cols for i, c in enumerate(clients)),
                     )
                 with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(output)]), \
+                     contextlib.redirect_stdout(io.StringIO()), \
                      patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                     charts.main()
                 texts = {call.args[2] for call in draw.call_args_list}
@@ -172,6 +175,7 @@ class ChartTests(unittest.TestCase):
             ])
             write_csv(root / "summary-tls.csv", [summary(c, 64, 512, "tls") for c in ("tokio", "pgx")])
             with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(output)]), \
+                 contextlib.redirect_stdout(io.StringIO()), \
                  patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                 charts.main()
             texts = {call.args[2] for call in draw.call_args_list}
@@ -226,6 +230,7 @@ class ChartTests(unittest.TestCase):
                 for t in (0.2, 0.4, 0.6)
             ])
             with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(output)]), \
+                 contextlib.redirect_stdout(io.StringIO()), \
                  patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                 charts.main()
             texts = {call.args[2] for call in draw.call_args_list}
@@ -283,7 +288,8 @@ class ChartTests(unittest.TestCase):
                 write_csv(path / "summary-read.csv", [summary("tokio", 1, 8, "read")])
             command = ["make_charts.py", "--results-dir", str(native), "--alloc-dir", str(alloc),
                        "--out-dir", str(root / "out")]
-            with patch.object(sys, "argv", command), self.assertRaisesRegex(ValueError, "不同源码"):
+            with patch.object(sys, "argv", command), contextlib.redirect_stdout(io.StringIO()), \
+                 self.assertRaisesRegex(ValueError, "不同源码"):
                 charts.main()
             self.assertFalse((root / "out").exists())
             # 同一目录下 campaign.json 与 build-info.json 的源码摘要或模式冲突时必须拒绝。
@@ -384,7 +390,7 @@ class ChartTests(unittest.TestCase):
                 sys,
                 "argv",
                 ["make_charts.py", "--results-dir", str(native_dir), "--alloc-dir", str(alloc_dir), "--out-dir", str(output)],
-            ), patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
+            ), contextlib.redirect_stdout(io.StringIO()), patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                 charts.main()
             texts = {call.args[2] for call in draw.call_args_list}
             self.assertIn("read/write calls & allocs / op", texts)
@@ -427,6 +433,7 @@ class ChartTests(unittest.TestCase):
                     "read_write_calls_per_op": 1.0},
             ])
             with patch.object(sys, "argv", ["make_charts.py", "--results-dir", str(root), "--out-dir", str(out)]), \
+                 contextlib.redirect_stdout(io.StringIO()), \
                  patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                 charts.main()
             texts = {call.args[2] for call in draw.call_args_list}
@@ -484,7 +491,7 @@ class ChartTests(unittest.TestCase):
             with patch.object(
                 sys, "argv",
                 ["make_charts.py", "--results-dir", str(native_dir), "--alloc-dir", str(alloc_dir), "--out-dir", str(output)],
-            ), patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
+            ), contextlib.redirect_stdout(io.StringIO()), patch.object(charts, "draw_text", wraps=charts.draw_text) as draw:
                 charts.main()
 
             texts = {call.args[2] for call in draw.call_args_list}
@@ -508,7 +515,7 @@ class ChartTests(unittest.TestCase):
             with patch.object(
                 sys, "argv",
                 ["make_charts.py", "--results-dir", str(native_dir), "--alloc-dir", str(alloc_dir), "--out-dir", str(root / "bad-out")],
-            ), self.assertRaisesRegex(ValueError, "summary-copy_out.csv"):
+            ), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "summary-copy_out.csv"):
                 charts.main()
             write_csv(
                 alloc_dir / "summary-copy_out.csv",
@@ -582,7 +589,7 @@ class ChartTests(unittest.TestCase):
             with patch.object(
                 sys, "argv",
                 ["make_charts.py", "--results-dir", str(native_dir), "--alloc-dir", str(alloc_dir), "--out-dir", str(output)],
-            ):
+            ), contextlib.redirect_stdout(io.StringIO()):
                 charts.main()
             for slug in ("read", "group-batch", "write", "tx-pipeline", "copy-in", "copy-out", "concurrency"):
                 for prefix_name in ("resource-breakdown", "allocations"):
