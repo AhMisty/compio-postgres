@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - [使用指南](docs/guide.md)：连接配置、认证、共享 `Executor`、事务、流水线、游标、`COPY`、异步通知与底层 `protocol` 原语（配套示例：[examples/basic.rs](examples/basic.rs)）。
 - [服务层组件指南](docs/service.md)：`LocalPool`、`BatchDispatcher` 与 `BatchRing` 的选型边界、背压模型与可替换契约（配套示例：[examples/service.rs](examples/service.rs)）。
 - [性能架构与调优指南](docs/performance.md)：worker-per-core 部署、Linux `io_uring` 多发射接收、发送合并、内存复用与基准入口。
-- [跨客户端对照基准](https://github.com/AhMisty/compio-postgres/tree/main/bench-compare)：双机私网与同机 Unix 域套接字部署、按工作负载对照和统计方法。
+- [跨客户端对照基准](https://github.com/AhMisty/compio-postgres/tree/main/bench-compare)：双机私网与同机 Unix 域套接字部署、按工作负载对照和统计方法（双赛道全量实测汇总、图表与全链路归因分析见[实测结果归档](https://github.com/AhMisty/compio-postgres/blob/main/bench-compare/results/README.md)）。
 - [测试与验证指南](docs/testing.md)：离线测试、稳态堆分配契约、本地 TLS 夹具与 PostgreSQL 19 真库验证。
 - [更新日志](CHANGELOG.md)：各版本契约演进与变更说明。
 

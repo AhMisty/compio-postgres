@@ -172,4 +172,4 @@ cargo bench --locked --bench workload -- tcp batch_ring
   其余模式均测量单个请求；未满足 `N × (1 - p) >= 1` 的高分位输出 `-`。
 - **分位样本（`latency_samples`）**：记录实际计入分位数的样本数；步长采样的最大值仅涵盖被采样的请求。
 
-跨客户端测试的部署、负载与统计口径见仓库的[对照基准指南](https://github.com/AhMisty/compio-postgres/tree/main/bench-compare)。
+跨客户端测试的部署、负载与统计口径见仓库的[对照基准指南](https://github.com/AhMisty/compio-postgres/tree/main/bench-compare)，双机私网与同机 UDS 全量实测汇总、图表及全链路归因分析见[实测结果归档](https://github.com/AhMisty/compio-postgres/blob/main/bench-compare/results/README.md)。
